@@ -25,13 +25,14 @@ import threading
 import typing as t
 
 try:
-    from PIL import Image, ImageDraw, ImageFont
+    from PIL import Image, ImageDraw, ImageFont, ImageOps
 
     _HAS_PIL = True
 except Exception:
     Image = None  # type: ignore[assignment]
     ImageDraw = None  # type: ignore[assignment]
     ImageFont = None  # type: ignore[assignment]
+    ImageOps = None  # type: ignore[assignment]
     _HAS_PIL = False
 
 _MATPLOTLIB_CHECKED = False
@@ -39,7 +40,7 @@ _MATPLOTLIB_MODS: tuple[t.Any, t.Any, t.Any] | None = None
 
 _STDOUT_LOCK = threading.Lock()
 _SHUTTING_DOWN = threading.Event()
-_MAX_CACHE = 512
+_MAX_CACHE = 2048
 _CACHE: OrderedDict[str, dict[str, t.Any]] = OrderedDict()
 _FONT_CACHE: dict[tuple[str, int], t.Any] = {}
 _NOTDEF_CACHE: dict[int, bytes] = {}
@@ -1478,6 +1479,102 @@ def _render_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[
     }
 
 
+def _render_inline_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[str, t.Any]:
+    """Render single-dollar inline $...$ LaTeX to a 1-row transparent Kitty PNG."""
+    key = str(block.get("key") or "")
+    if not _HAS_PIL:
+        return {"key": key, "ok": False, "error": "Pillow is not installed"}
+
+    mods = _lazy_matplotlib()
+    if mods is None:
+        return {"key": key, "ok": False, "error": "matplotlib is not installed"}
+
+    matplotlib, _, _ = mods
+    try:
+        from matplotlib.font_manager import FontProperties
+        from matplotlib.mathtext import math_to_image
+    except Exception as exc:
+        return {"key": key, "ok": False, "error": str(exc)}
+
+    raw_tex = str(block.get("tex", "") or "")
+    cleaned_tex, _ = _extract_internal_size(raw_tex)
+    norm_tex = _normalize_tex(cleaned_tex)
+    if not norm_tex:
+        return {"key": key, "ok": False, "error": "empty inline math expression"}
+
+    mathtext_fontset = str(block.get("mathtext_fontset") or "cm")
+    if mathtext_fontset not in _VALID_MATH_FONTSETS:
+        mathtext_fontset = "cm"
+
+    max_cols = max(4, min(256, int(block.get("max_cols", 60))))
+    fg_hex = str(block.get("fg") or "#e6e6e6")
+    if not fg_hex.startswith("#") or len(fg_hex) != 7:
+        fg_hex = "#e6e6e6"
+    fg_rgb = _parse_hex_rgb(fg_hex, (230, 230, 230))
+
+    scale = _supersample_scale(cell_h)
+    scw = cell_w * scale
+    sch = cell_h * scale
+    dpi = 144.0 * scale
+    target_px = max(10.0 * scale, sch * 0.88)
+    fontsize = target_px * 72.0 / dpi
+
+    buf = io.BytesIO()
+    try:
+        with matplotlib.rc_context({"mathtext.fontset": mathtext_fontset}):
+            math_to_image(
+                f"${norm_tex}$",
+                buf,
+                dpi=dpi,
+                format="png",
+                prop=FontProperties(size=fontsize),
+            )
+    except Exception as exc:
+        return {"key": key, "ok": False, "error": str(exc)}
+
+    buf.seek(0)
+    raw = Image.open(buf).convert("L")
+    inv = ImageOps.invert(raw)
+    bb = inv.getbbox()
+    if not bb:
+        return {"key": key, "ok": False, "error": "empty inline math output"}
+    inv = inv.crop(bb)
+
+    content = Image.new("RGBA", inv.size, (fg_rgb[0], fg_rgb[1], fg_rgb[2], 0))
+    content.putalpha(inv)
+
+    max_h = max(4, int(round(sch * 0.94)))
+    max_w = max(int(round(scw)), int(round(max_cols * scw)) - max(2, int(round(2 * scale))))
+    fit_ratio = 1.0
+    if content.height > max_h and content.height > 0:
+        fit_ratio = min(fit_ratio, max_h / float(content.height))
+    if content.width > max_w and content.width > 0:
+        fit_ratio = min(fit_ratio, max_w / float(content.width))
+    if fit_ratio < 1.0:
+        new_w = max(1, int(round(content.width * fit_ratio)))
+        new_h = max(1, int(round(content.height * fit_ratio)))
+        resample = Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS
+        content = content.resize((new_w, new_h), resample)
+
+    cols = min(max_cols, max(1, int(math.ceil((content.width + 2.0 * scale) / scw))))
+    px_w = max(1, int(round(cols * scw)))
+    px_h = max(1, int(round(sch)))
+    canvas_img = Image.new("RGBA", (px_w, px_h), (0, 0, 0, 0))
+    paste_x = max(0, (px_w - content.width) // 2)
+    paste_y = max(0, (px_h - content.height) // 2)
+    canvas_img.paste(content, (paste_x, paste_y), content)
+
+    return {
+        "key": key,
+        "ok": True,
+        "png_b64": _encode_png_b64(canvas_img),
+        "cols": cols,
+        "rows": 1,
+        "px_w": px_w,
+        "px_h": px_h,
+    }
+
+
 def _render_image(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[str, t.Any]:
     """Convert local non-PNG image (JPEG/WebP/GIF/BMP/TIFF) to PNG sized within max_cols x max_rows."""
     key = str(block.get("key") or "")
@@ -1566,6 +1663,8 @@ def _handle_render_blocks(req: dict[str, t.Any]) -> dict[str, t.Any]:
             res = _render_heading(block, cell_w, cell_h)
         elif kind == "math":
             res = _render_math(block, cell_w, cell_h)
+        elif kind == "inline_math":
+            res = _render_inline_math(block, cell_w, cell_h)
         elif kind == "image":
             res = _render_image(block, cell_w, cell_h)
         else:

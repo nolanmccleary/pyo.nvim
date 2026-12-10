@@ -30,7 +30,7 @@ function M.parse_ipynb(raw_text)
     return {
       nbformat = 4,
       nbformat_minor = 5,
-      metadata = {},
+      metadata = vim.empty_dict(),
       indent = " ",
       cells = {},
     }, nil
@@ -44,7 +44,7 @@ function M.parse_ipynb(raw_text)
   local nb = {
     nbformat = decoded.nbformat or 4,
     nbformat_minor = decoded.nbformat_minor or 5,
-    metadata = type(decoded.metadata) == "table" and decoded.metadata or {},
+    metadata = type(decoded.metadata) == "table" and decoded.metadata or vim.empty_dict(),
     indent = detect_indent(raw_text),
     cells = {},
   }
@@ -68,7 +68,7 @@ function M.parse_ipynb(raw_text)
       cell_type = ctype,
       code_num = num,
       id = rc.id,
-      metadata = type(rc.metadata) == "table" and rc.metadata or {},
+      metadata = type(rc.metadata) == "table" and rc.metadata or vim.empty_dict(),
       source = normalize_source(rc.source),
       execution_count = exec_count,
       outputs = type(rc.outputs) == "table" and rc.outputs or {},
@@ -302,14 +302,39 @@ local function trim_trailing_blank_lines(arr)
   return table.concat(out, "\n")
 end
 
+local _cell_id_seq = 0
+
+local function generate_cell_id(used_ids)
+  local uv = vim.uv or vim.loop
+  while true do
+    _cell_id_seq = _cell_id_seq + 1
+    local t = (uv and uv.hrtime and math.floor(uv.hrtime() / 1000)) or os.time()
+    local p1 = (t + _cell_id_seq * 7919) % 0x10000
+    local p2 = (math.random(0, 0xffff) + _cell_id_seq * 65521) % 0x10000
+    local cand = string.format("%04x%04x", p1, p2)
+    if not used_ids[cand] then
+      used_ids[cand] = true
+      return cand
+    end
+  end
+end
+
 --- Parse plaintext buffer lines back into nb.cells, preserving existing cell
 --- metadata, ids, outputs, execution counts, and widget state where matched.
 function M.from_plaintext(nb, lines)
   local old_code_by_num = {}
+  local old_code_ordered = {}
   local old_noncode = {}
+  local used_ids = {}
   for _, c in ipairs(nb.cells or {}) do
+    if c.id and c.id ~= "" then
+      used_ids[c.id] = true
+    end
     if c.cell_type == "code" and c.code_num then
       old_code_by_num[c.code_num] = c
+      table.insert(old_code_ordered, c)
+    elseif c.cell_type == "code" then
+      table.insert(old_code_ordered, c)
     else
       table.insert(old_noncode, c)
     end
@@ -369,23 +394,100 @@ function M.from_plaintext(nb, lines)
   end
   flush_current()
 
-  local new_cells = {}
-  local used_code = {}
-  local noncode_idx = 0
-  local code_seq = 0
+  local matched = {}
+  local used_old_code = {}
+  local used_old_noncode = {}
 
-  for _, item in ipairs(parsed) do
+  local function same_source(a, b)
+    return (a or ""):gsub("\n+$", "") == (b or ""):gsub("\n+$", "")
+  end
+
+  -- Pass 1a (code): reserve explicit # %% [N] hints with exact source match first.
+  for i, item in ipairs(parsed) do
+    if item.cell_type == "code" and item.hint_num then
+      local cand = old_code_by_num[item.hint_num]
+      if cand and not used_old_code[cand] and same_source(cand.source, item.source) then
+        matched[i] = cand
+        used_old_code[cand] = true
+      end
+    end
+  end
+
+  -- Pass 1b (code): reserve remaining explicit # %% [N] hints (edited existing cells).
+  for i, item in ipairs(parsed) do
+    if item.cell_type == "code" and not matched[i] and item.hint_num then
+      local cand = old_code_by_num[item.hint_num]
+      if cand and not used_old_code[cand] then
+        matched[i] = cand
+        used_old_code[cand] = true
+      end
+    end
+  end
+
+  -- Pass 2 (code): unnumbered # %% cells match unused old code cells only by exact source
+  -- so inserted unnumbered cells never steal outputs/metadata from later cells.
+  for i, item in ipairs(parsed) do
+    if item.cell_type == "code" and not matched[i] then
+      for _, cand in ipairs(old_code_ordered) do
+        if not used_old_code[cand] and same_source(cand.source, item.source) then
+          matched[i] = cand
+          used_old_code[cand] = true
+          break
+        end
+      end
+    end
+  end
+
+  -- Pass 1 (non-code): match exact (cell_type, source) before positional fallback.
+  for i, item in ipairs(parsed) do
+    if item.cell_type ~= "code" then
+      for k, cand in ipairs(old_noncode) do
+        if not used_old_noncode[k] and cand.cell_type == item.cell_type and same_source(cand.source, item.source) then
+          matched[i] = cand
+          used_old_noncode[k] = true
+          break
+        end
+      end
+    end
+  end
+
+  -- Pass 2 (non-code): pair remaining unmatched non-code items only when there are at least
+  -- as many unused old cells of that type (prevents inserted cells from stealing metadata/ids).
+  local unmatched_noncode = {}
+  local unused_noncode = {}
+  for i, item in ipairs(parsed) do
+    if item.cell_type ~= "code" and not matched[i] then
+      unmatched_noncode[item.cell_type] = (unmatched_noncode[item.cell_type] or 0) + 1
+    end
+  end
+  for k, cand in ipairs(old_noncode) do
+    if not used_old_noncode[k] then
+      unused_noncode[cand.cell_type] = (unused_noncode[cand.cell_type] or 0) + 1
+    end
+  end
+  for i, item in ipairs(parsed) do
+    if item.cell_type ~= "code" and not matched[i] then
+      local ctype = item.cell_type
+      if (unmatched_noncode[ctype] or 0) <= (unused_noncode[ctype] or 0) then
+        for k, cand in ipairs(old_noncode) do
+          if not used_old_noncode[k] and cand.cell_type == ctype then
+            matched[i] = cand
+            used_old_noncode[k] = true
+            break
+          end
+        end
+      end
+    end
+  end
+
+  local new_cells = {}
+  local code_seq = 0
+  local need_cell_id = (nb.nbformat or 4) > 4 or ((nb.nbformat or 4) == 4 and (nb.nbformat_minor or 5) >= 5)
+
+  for i, item in ipairs(parsed) do
+    local prev = matched[i]
     if item.cell_type == "code" then
       code_seq = code_seq + 1
-      local prev = nil
-      if item.hint_num and old_code_by_num[item.hint_num] and not used_code[item.hint_num] then
-        prev = old_code_by_num[item.hint_num]
-        used_code[item.hint_num] = true
-      elseif old_code_by_num[code_seq] and not used_code[code_seq] then
-        prev = old_code_by_num[code_seq]
-        used_code[code_seq] = true
-      end
-
       local cell
       if prev then
         cell = prev
@@ -393,7 +495,8 @@ function M.from_plaintext(nb, lines)
       else
         cell = {
           cell_type = "code",
-          metadata = {},
+          id = need_cell_id and generate_cell_id(used_ids) or nil,
+          metadata = vim.empty_dict(),
           source = item.source,
           execution_count = nil,
           outputs = {},
@@ -406,8 +509,6 @@ function M.from_plaintext(nb, lines)
       cell.code_num = code_seq
       table.insert(new_cells, cell)
     else
-      noncode_idx = noncode_idx + 1
-      local prev = old_noncode[noncode_idx]
       local cell
       if prev and prev.cell_type == item.cell_type then
         cell = prev
@@ -416,7 +517,8 @@ function M.from_plaintext(nb, lines)
         cell = {
           cell_type = item.cell_type,
           code_num = nil,
-          metadata = {},
+          id = need_cell_id and generate_cell_id(used_ids) or nil,
+          metadata = vim.empty_dict(),
           source = item.source,
           outputs = {},
           status = "idle",
@@ -465,13 +567,25 @@ local function is_array(t)
   return count == #t
 end
 
--- Keys known to hold JSON arrays when empty in Jupyter nbformat
+local EMPTY_DICT_MT = getmetatable(vim.empty_dict())
+
+-- Keys known to hold JSON arrays or dicts when empty in Lua-constructed tables.
+-- Tables decoded via vim.json.decode keep EMPTY_DICT_MT for {} and nil metatable for [].
 local ARRAY_KEYS = {
   cells = true,
   outputs = true,
   source = true,
   traceback = true,
   tags = true,
+}
+
+local DICT_KEYS = {
+  metadata = true,
+  data = true,
+  state = true,
+  kernelspec = true,
+  language_info = true,
+  execution = true,
 }
 
 local function encode_value(val, indent_unit, level, key_hint, ordered_keys)
@@ -494,10 +608,14 @@ local function encode_value(val, indent_unit, level, key_hint, ordered_keys)
 
   local arr = is_array(val)
   if arr == nil then
-    if ARRAY_KEYS[key_hint] then
+    if EMPTY_DICT_MT and getmetatable(val) == EMPTY_DICT_MT then
+      return "{}"
+    elseif ARRAY_KEYS[key_hint] then
       return "[]"
+    elseif DICT_KEYS[key_hint] then
+      return "{}"
     end
-    return "{}"
+    return "[]"
   end
 
   local pad_in = string.rep(indent_unit, level + 1)
@@ -576,7 +694,7 @@ function M.serialize_ipynb(nb)
   for _, cell in ipairs(nb.cells or {}) do
     local obj = {
       cell_type = cell.cell_type,
-      metadata = cell.metadata or {},
+      metadata = cell.metadata or vim.empty_dict(),
       source = source_to_json_lines(cell.source or ""),
     }
     if cell.id ~= nil then

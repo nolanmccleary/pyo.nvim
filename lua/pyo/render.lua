@@ -37,6 +37,7 @@ function M.setup_highlights()
   set_default("PyoMdH3", { link = "Type" })
   set_default("PyoMdH4", { link = "Identifier" })
   set_default("PyoMdCode", { link = "String" })
+  set_default("PyoMdMath", { link = "Special" })
   set_default("PyoMdBold", { bold = true })
   set_default("PyoMdItalic", { italic = true })
   set_default("PyoMdBoldItalic", { bold = true, italic = true })
@@ -233,6 +234,7 @@ local function build_driver_ctx(opts, state, latex_default_scale)
     cell_h = cs.cell_h,
     use_driver_headings = driver.should_use_headings(opts),
     use_driver_math = driver.should_use_math(opts),
+    use_driver_inline_math = driver.should_use_inline_math(opts),
     use_driver_images = driver.should_use_images(opts),
     heading_fg = {
       [1] = M.resolve_hl_hex("PyoMdH1", default_fg),
@@ -296,6 +298,7 @@ function M.render_markdown_buffer(bufnr, state, opts, target_win, latex_default_
     cell_h = dctx.cell_h,
     use_driver_headings = dctx.use_driver_headings,
     use_driver_math = dctx.use_driver_math,
+    use_driver_inline_math = dctx.use_driver_inline_math,
     use_driver_images = dctx.use_driver_images,
     heading_fg = dctx.heading_fg,
     heading_accent = dctx.heading_accent,
@@ -478,6 +481,7 @@ function M.render_buffer(bufnr, state, opts, target_win, latex_default_scale)
         cell_h = dctx.cell_h,
         use_driver_headings = dctx.use_driver_headings,
         use_driver_math = dctx.use_driver_math,
+        use_driver_inline_math = dctx.use_driver_inline_math,
         use_driver_images = dctx.use_driver_images,
         heading_fg = dctx.heading_fg,
         heading_accent = dctx.heading_accent,

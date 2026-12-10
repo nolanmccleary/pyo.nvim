@@ -34,13 +34,22 @@ local notebook = require("pyo.notebook")
 
 -- 1. Official command surface & zero lowercase / <leader> leaks
 local cmds = vim.api.nvim_get_commands({})
-for _, name in ipairs({ "Jstart", "Jstop", "Jr", "Ja", "Jview", "Jsl", "Jf", "Jinstall" }) do
+for _, name in ipairs({ "Jstart", "Jstop", "Jinterrupt", "Jrestart", "Jr", "Ja", "Jview", "Jsl", "Jf", "Jinstall" }) do
   assert_true(cmds[name] ~= nil, "Missing official command :" .. name)
 end
-for _, bad in ipairs({ "jstart", "jstop", "jr", "ja", "jview", "jsl", "jf", "jinstall" }) do
+for _, bad in ipairs({ "jstart", "jstop", "jinterrupt", "jrestart", "jr", "ja", "jview", "jsl", "jf", "jinstall" }) do
   assert_true(cmds[bad] == nil, "Forbidden lowercase command leaked: :" .. bad)
 end
 assert_eq(vim.fn.has("nvim-0.10"), 1, "Neovim >= 0.10 required")
+
+-- 1b. :Jinterrupt / :Jrestart error cleanly on non-ipynb buffers
+vim.cmd("enew!")
+local int_ok, int_err = pyo.interrupt()
+assert_eq(int_ok, false, "interrupt on non-ipynb should return false")
+assert_true(type(int_err) == "string" and int_err ~= "", "interrupt should return an error string")
+local rst_ok, rst_err = pyo.restart()
+assert_eq(rst_ok, false, "restart on non-ipynb should return false")
+assert_true(type(rst_err) == "string" and rst_err ~= "", "restart should return an error string")
 
 -- 2. Notebook codec round-trip & uppercase :Jr error message
 local sample_nb_json = [[{
@@ -253,6 +262,98 @@ pyo.setup({ graphics = "off", max_width = 96 })
 -- Checkhealth runs without Lua errors
 local ok_h, h_err = pcall(require("pyo.health").check)
 assert_true(ok_h, ":checkhealth pyo failed: " .. tostring(h_err))
+
+-- 2b. Bug 2/3/4 regression: output stealing, empty [] vs {}, and nbformat 4.5 cell ids
+local roundtrip_json = [[{
+ "cells": [
+  {
+   "cell_type": "markdown",
+   "id": "md-orig-1",
+   "metadata": {},
+   "source": ["# Old heading\n"]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": 7,
+   "id": "code-orig-1",
+   "metadata": { "tags": [] },
+   "outputs": [
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": ["keep me\n"]
+    }
+   ],
+   "source": ["a = 1\n"]
+  }
+ ],
+ "metadata": { "custom_empty_list": [], "custom_empty_dict": {} },
+ "nbformat": 4,
+ "nbformat_minor": 5
+}]]
+local nb2, err2 = notebook.parse_ipynb(roundtrip_json)
+assert_true(nb2 ~= nil, err2)
+notebook.from_plaintext(nb2, {
+  "# %% [markdown]",
+  '"""',
+  "# Inserted heading",
+  '"""',
+  "",
+  "# %%",
+  "new_top_cell = 99",
+  "",
+  "# %% [markdown]",
+  '"""',
+  "# Old heading",
+  '"""',
+  "",
+  "# %% [1]",
+  "a = 1",
+})
+assert_eq(#nb2.cells, 4, "Expected 4 cells after inserting new markdown and unnumbered code cells")
+-- New markdown cell gets fresh id, original keeps id
+assert_true(type(nb2.cells[1].id) == "string" and #nb2.cells[1].id >= 8, "Inserted markdown cell missing nbformat 4.5 id")
+assert_eq(nb2.cells[3].id, "md-orig-1", "Original markdown cell lost its id")
+-- Inserted unnumbered code cell must NOT steal outputs/execution_count and must get an id
+assert_eq(nb2.cells[2].source, "new_top_cell = 99")
+assert_eq(#nb2.cells[2].outputs, 0, "Inserted unnumbered code cell stole outputs!")
+assert_eq(nb2.cells[2].execution_count, nil, "Inserted unnumbered code cell stole execution_count!")
+assert_true(type(nb2.cells[2].id) == "string" and nb2.cells[2].id ~= "code-orig-1", "Inserted code cell missing unique id")
+-- Original code cell retains id, outputs, and execution_count
+assert_eq(nb2.cells[4].id, "code-orig-1", "Original code cell lost id")
+assert_eq(nb2.cells[4].execution_count, 7, "Original code cell lost execution_count")
+assert_eq(#nb2.cells[4].outputs, 1, "Original code cell lost its output")
+
+local ser2 = notebook.serialize_ipynb(nb2)
+assert_true(ser2:find('"custom_empty_list": []', 1, true) ~= nil, "Empty JSON array [] was corrupted into {}")
+assert_true(ser2:find('"custom_empty_dict": {}', 1, true) ~= nil, "Empty JSON dict {} was corrupted into []")
+assert_true(ser2:find('"tags": []', 1, true) ~= nil, "Empty cell metadata tags [] was corrupted")
+
+-- 2c. Inline $...$ math parsing + currency guard
+local im_ctx = {
+  width = 100,
+  lines = {},
+  hl_ops = {},
+  link_lines = {},
+  link_spans = {},
+  anchors = {},
+}
+markdown.render({
+  "Let $ x$ and $\\alpha_k + 1$ be variables, while $5 and $10 or $5 on sale and $y$ or \\$9 work.",
+}, im_ctx)
+local rendered_line = table.concat(im_ctx.lines, "\n")
+assert_true(rendered_line:find("αₖ", 1, true) ~= nil, "Expected Unicode fallback for \\alpha_k: " .. rendered_line)
+assert_true(rendered_line:find("Let x and", 1, true) ~= nil, "Expected spaced '$ x$' to render cleanly: " .. rendered_line)
+assert_true(rendered_line:find("$5 and $10", 1, true) ~= nil, "Currency '$5 and $10' must remain literal")
+assert_true(rendered_line:find("$5 on sale and y or $9", 1, true) ~= nil, "Currency before inline math or escaped \\$ failed: " .. rendered_line)
+local has_math_hl = false
+for _, op in ipairs(im_ctx.hl_ops) do
+  if op.hl == "PyoMdMath" then
+    has_math_hl = true
+    break
+  end
+end
+assert_true(has_math_hl, "Expected PyoMdMath highlight on inline math spans")
 
 driver.stop()
 vim.fn.delete(tmp_dir, "rf")

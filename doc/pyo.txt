@@ -18,9 +18,9 @@ CONTENTS                                                        *pyo.nvim* *pyo*
 `pyo.nvim` provides:
 - Native `.ipynb` editing using numbered percent-format code cells (`1..N`,
   code cells only; markdown/raw cells are unnumbered) with zero shadow files.
-- Session-bound Jupyter kernel execution (`:Jstart`, `:Jr`, `:Ja`, `:Jstop`)
-  with Python AST cell dependency resolution and ephemeral per-session
-  `requirements.txt` virtualenvs.
+- Session-bound Jupyter kernel execution (`:Jstart`, `:Jr`, `:Ja`,
+  `:Jinterrupt`, `:Jrestart`, `:Jstop`) with Python AST cell dependency
+  resolution and ephemeral per-session `requirements.txt` virtualenvs.
 - Unified view-only rendered preview (`:Jview`) for both `.ipynb` and
   `.md`/`.markdown` files, backed by a dedicated live-synced `nofile` buffer
   that updates as you edit side-by-side and reflows on window resize/zoom.
@@ -78,6 +78,14 @@ recreate the virtualenv from scratch.
                                                                       *:Jstop*
 :Jstop                  Stop the session Jupyter server, all kernels, and remove
                         all ephemeral session virtualenvs.
+
+                                                                 *:Jinterrupt*
+:Jinterrupt             Interrupt the currently running kernel for the active
+                        `.ipynb` notebook.
+
+                                                                   *:Jrestart*
+:Jrestart               Restart the kernel for the current `.ipynb` notebook
+                        while preserving any ephemeral session virtualenv.
 
                                                                          *:Jr*
 :Jr {range}             Execute code cell or range in the current `.ipynb`
@@ -154,6 +162,7 @@ Defaults passed to `require("pyo").setup(opts)`: >lua
       enabled = true,
       headings = "auto",          -- "auto" | "graphics" | "text"
       math = true,
+      inline_math = true,         -- render inline $...$ via Kitty PNG + Unicode fallback
       font_family = "Computer Modern",
       font = nil,                 -- regular .ttf/.otf/.ttc override
       font_bold = nil,            -- bold .ttf/.otf/.ttc override
@@ -186,8 +195,6 @@ transport mode (`t=f` vs `t=d`), tmux passthrough, and Treesitter parsers.
 Known limitations:
 - Viewing the exact same preview buffer in two differently sized splits uses
   the narrowest visible window width to avoid reflow oscillation.
-- Inline `$...$` expressions embedded mid-sentence stay literal text; standalone
-  `$...$`, `$$...$$`, and `\begin{...}` display math render as numbered blocks.
 - Windows support is experimental (kernel execution and text preview work;
   Kitty raw `/dev/tty` passthrough and POSIX process groups are disabled).
 

@@ -628,7 +628,7 @@ function M.begin_render(bufnr)
   active_render_ids[bufnr] = {}
 end
 
---- Prune unused buffer image IDs once a buffer accumulates > 64 cached IDs.
+--- Prune unused buffer image IDs once a buffer accumulates > 512 cached IDs.
 function M.end_render(bufnr)
   local active = active_render_ids[bufnr]
   active_render_ids[bufnr] = nil
@@ -641,7 +641,7 @@ function M.end_render(bufnr)
   for _ in pairs(ids) do
     count = count + 1
   end
-  if count <= 64 then
+  if count <= 512 then
     return
   end
 

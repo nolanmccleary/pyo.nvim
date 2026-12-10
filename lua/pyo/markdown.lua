@@ -280,18 +280,311 @@ local function parse_html_attr(attrs, name)
   return attrs:match("^([^%s>]+)", i)
 end
 
+local TEX_SYMBOLS = {
+  alpha = "α", beta = "β", gamma = "γ", delta = "δ", epsilon = "ε", varepsilon = "ε",
+  zeta = "ζ", eta = "η", theta = "θ", vartheta = "ϑ", iota = "ι", kappa = "κ",
+  lambda = "λ", mu = "μ", nu = "ν", xi = "ξ", pi = "π", varpi = "ϖ",
+  rho = "ρ", varrho = "ϱ", sigma = "σ", varsigma = "ς", tau = "τ", upsilon = "υ",
+  phi = "φ", varphi = "ϕ", chi = "χ", psi = "ψ", omega = "ω",
+  Gamma = "Γ", Delta = "Δ", Theta = "Θ", Lambda = "Λ", Xi = "Ξ", Pi = "Π",
+  Sigma = "Σ", Upsilon = "Υ", Phi = "Φ", Psi = "Ψ", Omega = "Ω",
+  times = "×", cdot = "·", cdotp = "·", pm = "±", mp = "∓", div = "÷", ast = "∗",
+  star = "⋆", circ = "∘", bullet = "•", oplus = "⊕", otimes = "⊗",
+  le = "≤", leq = "≤", ge = "≥", geq = "≥", ne = "≠", neq = "≠",
+  approx = "≈", equiv = "≡", sim = "∼", simeq = "≃", cong = "≅", propto = "∝",
+  ll = "≪", gg = "≫", prec = "≺", succ = "≻",
+  ["in"] = "∈", notin = "∉", ni = "∋", subset = "⊂", supset = "⊃",
+  subseteq = "⊆", supseteq = "⊇", cup = "∪", cap = "∩", emptyset = "∅", varnothing = "∅",
+  forall = "∀", exists = "∃", nexists = "∄", neg = "¬", lnot = "¬",
+  land = "∧", lor = "∨", wedge = "∧", vee = "∨",
+  to = "→", rightarrow = "→", leftarrow = "←", leftrightarrow = "↔",
+  Rightarrow = "⇒", Leftarrow = "⇐", Leftrightarrow = "⇔", mapsto = "↦",
+  sum = "∑", prod = "∏", coprod = "∐", int = "∫", iint = "∬", iiint = "∭", oint = "∮",
+  partial = "∂", nabla = "∇", infty = "∞", aleph = "ℵ", ell = "ℓ", hbar = "ℏ",
+  ["Re"] = "ℜ", ["Im"] = "ℑ", wp = "℘", top = "⊤", bot = "⊥", perp = "⊥",
+  parallel = "∥", mid = "∣", angle = "∠", degree = "°", prime = "′",
+  cdots = "⋯", ldots = "…", dots = "…", vdots = "⋮", ddots = "⋱",
+  langle = "⟨", rangle = "⟩", lfloor = "⌊", rfloor = "⌋", lceil = "⌈", rceil = "⌉",
+  Vert = "‖", backslash = "\\", ["%"] = "%", ["$"] = "$", ["_"] = "_", ["{"] = "{", ["}"] = "}",
+}
+
+local TEX_BLACKBOARD = {
+  R = "ℝ", Z = "ℤ", N = "ℕ", Q = "ℚ", C = "ℂ", E = "𝔼", P = "ℙ", H = "ℍ", F = "𝔽",
+}
+
+local TEX_SUPER = {
+  ["0"] = "⁰", ["1"] = "¹", ["2"] = "²", ["3"] = "³", ["4"] = "⁴",
+  ["5"] = "⁵", ["6"] = "⁶", ["7"] = "⁷", ["8"] = "⁸", ["9"] = "⁹",
+  ["+"] = "⁺", ["-"] = "⁻", ["="] = "⁼", ["("] = "⁽", [")"] = "⁾",
+  n = "ⁿ", i = "ⁱ", k = "ᵏ", T = "ᵀ", ["*"] = "⁎",
+}
+
+local TEX_SUB = {
+  ["0"] = "₀", ["1"] = "₁", ["2"] = "₂", ["3"] = "₃", ["4"] = "₄",
+  ["5"] = "₅", ["6"] = "₆", ["7"] = "₇", ["8"] = "₈", ["9"] = "₉",
+  ["+"] = "₊", ["-"] = "₋", ["="] = "₌", ["("] = "₍", [")"] = "₎",
+  a = "ₐ", e = "ₑ", h = "ₕ", i = "ᵢ", j = "ⱼ", k = "ₖ", l = "ₗ", m = "ₘ",
+  n = "ₙ", o = "ₒ", p = "ₚ", r = "ᵣ", s = "ₛ", t = "ₜ", u = "ᵤ", v = "ᵥ", x = "ₓ",
+}
+
+local function extract_brace_group(s, pos)
+  if s:sub(pos, pos) ~= "{" then
+    return nil, pos
+  end
+  local depth = 1
+  local i = pos + 1
+  local n = #s
+  while i <= n do
+    local ch = s:sub(i, i)
+    if ch == "\\" and i < n then
+      i = i + 2
+    elseif ch == "{" then
+      depth = depth + 1
+      i = i + 1
+    elseif ch == "}" then
+      depth = depth - 1
+      if depth == 0 then
+        return s:sub(pos + 1, i - 1), i + 1
+      end
+      i = i + 1
+    else
+      i = i + 1
+    end
+  end
+  return nil, pos
+end
+
+local function map_script(body, map_tbl, fallback_prefix)
+  local inner = vim.trim(body or "")
+  if inner == "" then
+    return ""
+  end
+  local out = {}
+  local ok = true
+  for idx = 1, #inner do
+    local ch = inner:sub(idx, idx)
+    local mapped = map_tbl[ch]
+    if not mapped then
+      ok = false
+      break
+    end
+    table.insert(out, mapped)
+  end
+  if ok then
+    return table.concat(out)
+  end
+  if #inner == 1 then
+    return fallback_prefix .. inner
+  end
+  return fallback_prefix .. "(" .. inner .. ")"
+end
+
+--- Convert inline LaTeX math into crisp Unicode (used as instant fallback & in tables).
+---@param tex string
+---@return string
+function M.tex_to_unicode(tex)
+  local s = vim.trim(tostring(tex or ""))
+  if s == "" then
+    return ""
+  end
+
+  s = s:gsub("[\r\n]+", " ")
+  s = s:gsub("\\[lL]eft%s*", ""):gsub("\\[rR]ight%s*", "")
+  s = s:gsub("\\bigg?[lr]?%s*", ""):gsub("\\Bigg?[lr]?%s*", "")
+  s = s:gsub("\\quad", " "):gsub("\\qquad", "  ")
+  s = s:gsub("\\[,;:!]", " ")
+  s = s:gsub("\\|%s", "‖")
+
+  -- Transform structured commands with balanced brace groups
+  local function transform(str)
+    local out = {}
+    local i = 1
+    local n = #str
+    while i <= n do
+      local ch = str:sub(i, i)
+      if ch == "\\" and i < n then
+        local cmd = str:match("^\\([A-Za-z]+)", i)
+        if cmd then
+          local after = i + 1 + #cmd
+          if cmd == "frac" or cmd == "dfrac" or cmd == "tfrac" then
+            while after <= n and str:sub(after, after):match("%s") do after = after + 1 end
+            local num, p1 = extract_brace_group(str, after)
+            while p1 <= n and str:sub(p1, p1):match("%s") do p1 = p1 + 1 end
+            local den, p2 = extract_brace_group(str, p1)
+            if num and den then
+              local nt = transform(vim.trim(num))
+              local dt = transform(vim.trim(den))
+              local wrap_n = nt:find("[%s%+%-%*]") and ("(" .. nt .. ")") or nt
+              local wrap_d = dt:find("[%s%+%-%*]") and ("(" .. dt .. ")") or dt
+              table.insert(out, wrap_n .. "/" .. wrap_d)
+              i = p2
+            else
+              table.insert(out, "/")
+              i = after
+            end
+          elseif cmd == "sqrt" then
+            while after <= n and str:sub(after, after):match("%s") do after = after + 1 end
+            local arg, p1 = extract_brace_group(str, after)
+            if arg then
+              local inner = transform(vim.trim(arg))
+              table.insert(out, (#inner <= 1 and ("√" .. inner) or ("√(" .. inner .. ")")))
+              i = p1
+            else
+              table.insert(out, "√")
+              i = after
+            end
+          elseif cmd == "mathbb" then
+            while after <= n and str:sub(after, after):match("%s") do after = after + 1 end
+            local arg, p1 = extract_brace_group(str, after)
+            if arg then
+              local mapped = TEX_BLACKBOARD[vim.trim(arg)]
+              table.insert(out, mapped or transform(arg))
+              i = p1
+            else
+              i = after
+            end
+          elseif cmd == "text" or cmd == "mathrm" or cmd == "mathbf" or cmd == "mathit"
+            or cmd == "mathcal" or cmd == "boldsymbol" or cmd == "operatorname" then
+            while after <= n and str:sub(after, after):match("%s") do after = after + 1 end
+            local arg, p1 = extract_brace_group(str, after)
+            if arg then
+              table.insert(out, transform(arg))
+              i = p1
+            else
+              i = after
+            end
+          elseif cmd == "hat" or cmd == "bar" or cmd == "overline" or cmd == "tilde" or cmd == "vec" then
+            local comb = (cmd == "hat" and "\u{0302}")
+              or ((cmd == "bar" or cmd == "overline") and "\u{0304}")
+              or (cmd == "tilde" and "\u{0303}")
+              or "\u{20D7}"
+            while after <= n and str:sub(after, after):match("%s") do after = after + 1 end
+            local arg, p1 = extract_brace_group(str, after)
+            if arg then
+              local inner = vim.trim(transform(arg))
+              if #inner == 1 then
+                table.insert(out, inner .. comb)
+              else
+                table.insert(out, inner)
+              end
+              i = p1
+            else
+              i = after
+            end
+          elseif TEX_SYMBOLS[cmd] then
+            table.insert(out, TEX_SYMBOLS[cmd])
+            i = after
+          else
+            table.insert(out, cmd)
+            i = after
+          end
+        else
+          local esc = str:sub(i + 1, i + 1)
+          table.insert(out, TEX_SYMBOLS[esc] or esc)
+          i = i + 2
+        end
+      elseif ch == "^" or ch == "_" then
+        local map_tbl = (ch == "^") and TEX_SUPER or TEX_SUB
+        local fallback_pref = ch
+        local j = i + 1
+        while j <= n and str:sub(j, j):match("%s") do j = j + 1 end
+        if j <= n and str:sub(j, j) == "{" then
+          local arg, p1 = extract_brace_group(str, j)
+          if arg then
+            table.insert(out, map_script(transform(arg), map_tbl, fallback_pref))
+            i = p1
+          else
+            table.insert(out, ch)
+            i = i + 1
+          end
+        elseif j <= n then
+          table.insert(out, map_script(str:sub(j, j), map_tbl, fallback_pref))
+          i = j + 1
+        else
+          table.insert(out, ch)
+          i = i + 1
+        end
+      elseif ch == "{" or ch == "}" then
+        i = i + 1
+      else
+        table.insert(out, ch)
+        i = i + 1
+      end
+    end
+    return table.concat(out)
+  end
+
+  local res = transform(s)
+  res = res:gsub("%s+", " ")
+  return vim.trim(res)
+end
+
+--- Check whether `$` at start_i opens a valid inline $...$ LaTeX span.
+--- Guards against currency amounts such as "$5 and $10" or "$5 for lunch, and $x$".
+local function match_inline_dollar(text, start_i)
+  local n = #text
+  if text:sub(start_i, start_i + 1) == "$$" then
+    return nil
+  end
+  if start_i > 1 then
+    local prev_ch = text:sub(start_i - 1, start_i - 1)
+    if prev_ch == "$" or prev_ch:match("%w") then
+      return nil
+    end
+  end
+
+  local j = start_i + 1
+  local close_i = nil
+  while j <= n do
+    local c = text:sub(j, j)
+    if c == "\\" and j < n then
+      j = j + 2
+    elseif c == "$" then
+      if text:sub(j, j + 1) == "$$" then
+        return nil
+      end
+      close_i = j
+      break
+    else
+      j = j + 1
+    end
+  end
+  if not close_i then
+    return nil
+  end
+
+  local inner = text:sub(start_i + 1, close_i - 1)
+  if vim.trim(inner) == "" then
+    return nil
+  end
+
+  local after_ch = (close_i < n) and text:sub(close_i + 1, close_i + 1) or ""
+  if after_ch == "$" or after_ch:match("%d") then
+    return nil
+  end
+
+  -- Currency prose guard: "$5 and ..." without any TeX/math operator
+  if inner:match("^%s*%d+[,%.%d]*%s+") and not inner:match("[\\^_=+%*/<>|{}]") then
+    return nil
+  end
+
+  return inner, close_i
+end
+
 --- Parse inline markdown spans and strip raw delimiters.
 ---@param text string
 ---@param ref_defs? table
 ---@param depth? integer
----@return table { text = string, spans = table[], links = table[], inline_anchors = string[] }
-function M.parse_inline(text, ref_defs, depth)
+---@param inline_ctx? table
+---@return table { text = string, spans = table[], links = table[], inline_anchors = string[], atomic_spans = table[] }
+function M.parse_inline(text, ref_defs, depth, inline_ctx)
   depth = depth or 0
   local out = {}
   local out_len = 0
   local spans = {}
   local links = {}
   local inline_anchors = {}
+  local atomic_spans = {}
 
   local function append_str(s, hl, prio)
     if s == "" then
@@ -341,11 +634,56 @@ function M.parse_inline(text, ref_defs, depth)
     -- Backslash escape
     if ch == "\\" and i < n then
       local nxt = text:sub(i + 1, i + 1)
-      if nxt:match("[\\`*_{}%[%]%(%)#+.!|~<>-]") then
+      if nxt:match("[\\`*_{}%[%]%(%)#+.!|~<>%$-]") then
         append_str(nxt, nil)
         i = i + 2
       else
         append_str(ch, nil)
+        i = i + 1
+      end
+    -- Inline LaTeX math $...$
+    elseif ch == "$" then
+      local inner, close_i = match_inline_dollar(text, i)
+      if inner and close_i then
+        local norm_tex = vim.trim(inner)
+        local placed_img = false
+        if inline_ctx and inline_ctx.use_driver_inline_math and norm_tex ~= "" then
+          local spec = {
+            kind = "inline_math",
+            tex = norm_tex,
+            max_cols = math.max(8, math.min(64, (inline_ctx.width or 80) - 4)),
+            scale = inline_ctx.latex_default_scale or 1.0,
+            base_factor = inline_ctx.latex_base_factor,
+            mathtext_fontset = inline_ctx.mathtext_fontset,
+            fg = inline_ctx.math_fg,
+          }
+          spec.key = driver.make_key(spec, inline_ctx.cell_w, inline_ctx.cell_h)
+          local cached = driver.get_cached(spec.key)
+          if cached and cached.ok and cached.png_b64 then
+            local img = graphics.transmit_png_exact(inline_ctx.bufnr, cached.png_b64, cached.cols, cached.rows)
+            if img.supported then
+              local plines = graphics.placeholder_lines(img)
+              local pl = plines[1] or ""
+              if pl ~= "" then
+                local start_b = out_len
+                table.insert(out, pl)
+                out_len = out_len + #pl
+                table.insert(spans, { col = start_b, end_col = out_len, hl = img.hl, priority = 220 })
+                table.insert(atomic_spans, { bs = start_b, be = out_len, w = cached.cols })
+                placed_img = true
+              end
+            end
+          elseif cached == nil and inline_ctx.pending_driver_blocks then
+            table.insert(inline_ctx.pending_driver_blocks, spec)
+          end
+        end
+        if not placed_img then
+          local uni = M.tex_to_unicode(norm_tex)
+          append_str(uni ~= "" and uni or norm_tex, "PyoMdMath", 212)
+        end
+        i = close_i + 1
+      else
+        append_str("$", nil)
         i = i + 1
       end
     -- Inline `code`
@@ -505,7 +843,7 @@ function M.parse_inline(text, ref_defs, depth)
       end
     else
       -- Batch plain runs up to next special marker
-      local next_special = text:find("[\\`%[%*_~<]", i + 1)
+      local next_special = text:find("[\\`%[%*_~<%$]", i + 1)
       local chunk = next_special and text:sub(i, next_special - 1) or text:sub(i)
       append_str(chunk, nil)
       i = i + #chunk
@@ -517,6 +855,7 @@ function M.parse_inline(text, ref_defs, depth)
     spans = spans,
     links = links,
     inline_anchors = inline_anchors,
+    atomic_spans = atomic_spans,
   }
 end
 
@@ -578,8 +917,57 @@ local function wrap_styled(parsed, width, first_prefix, cont_prefix, prefix_hl, 
     cur = new_seg(false)
   end
 
+  local function split_hard_units(tok)
+    local atomics = parsed.atomic_spans
+    if not atomics or #atomics == 0 then
+      return utf8_chars(tok.text)
+    end
+    local units = {}
+    local pos = tok.bs
+    while pos < tok.be do
+      local matched_atom = nil
+      for _, sp in ipairs(atomics) do
+        if pos >= sp.bs and pos < sp.be then
+          matched_atom = sp
+          break
+        end
+      end
+      if matched_atom then
+        local s_off = pos - tok.bs
+        local e_off = math.min(tok.be, matched_atom.be) - tok.bs
+        local sub_txt = tok.text:sub(s_off + 1, e_off)
+        table.insert(units, {
+          bs = s_off,
+          be = e_off,
+          ch = sub_txt,
+          w = (pos == matched_atom.bs and matched_atom.be <= tok.be) and (matched_atom.w or strw(sub_txt)) or strw(sub_txt),
+        })
+        pos = math.min(tok.be, matched_atom.be)
+      else
+        local next_atom = tok.be
+        for _, sp in ipairs(atomics) do
+          if sp.bs > pos and sp.bs < next_atom then
+            next_atom = sp.bs
+          end
+        end
+        local s_off = pos - tok.bs
+        local e_off = next_atom - tok.bs
+        for _, c in ipairs(utf8_chars(tok.text:sub(s_off + 1, e_off))) do
+          table.insert(units, {
+            bs = s_off + c.bs,
+            be = s_off + c.be,
+            ch = c.ch,
+            w = c.w,
+          })
+        end
+        pos = next_atom
+      end
+    end
+    return units
+  end
+
   local function push_hard_word(tok)
-    local chars = utf8_chars(tok.text)
+    local chars = split_hard_units(tok)
     local idx = 1
     while idx <= #chars do
       if cur.cur_w >= cur.max_w and #cur.pieces > 0 then
@@ -1600,11 +1988,11 @@ function M.render(raw_lines, ctx)
     elseif split_inline_dd(line) then
       local pre, inner, post = split_inline_dd(line)
       if pre ~= "" then
-        wrap_styled(M.parse_inline(pre, ctx.ref_defs), width, "", "", nil, nil, ctx)
+        wrap_styled(M.parse_inline(pre, ctx.ref_defs, 0, ctx), width, "", "", nil, nil, ctx)
       end
       render_math_block(inner, width, ctx)
       if post ~= "" then
-        wrap_styled(M.parse_inline(post, ctx.ref_defs), width, "", "", nil, nil, ctx)
+        wrap_styled(M.parse_inline(post, ctx.ref_defs, 0, ctx), width, "", "", nil, nil, ctx)
       end
       i = i + 1
 
@@ -1692,7 +2080,7 @@ function M.render(raw_lines, ctx)
         table.insert(ctx.lines, "▌ ")
         table.insert(ctx.hl_ops, { line = idx - 1, col = 0, end_col = #"▌ ", hl = "PyoMdQuote", priority = 200 })
       else
-        wrap_styled(M.parse_inline(joined, ctx.ref_defs), width, "▌ ", "▌ ", "PyoMdQuote", "PyoMdQuote", ctx)
+        wrap_styled(M.parse_inline(joined, ctx.ref_defs, 0, ctx), width, "▌ ", "▌ ", "PyoMdQuote", "PyoMdQuote", ctx)
       end
 
     -- Task list, bullet list, or ordered list
@@ -1737,7 +2125,7 @@ function M.render(raw_lines, ctx)
         table.insert(item_parts, vim.trim(raw_lines[i]))
         i = i + 1
       end
-      wrap_styled(M.parse_inline(table.concat(item_parts, " "), ctx.ref_defs), width, first_pref, cont_pref, pref_hl, nil, ctx)
+      wrap_styled(M.parse_inline(table.concat(item_parts, " "), ctx.ref_defs, 0, ctx), width, first_pref, cont_pref, pref_hl, nil, ctx)
 
     -- Paragraph (reflow consecutive prose lines)
     else
@@ -1747,7 +2135,7 @@ function M.render(raw_lines, ctx)
         table.insert(p_parts, vim.trim(raw_lines[i]))
         i = i + 1
       end
-      wrap_styled(M.parse_inline(table.concat(p_parts, " "), ctx.ref_defs), width, "", "", nil, nil, ctx)
+      wrap_styled(M.parse_inline(table.concat(p_parts, " "), ctx.ref_defs, 0, ctx), width, "", "", nil, nil, ctx)
     end
   end
 end

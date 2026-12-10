@@ -4,23 +4,17 @@
 
 # pyo.nvim
 
-Pyo is a tool for `ipynb` files that lets you easily run code, display figures, and render LaTex directly inside your session's pane. By binding the Jupyter runtime to the session, Pyo also ensures that no waste is left over when the session is terminated. It also works great for `.md` files.
+Pyo is a tool for `ipynb` files that lets you easily run code, display figures, and render LaTex directly inside your Neovim session. By binding the Jupyter runtime to the session, Pyo also ensures that no waste is left over when the session is terminated. It also works great for `.md` files.
 
 
 ## Showcase
 
-Here is one example:
+Here is an example:
 
 <p align="center">
   <img src="assets/showcase_preview.png" alt="pyo.nvim rendered notebook preview" width="840" />
 </p>
 
-
-Here is the same example but different: 
-
-<p align="center">
-  <img src="assets/showcase_split.png" alt="pyo.nvim side-by-side live preview" width="840" />
-</p>
 
 ## Features
 
@@ -92,6 +86,8 @@ Run `:Jinstall!` to delete and recreate the virtualenv cleanly. If you already m
 |---|---|
 | `:Jstart` | Start the session-bound Jupyter server for this Neovim session |
 | `:Jstop` | Stop the Jupyter server, all active kernels, and remove ephemeral session venvs |
+| `:Jinterrupt` | Interrupt the running Jupyter kernel for the current `.ipynb` file |
+| `:Jrestart` | Restart the Jupyter kernel for the current `.ipynb` (preserves session venv) |
 | `:Jr <N>` | Run code cell `N` in the current `.ipynb` (auto-runs unexecuted/edited prerequisites) |
 | `:Jr! <N>` | Run code cell `N` directly without prerequisite resolution |
 | `:Jr <A>-<B>` | Run code cells `A..B` (supports reverse order like `:Jr 3-1`; errors if out of range) |
@@ -140,6 +136,7 @@ require("pyo").setup({
     enabled = true,
     headings = "auto",          -- "auto" | "graphics" | "text"
     math = true,
+    inline_math = true,         -- render inline $...$ as 1-row transparent Kitty PNGs + Unicode fallback
     font_family = "Computer Modern",
     font = nil,                 -- optional path to regular TTF/OTF/TTC
     font_bold = nil,            -- optional path to bold TTF/OTF/TTC
@@ -160,4 +157,3 @@ require("pyo").setup({
 
 - **macOS & Linux** are officially supported; Windows support is experimental (POSIX process groups and `/dev/tty` Kitty graphics passthrough are skipped on Windows, while notebook editing, kernel execution, and styled text preview still function).
 - **Same preview in multiple splits**: Viewing the *exact same* preview buffer simultaneously in two windows of different widths renders at the narrowest visible window width to avoid reflow oscillation.
-- **Inline prose math**: Single-dollar expressions embedded mid-sentence (`let $x$ be...`) remain literal text; standalone `$ ... $`, `$$ ... $$`, and `\begin{...}` display math blocks render as numbered equations.

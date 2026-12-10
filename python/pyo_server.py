@@ -542,6 +542,7 @@ def resolve_execution_plan(
 
     target_set = set(targets)
     prereqs: set[int] = set()
+    direct_deps: dict[int, set[int]] = {}
     worklist: list[int] = list(targets)
     visited: set[int] = set()
 
@@ -550,32 +551,39 @@ def resolve_execution_plan(
         if cur in visited:
             continue
         visited.add(cur)
+        deps_of_cur = direct_deps.setdefault(cur, set())
 
         for sym in uses_map.get(cur, ()):
             defining = [j for j in all_cells if j < cur and sym in defs_map.get(j, ())]
             if defining:
                 d = max(defining)
+                deps_of_cur.add(d)
                 if d not in prereqs and d not in target_set:
                     prereqs.add(d)
                     worklist.append(d)
                 for m in all_cells:
                     if d < m < cur and sym in mutates_map.get(m, ()):
+                        deps_of_cur.add(m)
+                        direct_deps.setdefault(m, set()).add(d)
                         if m not in prereqs and m not in target_set:
                             prereqs.add(m)
                             worklist.append(m)
             else:
                 for j in all_cells:
                     if j < cur and star_map.get(j, False):
+                        deps_of_cur.add(j)
                         if j not in prereqs and j not in target_set:
                             prereqs.add(j)
                             worklist.append(j)
 
-    needed_deps = sorted(
-        p
-        for p in prereqs
-        if p not in target_set
-        and executed_hashes.get(p) != _code_hash(all_cells.get(p, ""))
-    )
+    dirty: set[int] = set()
+    for p in sorted(prereqs):
+        if executed_hashes.get(p) != _code_hash(all_cells.get(p, "")) or any(
+            u in dirty for u in direct_deps.get(p, ())
+        ):
+            dirty.add(p)
+
+    needed_deps = sorted(dirty)
     return needed_deps, needed_deps + list(targets)
 
 
@@ -626,6 +634,8 @@ class NotebookKernelSession:
         self.client = client
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
+        self.interrupt_event = threading.Event()
+        self.restarting_event = threading.Event()
         self.msg_to_cell: dict[str, int] = {}
         self.idle_events: dict[str, threading.Event] = {}
         self.output_msg_id_to_comm: dict[str, str] = {}
@@ -832,7 +842,12 @@ class NotebookKernelSession:
             reply_error: dict[str, t.Any] | None = None
 
             deadline = time.monotonic() + 3600.0
-            while time.monotonic() < deadline and not _SHUTTING_DOWN.is_set():
+            while (
+                time.monotonic() < deadline
+                and not _SHUTTING_DOWN.is_set()
+                and not self.restarting_event.is_set()
+                and not self.stop_event.is_set()
+            ):
                 try:
                     reply = self.client.get_shell_msg(timeout=0.2)
                 except queue.Empty:
@@ -853,7 +868,8 @@ class NotebookKernelSession:
                     execution_count = rc.get("execution_count")
                     break
 
-            idle_ev.wait(timeout=5.0)
+            if not self.restarting_event.is_set() and not self.stop_event.is_set():
+                idle_ev.wait(timeout=5.0)
             elapsed_ms = int((time.monotonic() - t0) * 1000)
 
             with self.lock:
@@ -901,12 +917,42 @@ class NotebookKernelSession:
         )
         self.client.shell_channel.send(msg)
 
+    def interrupt(self) -> None:
+        self.interrupt_event.set()
+        self.km.interrupt_kernel()
+
+    def restart(self) -> None:
+        self.interrupt_event.set()
+        self.restarting_event.set()
+        with self.lock:
+            for ev in self.idle_events.values():
+                ev.set()
+        with self.exec_lock:
+            try:
+                with self.lock:
+                    self.msg_to_cell.clear()
+                    self.idle_events.clear()
+                    self.output_msg_id_to_comm.clear()
+                    self.output_comm_outputs.clear()
+                    self.output_comm_pending_clear.clear()
+                self.executed_hashes.clear()
+                self.km.restart_kernel(now=True)
+                self.client.wait_for_ready(timeout=30)
+            finally:
+                self.restarting_event.clear()
+                self.interrupt_event.clear()
+
     def close(self) -> None:
         self.stop_event.set()
         try:
             self.client.stop_channels()
         except Exception:
             pass
+        if (
+            self.iopub_thread.is_alive()
+            and threading.current_thread() is not self.iopub_thread
+        ):
+            self.iopub_thread.join(timeout=1.5)
 
 
 PYO_TMP_ROOT = os.path.join(tempfile.gettempdir(), "pyo.nvim")
@@ -1177,6 +1223,33 @@ class PyoServer:
         with self.session_lock:
             return self.sessions.get(norm)
 
+    def restart_session(
+        self, notebook_path: str, kernelspec: str | None = None
+    ) -> NotebookKernelSession:
+        norm = os.path.abspath(notebook_path)
+        sess = self.get_session(norm)
+        if sess is not None and sess.km.is_alive():
+            sess.interrupt_event.set()
+            sess.restarting_event.set()
+            with sess.lock:
+                for ev in sess.idle_events.values():
+                    ev.set()
+            with sess.exec_lock:
+                sess.close()
+                sess.km.restart_kernel(now=True)
+                client = sess.km.client()
+                client.start_channels()
+                client.wait_for_ready(timeout=30)
+                new_sess = NotebookKernelSession(norm, sess.kernel_id, sess.km, client)
+                with self.session_lock:
+                    self.sessions[norm] = new_sess
+                return new_sess
+        with self.session_lock:
+            stale = self.sessions.pop(norm, None)
+            if stale is not None:
+                stale.close()
+        return self.ensure_session(norm, kernelspec)
+
     def shutdown_all(self) -> None:
         with self._shutdown_lock:
             if self._did_shutdown:
@@ -1359,6 +1432,7 @@ def main() -> int:
                 try:
                     sess = _SERVER.ensure_session(nb, ks)
                     with sess.batch_lock:
+                        sess.interrupt_event.clear()
                         if do_deps:
                             deps, plan = resolve_execution_plan(
                                 cells_map, tgts, sess.executed_hashes
@@ -1375,8 +1449,20 @@ def main() -> int:
                                     }
                                 )
                         for cn in plan:
+                            if (
+                                sess.interrupt_event.is_set()
+                                or sess.restarting_event.is_set()
+                            ):
+                                all_ok = False
+                                break
                             code = cells_map.get(cn, "")
                             st = sess.execute_cell(rid, cn, code)
+                            if (
+                                sess.interrupt_event.is_set()
+                                or sess.restarting_event.is_set()
+                            ):
+                                all_ok = False
+                                break
                             if st != "ok":
                                 all_ok = False
                                 if stop_err:
@@ -1420,6 +1506,76 @@ def main() -> int:
                 )
 
             threading.Thread(target=_run_batch, daemon=True).start()
+        elif cmd == "interrupt":
+            nb = req.get("notebook", "")
+
+            def _do_interrupt(
+                notebook_path: str = nb, rid: t.Any = req_id
+            ) -> None:
+                norm_nb = os.path.abspath(notebook_path) if notebook_path else ""
+                sess = _SERVER.get_session(notebook_path)
+                if sess is None or not sess.km.is_alive():
+                    emit(
+                        {
+                            "id": rid,
+                            "event": "status_info",
+                            "notebook": norm_nb,
+                            "message": "pyo: no active kernel to interrupt",
+                        }
+                    )
+                    return
+                try:
+                    sess.interrupt()
+                    emit(
+                        {
+                            "id": rid,
+                            "event": "kernel_interrupted",
+                            "notebook": norm_nb,
+                            "ok": True,
+                        }
+                    )
+                except Exception as exc:
+                    emit(
+                        {
+                            "id": rid,
+                            "event": "server_error",
+                            "notebook": norm_nb,
+                            "error": str(exc),
+                        }
+                    )
+
+            threading.Thread(target=_do_interrupt, daemon=True).start()
+        elif cmd == "restart":
+            nb = req.get("notebook", "")
+            ks = req.get("kernelspec")
+
+            def _do_restart(
+                notebook_path: str = nb,
+                kernelspec: str | None = ks,
+                rid: t.Any = req_id,
+            ) -> None:
+                norm_nb = os.path.abspath(notebook_path) if notebook_path else ""
+                try:
+                    _SERVER.restart_session(notebook_path, kernelspec)
+                    emit(
+                        {
+                            "id": rid,
+                            "event": "kernel_restarted",
+                            "notebook": norm_nb,
+                            "ok": True,
+                        }
+                    )
+                except Exception as exc:
+                    emit(
+                        {
+                            "id": rid,
+                            "event": "server_error",
+                            "notebook": norm_nb,
+                            "error": str(exc),
+                        }
+                    )
+
+            threading.Thread(target=_do_restart, daemon=True).start()
         elif cmd == "comm_update":
             sess = _SERVER.get_session(req.get("notebook", ""))
             if sess is not None:

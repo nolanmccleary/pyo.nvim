@@ -11,6 +11,7 @@ local driver_opts = {
   enabled = true,
   headings = "auto", -- "auto" | "graphics" | "text"
   math = true,
+  inline_math = true,
   font = nil,
   font_bold = nil,
 }
@@ -25,7 +26,7 @@ local resolved_python = nil
 local stdout_buf = ""
 local next_req_id = 0
 
-local MAX_CACHE = 512
+local MAX_CACHE = 2048
 local cache = {} -- key -> result table
 local cache_order = {} -- list of keys
 local in_flight = {} -- key -> true
@@ -52,6 +53,7 @@ function M.setup(opts)
     enabled = (d.enabled ~= false),
     headings = d.headings or "auto",
     math = (d.math ~= false),
+    inline_math = (d.inline_math ~= false),
     font = d.font,
     font_bold = d.font_bold,
   }
@@ -68,6 +70,14 @@ end
 function M.should_use_math(opts)
   local d = (opts and opts.driver) or driver_opts
   if d.enabled == false or d.math == false or unavailable then
+    return false
+  end
+  return graphics.is_supported()
+end
+
+function M.should_use_inline_math(opts)
+  local d = (opts and opts.driver) or driver_opts
+  if d.enabled == false or d.math == false or d.inline_math == false or unavailable then
     return false
   end
   return graphics.is_supported()

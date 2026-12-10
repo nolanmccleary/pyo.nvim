@@ -75,6 +75,40 @@ class DriverUnitTests(unittest.TestCase):
             png = base64.b64decode(item["png_b64"])
             self.assertTrue(png.startswith(b"\x89PNG"))
 
+    def test_inline_math_render(self) -> None:
+        from PIL import Image
+
+        exprs = ["x", r"\alpha_k + \beta", r"\frac{a}{b}", r"\mathbf{P}_{k|k-1}"]
+        blocks = [
+            {
+                "key": f"im-{i}",
+                "kind": "inline_math",
+                "tex": tex,
+                "max_cols": 40,
+                "mathtext_fontset": "cm",
+                "fg": "#e6e6e6",
+            }
+            for i, tex in enumerate(exprs)
+        ]
+        res = drv._handle_render_blocks({
+            "id": 9,
+            "cell_w": 10.0,
+            "cell_h": 22.0,
+            "blocks": blocks,
+        })
+        self.assertEqual(res["event"], "rendered_blocks")
+        for item in res["results"]:
+            self.assertTrue(item["ok"], item)
+            self.assertEqual(item["rows"], 1)
+            self.assertGreaterEqual(item["cols"], 1)
+            png = base64.b64decode(item["png_b64"])
+            self.assertTrue(png.startswith(b"\x89PNG"))
+            im = Image.open(io.BytesIO(png))
+            self.assertEqual(im.mode, "RGBA")
+            self.assertEqual(im.size, (item["px_w"], item["px_h"]))
+            # Corner pixel must stay transparent
+            self.assertEqual(im.getpixel((0, 0))[3], 0)
+
     def test_non_png_image_conversion(self) -> None:
         from PIL import Image
 

@@ -1056,6 +1056,31 @@ function M.on_server_event(ev)
   if kind == "kernel_started" and ev.notebook then
     vim.notify("pyo: kernel ready (" .. tostring(ev.python or "python") .. ")", vim.log.levels.INFO)
     return
+  elseif (kind == "kernel_interrupted" or kind == "kernel_restarted") and ev.notebook then
+    for _, entry in ipairs(find_buffers_for_notebook(ev.notebook)) do
+      local st = entry.state
+      local changed = false
+      if kind == "kernel_restarted" then
+        st.pending_clear = {}
+      end
+      for _, cell in ipairs(st.nb.cells or {}) do
+        if cell.status == "running" then
+          cell.status = "idle"
+          changed = true
+        end
+      end
+      if changed then
+        render.render_plaintext_stubs(entry.bufnr, st)
+        if preview_visible(st) then
+          render_preview(entry.bufnr, st, nil)
+        end
+      end
+    end
+    vim.notify(
+      kind == "kernel_restarted" and "pyo: kernel restarted" or "pyo: kernel interrupted",
+      vim.log.levels.INFO
+    )
+    return
   elseif kind == "ephemeral_venv_ready" and ev.notebook then
     vim.notify(
       "pyo: ephemeral venv ready (" .. vim.fn.fnamemodify(ev.repo_root or "", ":t") .. ")",

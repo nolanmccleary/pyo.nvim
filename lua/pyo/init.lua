@@ -30,6 +30,7 @@ local defaults = {
     enabled = true,
     headings = "auto", -- "auto" | "graphics" | "text"
     math = true,
+    inline_math = true,
     font_family = "Computer Modern",
     font = nil,
     font_bold = nil,
@@ -150,6 +151,14 @@ end
 
 function M.stop()
   return commands.stop({ silent = false })
+end
+
+function M.interrupt()
+  return commands.interrupt()
+end
+
+function M.restart()
+  return commands.restart()
 end
 
 function M.run_cells(arg, opts)

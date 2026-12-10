@@ -331,6 +331,44 @@ function M.execute_batch(_bufnr, filepath, targets, all_cells, opts)
   return true, nil
 end
 
+function M.interrupt(filepath)
+  if not M.running then
+    return false, "pyo: Jupyter server not started — run :Jstart first"
+  end
+  local norm = vim.fs.normalize(filepath)
+  queues[norm] = {}
+  batch_queues[norm] = {}
+  local ok = send_json({
+    cmd = "interrupt",
+    notebook = norm,
+  })
+  if not ok then
+    return false, "pyo: failed to send interrupt command"
+  end
+  return true, nil
+end
+
+function M.restart(filepath, opts)
+  if not M.running then
+    return false, "pyo: Jupyter server not started — run :Jstart first"
+  end
+  opts = opts or {}
+  local norm = vim.fs.normalize(filepath)
+  queues[norm] = {}
+  batch_queues[norm] = {}
+  active[norm] = nil
+  batch_active[norm] = nil
+  local ok = send_json({
+    cmd = "restart",
+    notebook = norm,
+    kernelspec = opts.kernelspec,
+  })
+  if not ok then
+    return false, "pyo: failed to send restart command"
+  end
+  return true, nil
+end
+
 function M.send_comm_update(filepath, comm_id, state)
   if not M.running then
     return false

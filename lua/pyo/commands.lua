@@ -1,4 +1,4 @@
--- Official user commands (:Jstart, :Jstop, :Jr, :Ja, :Jview, :Jsl, :Jf, :Jinstall).
+-- Official user commands (:Jstart, :Jstop, :Jinterrupt, :Jrestart, :Jr, :Ja, :Jview, :Jsl, :Jf, :Jinstall).
 
 local buffer = require("pyo.buffer")
 local fonts = require("pyo.fonts")
@@ -31,6 +31,41 @@ end
 
 function M.stop(opts)
   return server.stop(opts)
+end
+
+--- Interrupt the kernel bound to the current .ipynb notebook.
+---@return boolean, string|nil
+function M.interrupt()
+  local bufnr, state_or_err = buffer.get_target_notebook()
+  if not bufnr then
+    vim.notify(state_or_err, vim.log.levels.ERROR)
+    return false, state_or_err
+  end
+  local ok, err = server.interrupt(state_or_err.filepath)
+  if not ok then
+    vim.notify(err, vim.log.levels.ERROR)
+    return false, err
+  end
+  return true, nil
+end
+
+--- Restart the kernel bound to the current .ipynb notebook (preserves session venv).
+---@return boolean, string|nil
+function M.restart()
+  local bufnr, state_or_err = buffer.get_target_notebook()
+  if not bufnr then
+    vim.notify(state_or_err, vim.log.levels.ERROR)
+    return false, state_or_err
+  end
+  local state = state_or_err
+  local ok, err = server.restart(state.filepath, {
+    kernelspec = get_kernelspec_name(state.nb),
+  })
+  if not ok then
+    vim.notify(err, vim.log.levels.ERROR)
+    return false, err
+  end
+  return true, nil
 end
 
 --- Run a single code cell or range (e.g. "1", "1-3", "3-1") on target .ipynb.
@@ -253,6 +288,14 @@ function M.register(opts)
   vim.api.nvim_create_user_command("Jstop", function()
     M.stop({ silent = false })
   end, { desc = "Stop session-bound Jupyter server" })
+
+  vim.api.nvim_create_user_command("Jinterrupt", function()
+    M.interrupt()
+  end, { desc = "Interrupt running kernel for current .ipynb notebook" })
+
+  vim.api.nvim_create_user_command("Jrestart", function()
+    M.restart()
+  end, { desc = "Restart kernel for current .ipynb notebook (keeps session venv)" })
 
   vim.api.nvim_create_user_command("Jr", function(cmd_opts)
     M.run_range(cmd_opts.args, { bang = cmd_opts.bang })
