@@ -17,6 +17,9 @@ M.opts = {}
 local states = {} -- src_buf -> state
 local preview_to_source = {} -- preview_buf -> src_buf
 local last_editing_buf = nil
+local latex_default_scale = 1.0
+local latex_min_scale = 0.5
+local latex_max_scale = 3.0
 
 local RENDERED_WIDGET_KEYS = {
   "h", "l", "<Left>", "<Right>", "-", "+", "H", "L", "<CR>", "<Space>", "<LeftMouse>",
@@ -24,6 +27,19 @@ local RENDERED_WIDGET_KEYS = {
 
 function M.setup(opts)
   M.opts = opts or {}
+  local l = M.opts.latex or {}
+  local min_s = tonumber(l.min_scale) or 0.5
+  local max_s = tonumber(l.max_scale) or 3.0
+  if min_s <= 0 then
+    min_s = 0.1
+  end
+  if max_s < min_s then
+    max_s = min_s
+  end
+  latex_min_scale = min_s
+  latex_max_scale = max_s
+  local def_s = tonumber(l.default_scale) or 1.0
+  latex_default_scale = math.max(min_s, math.min(max_s, def_s))
 end
 
 function M.get_state(bufnr)
@@ -151,9 +167,9 @@ local function render_preview(src_buf, state, target_win)
 
   local pending_blocks
   if state.kind == "markdown" then
-    pending_blocks = render.render_markdown_buffer(pbuf, state, M.opts, pwin)
+    pending_blocks = render.render_markdown_buffer(pbuf, state, M.opts, pwin, latex_default_scale)
   else
-    pending_blocks = render.render_buffer(pbuf, state, M.opts, pwin)
+    pending_blocks = render.render_buffer(pbuf, state, M.opts, pwin, latex_default_scale)
   end
   vim.bo[pbuf].modified = false
 
@@ -412,6 +428,8 @@ function M.attach_markdown(bufnr, filepath)
       norm_path = vim.fs.normalize(filepath),
       raw_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false),
       link_lines = {},
+      latex_sizes = {},
+      math_count = 0,
       preview_buf = nil,
       render_gen = 0,
       rendered_width = nil,
@@ -456,6 +474,8 @@ function M.on_buf_read(bufnr, filepath)
     widget_lines = {},
     link_lines = {},
     pending_clear = {},
+    latex_sizes = {},
+    math_count = 0,
     preview_buf = nil,
     render_gen = 0,
     rendered_width = nil,
@@ -594,19 +614,87 @@ function M.reflow_visible()
   end
 end
 
---- Clear cached rendered headings/math and re-render visible previews on theme change.
-function M.on_colorscheme()
-  driver.clear_cache()
+local function rerender_visible_previews()
+  local rendered_srcs = {}
   for _, win in ipairs(vim.api.nvim_list_wins()) do
     if vim.api.nvim_win_is_valid(win) then
       local pbuf = vim.api.nvim_win_get_buf(win)
       local src_buf = preview_to_source[pbuf]
       local state = src_buf and states[src_buf]
-      if state then
+      if state and not rendered_srcs[src_buf] then
+        rendered_srcs[src_buf] = true
         render_preview(src_buf, state, win)
       end
     end
   end
+end
+
+local function count_buffer_math(src_buf, state)
+  if state.kind == "markdown" then
+    local raw = vim.api.nvim_buf_get_lines(src_buf, 0, -1, false)
+    local total = markdown.count_math_blocks(raw)
+    state.math_count = total
+    return total
+  end
+  M.sync_from_plaintext(src_buf)
+  local total = 0
+  for _, cell in ipairs((state.nb and state.nb.cells) or {}) do
+    if cell.cell_type == "markdown" then
+      local src = cell.source or ""
+      if src:sub(-1) == "\n" then
+        src = src:sub(1, -2)
+      end
+      local lines = (src == "") and {} or vim.split(src, "\n", { plain = true })
+      total = total + markdown.count_math_blocks(lines)
+    end
+  end
+  state.math_count = total
+  return total
+end
+
+function M.get_latex_scale()
+  return latex_default_scale
+end
+
+function M.get_latex_bounds()
+  return latex_min_scale, latex_max_scale
+end
+
+function M.rerender_visible()
+  rerender_visible_previews()
+end
+
+--- Set session-wide default LaTeX scale and refresh visible previews.
+function M.set_latex_scale(size)
+  latex_default_scale = size
+  rerender_visible_previews()
+end
+
+--- Set per-block LaTeX scale override for numbered math block idx in src_buf.
+---@return boolean, string|nil
+function M.set_latex_block_scale(src_buf, idx, size)
+  local state = states[src_buf]
+  if not state then
+    return false, "pyo: current file is not an .ipynb or markdown file"
+  end
+  local total = count_buffer_math(src_buf, state)
+  if total == 0 then
+    return false, "pyo: current file has no LaTeX blocks"
+  end
+  if idx < 1 or idx > total then
+    return false, string.format("pyo: LaTeX block %d out of range (1..%d)", idx, total)
+  end
+  state.latex_sizes[idx] = size
+  if preview_visible(state) then
+    render_preview(src_buf, state, nil)
+  end
+  return true, nil
+end
+
+--- Clear cached rendered headings/math and re-render visible previews on theme change.
+function M.on_colorscheme()
+  driver.clear_cache()
+  rerender_visible_previews()
 end
 
 function M.on_buf_unload(bufnr)

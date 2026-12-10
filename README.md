@@ -13,6 +13,9 @@ Native `.ipynb` notebook editing, session-bound Jupyter kernel execution, and a 
 | `:Jr <A>-<B>` | Run code cells `A` through `B` (supports reverse order like `:Jr 3-1`; fails if any cell is out of range) |
 | `:Ja` | Run all code cells in the current `.ipynb` file |
 | `:Jview` | Toggle the current window between editable source and its dedicated live-synced preview buffer |
+| `:Jsl <size>` | Set session-wide default LaTeX render scale (`0.5`–`3.0` default, configurable) |
+| `:Jsl <index> <size>` | Override LaTeX scale for numbered LaTeX block `<index>` in the current file |
+| `:Jf [name]` | Open Telescope / fuzzy font picker to switch renderer font (or pass family name / `reset`) |
 
 ## Side-by-Side Live Preview
 
@@ -33,10 +36,18 @@ Example `lazy.nvim` spec:
   lazy = false,
   opts = {
     graphics = "auto", -- "auto" | "kitty" | "off"
+    latex = {
+      default_scale = 1.0,
+      min_scale = 0.5,
+      max_scale = 3.0,
+      base_factor = 1.46,
+      mathtext_fontset = "cm", -- "cm" | "stix" | "stixsans" | "dejavusans" | "dejavuserif"
+    },
     driver = {
       enabled = true,
       headings = "auto", -- "auto" | "graphics" | "text"
       math = true,
+      font_family = "Computer Modern",
       font = nil,        -- optional path to regular TTF/OTF font
       font_bold = nil,   -- optional path to bold TTF/OTF font
     },
@@ -53,6 +64,8 @@ Example `lazy.nvim` spec:
       ["jr!"] = "Jr!",
       ja      = "Ja",
       jview   = "Jview",
+      jsl     = "Jsl",
+      jf      = "Jf",
     }) do
       vim.cmd(string.format(
         "cnoreabbrev <expr> %s (getcmdtype() == ':' && getcmdline() ==# '%s') ? '%s' : '%s'",
@@ -67,7 +80,7 @@ Example `lazy.nvim` spec:
 
 - **Unified VS Code-style Markdown + Notebook Rendering**:
   - Dynamically wraps paragraphs, headings, lists, blockquotes, tables, and boxed code blocks to the current window width and automatically reflows on `WinResized` / `VimResized` (e.g. zooming in/out).
-  - Terminal-agnostic persistent render driver (`python/pyo_driver.py`) renders theme-matched, transparent-background scaled `H1`–`H3` headings (defaulting to bundled **Computer Modern** `cmb10` with per-glyph Unicode fallback, overridable via `opts.driver.font*`) and `$$...$$` LaTeX math (via lazy `matplotlib.mathtext` Computer Modern, no external TeX install required), using real terminal cell pixel dimensions (`TIOCGWINSZ` / tmux) and degrading seamlessly to crisp styled text on non-graphics terminals.
+  - Terminal-agnostic persistent render driver (`python/pyo_driver.py`) renders theme-matched, transparent-background scaled `H1`–`H3` headings (defaulting to bundled **Computer Modern** `cmb10` with per-glyph Unicode fallback, overridable via `opts.driver.font*`) and numbered `$$...$$` / standalone `$ ... $` LaTeX math blocks (`[1]`, `[2]`, … via lazy `matplotlib.mathtext` Computer Modern, respecting internal LaTeX size commands like `\small`/`\Large`/`\huge` relative to `:Jsl`), using real terminal cell pixel dimensions (`TIOCGWINSZ` / tmux) and degrading seamlessly to crisp styled text on non-graphics terminals.
   - Strips raw markdown delimiters (`**bold**`, `*italic*`, `` `code` ``, `~~strike~~`, `[label](url)`), renders Unicode box tables with alignment, renders local `.png` images inline in `.md` files via Kitty Unicode placeholders, and opens links under cursor with `<CR>`.
 - **Portable Graphics Transport**:
   - Uses `vim.uv.os_tmpdir()` for session-scoped temp PNGs locally (`t=f`), and automatically switches to chunked direct base64 streaming (`t=d`) with zero temp files over `SSH_CONNECTION` / `SSH_TTY` / `SSH_CLIENT`.

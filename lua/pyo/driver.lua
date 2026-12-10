@@ -29,6 +29,8 @@ local cache_order = {} -- list of keys
 local in_flight = {} -- key -> true
 local pending_reqs = {} -- req_id -> { keys = {...}, callbacks = { fn... } }
 local key_waiters = {} -- key -> { fn... }
+local cached_fonts = nil
+local fonts_waiters = {} -- req_id -> { fn... }
 
 local function plugin_root()
   local src = debug.getinfo(1, "S").source
@@ -78,12 +80,16 @@ function M.make_key(block, cell_w, cell_h)
     tostring(block.level or ""),
     tostring(block.text or block.tex or ""),
     tostring(block.max_cols or ""),
+    string.format("%.3f", tonumber(block.scale) or 1.0),
+    string.format("%.3f", tonumber(block.base_factor) or 1.46),
     tostring(cw),
     tostring(ch),
     tostring(block.fg or ""),
     tostring(block.accent or ""),
+    tostring(block.font_family or ""),
     tostring(block.font_bold or ""),
     tostring(block.font_regular or ""),
+    tostring(block.mathtext_fontset or ""),
   }
   return vim.fn.sha256(table.concat(parts, "\31"))
 end
@@ -129,6 +135,18 @@ local function handle_line(line)
 
   if ev.event == "shutdown_ok" then
     running = false
+    return
+  end
+
+  if ev.event == "fonts_list" then
+    cached_fonts = ev.fonts or {}
+    local waiters = fonts_waiters[ev.id]
+    fonts_waiters[ev.id] = nil
+    if waiters then
+      for _, fn in ipairs(waiters) do
+        pcall(fn, cached_fonts)
+      end
+    end
     return
   end
 
@@ -328,6 +346,36 @@ function M.request_blocks(blocks, cell_w, cell_h, on_ready)
   return true
 end
 
+--- Discover available bundled and system fonts via pyo_driver.py (cached in Lua).
+---@param on_ready function(fonts: table[])
+function M.list_fonts(on_ready)
+  if cached_fonts ~= nil then
+    vim.schedule(function()
+      pcall(on_ready, cached_fonts)
+    end)
+    return true
+  end
+  if unavailable or not ensure_started() then
+    vim.schedule(function()
+      pcall(on_ready, {})
+    end)
+    return false
+  end
+
+  next_req_id = next_req_id + 1
+  local req_id = next_req_id
+  fonts_waiters[req_id] = { on_ready }
+  local ok = send_json({ id = req_id, cmd = "list_fonts" })
+  if not ok then
+    fonts_waiters[req_id] = nil
+    vim.schedule(function()
+      pcall(on_ready, {})
+    end)
+    return false
+  end
+  return true
+end
+
 function M.clear_cache()
   cache = {}
   cache_order = {}
@@ -349,6 +397,7 @@ function M.stop()
   in_flight = {}
   pending_reqs = {}
   key_waiters = {}
+  fonts_waiters = {}
   return true
 end
 

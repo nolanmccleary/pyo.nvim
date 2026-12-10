@@ -2,6 +2,7 @@
 -- plus compact plaintext virtual-line stubs for .ipynb cells.
 
 local driver = require("pyo.driver")
+local fonts = require("pyo.fonts")
 local graphics = require("pyo.graphics")
 local markdown = require("pyo.markdown")
 local widgets = require("pyo.widgets")
@@ -215,10 +216,11 @@ function M.resolve_hl_hex(hl_name, fallback_hex)
   return (vim.o.background == "light") and "#222222" or "#e6e6e6"
 end
 
-local function build_driver_ctx(opts)
+local function build_driver_ctx(opts, state, latex_default_scale)
   local cs = graphics.get_cell_size()
   local default_fg = M.resolve_hl_hex("Normal")
-  local d_opts = (opts and opts.driver) or {}
+  local active_font = fonts.get_active()
+  local l_opts = (opts and opts.latex) or {}
   return {
     cell_w = cs.cell_w,
     cell_h = cs.cell_h,
@@ -235,8 +237,13 @@ local function build_driver_ctx(opts)
       [3] = M.resolve_hl_hex("PyoBoxBorder", default_fg),
     },
     math_fg = default_fg,
-    font_bold = d_opts.font_bold,
-    font_regular = d_opts.font,
+    font_family = active_font.name,
+    font_bold = active_font.bold,
+    font_regular = active_font.regular,
+    mathtext_fontset = active_font.mathtext_fontset or l_opts.mathtext_fontset or "cm",
+    latex_base_factor = tonumber(l_opts.base_factor) or 1.46,
+    latex_default_scale = latex_default_scale or tonumber(l_opts.default_scale) or 1.0,
+    latex_overrides = (state and state.latex_sizes) or {},
     pending_driver_blocks = {},
   }
 end
@@ -246,8 +253,9 @@ end
 ---@param state table
 ---@param opts? table
 ---@param target_win? integer
+---@param latex_default_scale? number
 ---@return table[]
-function M.render_markdown_buffer(bufnr, state, opts, target_win)
+function M.render_markdown_buffer(bufnr, state, opts, target_win, latex_default_scale)
   if not vim.api.nvim_buf_is_valid(bufnr) then
     return {}
   end
@@ -255,7 +263,8 @@ function M.render_markdown_buffer(bufnr, state, opts, target_win)
 
   local win = (target_win and vim.api.nvim_win_is_valid(target_win)) and target_win or vim.fn.bufwinid(bufnr)
   local width = markdown.compute_width(win, opts)
-  local dctx = build_driver_ctx(opts)
+  local dctx = build_driver_ctx(opts, state, latex_default_scale)
+  local math_counter = { count = 0 }
 
   graphics.begin_render(bufnr)
 
@@ -278,8 +287,14 @@ function M.render_markdown_buffer(bufnr, state, opts, target_win)
     heading_fg = dctx.heading_fg,
     heading_accent = dctx.heading_accent,
     math_fg = dctx.math_fg,
+    font_family = dctx.font_family,
     font_bold = dctx.font_bold,
     font_regular = dctx.font_regular,
+    mathtext_fontset = dctx.mathtext_fontset,
+    latex_base_factor = dctx.latex_base_factor,
+    latex_default_scale = dctx.latex_default_scale,
+    latex_overrides = dctx.latex_overrides,
+    math_counter = math_counter,
     pending_driver_blocks = dctx.pending_driver_blocks,
   })
 
@@ -290,6 +305,7 @@ function M.render_markdown_buffer(bufnr, state, opts, target_win)
   apply_rendered_lines(bufnr, lines, hl_ops)
   graphics.end_render(bufnr)
   state.link_lines = link_lines
+  state.math_count = math_counter.count
   state.rendered_width = width
   state.rendered_cell_w = dctx.cell_w
   state.rendered_cell_h = dctx.cell_h
@@ -301,8 +317,9 @@ end
 ---@param state table
 ---@param opts? table
 ---@param target_win? integer
+---@param latex_default_scale? number
 ---@return table[]
-function M.render_buffer(bufnr, state, opts, target_win)
+function M.render_buffer(bufnr, state, opts, target_win, latex_default_scale)
   if not vim.api.nvim_buf_is_valid(bufnr) then
     return {}
   end
@@ -313,7 +330,8 @@ function M.render_buffer(bufnr, state, opts, target_win)
   local max_img_cols = math.max(16, box_width - 2)
   local max_img_rows = opts.max_image_rows or 22
   local base_dir = vim.fn.fnamemodify(state.filepath or "", ":p:h")
-  local dctx = build_driver_ctx(opts)
+  local dctx = build_driver_ctx(opts, state, latex_default_scale)
+  local math_counter = { count = 0 }
 
   graphics.begin_render(bufnr)
 
@@ -444,8 +462,14 @@ function M.render_buffer(bufnr, state, opts, target_win)
         heading_fg = dctx.heading_fg,
         heading_accent = dctx.heading_accent,
         math_fg = dctx.math_fg,
+        font_family = dctx.font_family,
         font_bold = dctx.font_bold,
         font_regular = dctx.font_regular,
+        mathtext_fontset = dctx.mathtext_fontset,
+        latex_base_factor = dctx.latex_base_factor,
+        latex_default_scale = dctx.latex_default_scale,
+        latex_overrides = dctx.latex_overrides,
+        math_counter = math_counter,
         pending_driver_blocks = dctx.pending_driver_blocks,
       })
     else
@@ -482,6 +506,7 @@ function M.render_buffer(bufnr, state, opts, target_win)
   state.preview_ranges = cell_ranges
   state.widget_lines = widget_lines
   state.link_lines = link_lines
+  state.math_count = math_counter.count
   state.rendered_width = box_width
   state.rendered_cell_w = dctx.cell_w
   state.rendered_cell_h = dctx.cell_h

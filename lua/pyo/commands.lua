@@ -1,6 +1,7 @@
 -- User commands (:Jstart, :Jstop, :Jr, :Ja) and lowercase cmdline abbreviations.
 
 local buffer = require("pyo.buffer")
+local fonts = require("pyo.fonts")
 local notebook = require("pyo.notebook")
 local server = require("pyo.server")
 
@@ -140,9 +141,113 @@ function M.toggle_view()
   return true, nil
 end
 
+local function fmt_bounds()
+  local min_s, max_s = buffer.get_latex_bounds()
+  return string.format("%.2g-%.2g", min_s, max_s)
+end
+
+local function parse_latex_scale(raw)
+  local val = tonumber(raw)
+  local min_s, max_s = buffer.get_latex_bounds()
+  if not val or val < min_s or val > max_s then
+    return nil
+  end
+  return val
+end
+
+--- Set session default LaTeX scale (:Jsl <size>) or per-block override (:Jsl <index> <size>).
+---@param args_str string|nil
+---@return boolean, string|nil
+function M.set_latex_scale(args_str)
+  local trimmed = vim.trim(args_str or "")
+  local bounds = fmt_bounds()
+  if trimmed == "" then
+    vim.notify(
+      string.format("pyo: LaTeX default scale = %.2f (range %s)", buffer.get_latex_scale(), bounds),
+      vim.log.levels.INFO
+    )
+    return true, nil
+  end
+
+  local parts = vim.split(trimmed, "%s+", { trimempty = true })
+  if #parts == 1 then
+    local size = parse_latex_scale(parts[1])
+    if not size then
+      local msg = string.format("pyo: invalid LaTeX size '%s' (must be %s)", parts[1], bounds)
+      vim.notify(msg, vim.log.levels.ERROR)
+      return false, msg
+    end
+    buffer.set_latex_scale(size)
+    vim.notify(string.format("pyo: LaTeX default scale set to %.2f", size), vim.log.levels.INFO)
+    return true, nil
+  elseif #parts == 2 then
+    if not parts[1]:match("^%d+$") then
+      local msg = "pyo: invalid LaTeX index '" .. parts[1] .. "' (expected positive integer)"
+      vim.notify(msg, vim.log.levels.ERROR)
+      return false, msg
+    end
+    local idx = tonumber(parts[1])
+    local size = parse_latex_scale(parts[2])
+    if not size then
+      local msg = string.format("pyo: invalid LaTeX size '%s' (must be %s)", parts[2], bounds)
+      vim.notify(msg, vim.log.levels.ERROR)
+      return false, msg
+    end
+    local bufnr, err = buffer.get_target_viewable()
+    if not bufnr then
+      vim.notify(err, vim.log.levels.ERROR)
+      return false, err
+    end
+    local ok, berr = buffer.set_latex_block_scale(bufnr, idx, size)
+    if not ok then
+      vim.notify(berr, vim.log.levels.ERROR)
+      return false, berr
+    end
+    vim.notify(string.format("pyo: LaTeX [%d] scale set to %.2f", idx, size), vim.log.levels.INFO)
+    return true, nil
+  end
+
+  local msg = string.format("pyo: usage: :Jsl <size> | :Jsl <index> <size> (size in %s)", bounds)
+  vim.notify(msg, vim.log.levels.ERROR)
+  return false, msg
+end
+
+--- Open interactive font picker (:Jf) or select a font directly (:Jf <name|reset>).
+---@param args_str? string
+---@param on_done? function(ok: boolean, res_or_err: table|string)
+function M.select_font(args_str, on_done)
+  local trimmed = vim.trim(args_str or "")
+  if trimmed == "" then
+    fonts.open_picker(function(active)
+      buffer.rerender_visible()
+      vim.notify("pyo: renderer font set to " .. tostring(active.name), vim.log.levels.INFO)
+      if on_done then
+        on_done(true, active)
+      end
+    end)
+    return true, nil
+  end
+
+  fonts.select_by_name(trimmed, function(ok, res_or_err)
+    if not ok then
+      vim.notify(tostring(res_or_err), vim.log.levels.ERROR)
+      if on_done then
+        on_done(false, res_or_err)
+      end
+      return
+    end
+    buffer.rerender_visible()
+    vim.notify("pyo: renderer font set to " .. tostring(res_or_err.name), vim.log.levels.INFO)
+    if on_done then
+      on_done(true, res_or_err)
+    end
+  end)
+  return true, nil
+end
+
 function M.register(opts)
   vim.api.nvim_create_user_command("Jstart", function()
-    M.start(opts)
+    M.start(buffer.opts)
   end, { desc = "Start session-bound Jupyter server" })
 
   vim.api.nvim_create_user_command("Jstop", function()
@@ -164,6 +269,20 @@ function M.register(opts)
   vim.api.nvim_create_user_command("Jview", function()
     M.toggle_view()
   end, { desc = "Toggle plaintext/rendered view for current .ipynb or markdown file" })
+
+  vim.api.nvim_create_user_command("Jsl", function(cmd_opts)
+    M.set_latex_scale(cmd_opts.args)
+  end, {
+    nargs = "*",
+    desc = "Set default or per-block LaTeX scale: :Jsl <size> | :Jsl <index> <size>",
+  })
+
+  vim.api.nvim_create_user_command("Jf", function(cmd_opts)
+    M.select_font(cmd_opts.args)
+  end, {
+    nargs = "?",
+    desc = "Select renderer font (opens fuzzy picker, or pass font name / 'reset')",
+  })
 end
 
 return M

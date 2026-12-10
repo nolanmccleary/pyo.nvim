@@ -4,6 +4,7 @@
 local buffer = require("pyo.buffer")
 local commands = require("pyo.commands")
 local driver = require("pyo.driver")
+local fonts = require("pyo.fonts")
 local graphics = require("pyo.graphics")
 local render = require("pyo.render")
 local server = require("pyo.server")
@@ -16,10 +17,18 @@ local defaults = {
   max_width = nil,
   max_image_rows = 22,
   graphics = "auto", -- "auto" | "kitty" | "off"
+  latex = {
+    default_scale = 1.0,
+    min_scale = 0.5,
+    max_scale = 3.0,
+    base_factor = 1.46,
+    mathtext_fontset = "cm", -- "cm" | "stix" | "stixsans" | "dejavusans" | "dejavuserif"
+  },
   driver = {
     enabled = true,
     headings = "auto", -- "auto" | "graphics" | "text"
     math = true,
+    font_family = "Computer Modern",
     font = nil,
     font_bold = nil,
   },
@@ -32,10 +41,11 @@ M.config = vim.deepcopy(defaults)
 M._did_setup = false
 
 function M.setup(opts)
-  M.config = vim.tbl_deep_extend("force", M.config, opts or {})
+  M.config = vim.tbl_deep_extend("force", vim.deepcopy(defaults), opts or {})
   local cfg = M.config
   graphics.setup(cfg)
   driver.setup(cfg)
+  fonts.setup(cfg)
   buffer.setup(cfg)
 
   if M._did_setup then
@@ -151,6 +161,14 @@ end
 function M.toggle_view(bufnr)
   bufnr = bufnr or vim.api.nvim_get_current_buf()
   return buffer.toggle_view(bufnr)
+end
+
+function M.set_latex_scale(args_str)
+  return commands.set_latex_scale(args_str)
+end
+
+function M.select_font(arg)
+  return commands.select_font(arg)
 end
 
 return M

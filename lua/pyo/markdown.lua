@@ -783,12 +783,23 @@ local function render_math_block(tex_body, width, ctx)
     return
   end
 
+  ctx.math_counter = ctx.math_counter or { count = 0 }
+  ctx.math_counter.count = ctx.math_counter.count + 1
+  local math_idx = ctx.math_counter.count
+
+  local tag = string.format("[%d] ", math_idx)
+  local tag_pad = string.rep(" ", #tag)
+  local scale = (ctx.latex_overrides and ctx.latex_overrides[math_idx]) or ctx.latex_default_scale or 1.0
+
   if ctx.use_driver_math then
-    local max_m_cols = math.max(12, width - 2)
+    local max_m_cols = math.max(12, width - #tag)
     local spec = {
       kind = "math",
       tex = body,
       max_cols = max_m_cols,
+      scale = scale,
+      base_factor = ctx.latex_base_factor,
+      mathtext_fontset = ctx.mathtext_fontset,
       fg = ctx.math_fg,
       font_bold = ctx.font_bold,
       font_regular = ctx.font_regular,
@@ -798,11 +809,15 @@ local function render_math_block(tex_body, width, ctx)
     if cached and cached.ok and cached.png_b64 then
       local img = graphics.transmit_png_exact(ctx.bufnr, cached.png_b64, cached.cols, cached.rows)
       if img.supported then
-        for _, pl in ipairs(graphics.placeholder_lines(img)) do
+        for r_idx, pl in ipairs(graphics.placeholder_lines(img)) do
           local lidx = #ctx.lines + 1
-          local fl = "  " .. pl
+          local pref = (r_idx == 1) and tag or tag_pad
+          local fl = pref .. pl
           table.insert(ctx.lines, fl)
-          table.insert(ctx.hl_ops, { line = lidx - 1, col = 2, end_col = #fl, hl = img.hl, priority = 200 })
+          if r_idx == 1 then
+            table.insert(ctx.hl_ops, { line = lidx - 1, col = 0, end_col = #tag, hl = "PyoCellNum", priority = 200 })
+          end
+          table.insert(ctx.hl_ops, { line = lidx - 1, col = #pref, end_col = #fl, hl = img.hl, priority = 200 })
         end
         return
       end
@@ -816,12 +831,15 @@ local function render_math_block(tex_body, width, ctx)
   for _, p in ipairs(raw_parts) do
     local trimmed = vim.trim(p)
     if trimmed ~= "" then
-      local pref = first and "  ∑ " or "    "
+      local pref = first and (tag .. "∑ ") or (tag_pad .. "  ")
       local text = fit_width(trimmed, math.max(8, width - strw(pref)))
       local lidx = #ctx.lines + 1
       local full = pref .. text
       table.insert(ctx.lines, full)
-      table.insert(ctx.hl_ops, { line = lidx - 1, col = 2, end_col = #pref, hl = "PyoMdH2", priority = 200 })
+      if first then
+        table.insert(ctx.hl_ops, { line = lidx - 1, col = 0, end_col = #tag, hl = "PyoCellNum", priority = 200 })
+        table.insert(ctx.hl_ops, { line = lidx - 1, col = #tag, end_col = #pref, hl = "PyoMdH2", priority = 200 })
+      end
       table.insert(ctx.hl_ops, { line = lidx - 1, col = #pref, end_col = #full, hl = "PyoMdCode", priority = 200 })
       first = false
     end
@@ -854,6 +872,168 @@ local function match_heading(line)
   return nil, nil
 end
 
+local function match_single_dollar_math(line)
+  if not line or line:match("^%s*%$%$") then
+    return nil
+  end
+  local inner = line:match("^%s*%$([^%$]+)%$%s*$")
+  if inner then
+    inner = vim.trim(inner)
+    if inner ~= "" then
+      return inner
+    end
+  end
+  return nil
+end
+
+local STANDALONE_MATH_ENVS = {
+  equation = true, ["equation*"] = true,
+  align = true, ["align*"] = true, aligned = true,
+  gather = true, ["gather*"] = true, gathered = true,
+  bmatrix = true, pmatrix = true, vmatrix = true,
+  Bmatrix = true, Vmatrix = true, cases = true,
+}
+
+local function match_standalone_math_env(line)
+  if not line then
+    return nil
+  end
+  local env = line:match("^%s*\\begin%{([a-zA-Z]+%*?)%}")
+  if env and STANDALONE_MATH_ENVS[env] then
+    return env
+  end
+  return nil
+end
+
+--- Consume a display math block (single/multi-line $$...$$, standalone \begin{...}, or $...$).
+--- Returns (tex_body, next_i) or (nil, i) if lines[i] is not a math block start.
+---@param lines string[]
+---@param i integer
+---@return string|nil, integer
+local function consume_math_block(lines, i)
+  local line = lines[i]
+  local n = #lines
+  if not line then
+    return nil, i
+  end
+
+  local single_dd = line:match("^%s*%$%$(.-)%$%$[%.,;:%?!%s]*$")
+  if single_dd ~= nil then
+    return vim.trim(single_dd), i + 1
+  end
+
+  local first_rest = line:match("^%s*%$%$(.*)$")
+  if first_rest ~= nil then
+    local mlines = {}
+    if vim.trim(first_rest) ~= "" then
+      table.insert(mlines, first_rest)
+    end
+    local j = i + 1
+    while j <= n do
+      local cur = lines[j]
+      local close_pre = cur:match("^(.-)%$%$[%.,;:%?!%s]*$")
+      if close_pre ~= nil then
+        if vim.trim(close_pre) ~= "" then
+          table.insert(mlines, close_pre)
+        end
+        j = j + 1
+        break
+      end
+      table.insert(mlines, cur)
+      j = j + 1
+    end
+    return vim.trim(table.concat(mlines, "\n")), j
+  end
+
+  local env = match_standalone_math_env(line)
+  if env then
+    local mlines = { line }
+    local esc_env = env:gsub("%*", "%%*")
+    local open_pat = "\\begin%{" .. esc_env .. "%}"
+    local close_pat = "\\end%{" .. esc_env .. "%}"
+    local depth = 0
+    for _ in line:gmatch(open_pat) do
+      depth = depth + 1
+    end
+    for _ in line:gmatch(close_pat) do
+      depth = depth - 1
+    end
+    local j = i + 1
+    while j <= n and depth > 0 do
+      local cur = lines[j]
+      table.insert(mlines, cur)
+      for _ in cur:gmatch(open_pat) do
+        depth = depth + 1
+      end
+      for _ in cur:gmatch(close_pat) do
+        depth = depth - 1
+      end
+      j = j + 1
+    end
+    return vim.trim(table.concat(mlines, "\n")), j
+  end
+
+  local sd = match_single_dollar_math(line)
+  if sd then
+    return sd, i + 1
+  end
+
+  return nil, i
+end
+
+local function split_inline_dd(line)
+  if not line or line:match("^%s*%$%$") then
+    return nil
+  end
+  local pre, inner, post = line:match("^(.-)%$%$(.-)%$%$(.*)$")
+  if pre ~= nil then
+    inner = vim.trim(inner or "")
+    if inner ~= "" then
+      return vim.trim(pre), inner, vim.trim(post or "")
+    end
+  end
+  return nil
+end
+
+--- Count numbered LaTeX blocks ($$...$$, standalone \begin{...}, and $...$) in raw markdown lines.
+---@param raw_lines string[]
+---@return integer
+function M.count_math_blocks(raw_lines)
+  local count = 0
+  local i = 1
+  local n = #(raw_lines or {})
+  while i <= n do
+    local line = raw_lines[i]
+    if line:match("^%s*```") or line:match("^%s*~~~") then
+      local fence = line:match("^%s*(```+)") or line:match("^%s*(~~~+)")
+      local fence_ch = fence:sub(1, 1)
+      i = i + 1
+      while i <= n do
+        local cur = raw_lines[i]
+        if cur:match("^%s*" .. fence_ch .. string.rep(fence_ch, #fence - 1) .. "+%s*$") then
+          i = i + 1
+          break
+        end
+        i = i + 1
+      end
+    else
+      local mtex, next_i = consume_math_block(raw_lines, i)
+      if mtex ~= nil then
+        if mtex ~= "" then
+          count = count + 1
+        end
+        i = next_i
+      elseif split_inline_dd(line) then
+        count = count + 1
+        i = i + 1
+      else
+        i = i + 1
+      end
+    end
+  end
+  return count
+end
+
 local function is_block_start(lines, i)
   local line = lines[i]
   if not line or line:match("^%s*$") then
@@ -862,7 +1042,7 @@ local function is_block_start(lines, i)
   if line:match("^%s*```") or line:match("^%s*~~~") then
     return true
   end
-  if line:match("^%s*%$%$") then
+  if line:match("^%s*%$%$") or match_standalone_math_env(line) ~= nil or match_single_dollar_math(line) or split_inline_dd(line) ~= nil then
     return true
   end
   if match_heading(line) then
@@ -928,25 +1108,25 @@ function M.render(raw_lines, ctx)
       end
       M.render_code_box(table.concat(block, "\n"), lang, lang, nil, nil, width, ctx)
 
-    -- Display math $$...$$ (single-line or multi-line block)
-    elseif line:match("^%s*%$%$(.+)%$%$%s*$") then
-      local tex_body = line:match("^%s*%$%$(.+)%$%$%s*$")
-      render_math_block(tex_body, width, ctx)
-      i = i + 1
-
-    elseif line:match("^%s*%$%$%s*$") then
-      local mlines = {}
-      i = i + 1
-      while i <= n do
-        local cur = raw_lines[i]
-        if cur:match("^%s*%$%$%s*$") then
-          i = i + 1
-          break
-        end
-        table.insert(mlines, cur)
-        i = i + 1
+    -- Display math $$...$$ (single or multi-line), standalone \begin{...}, or $...$
+    elseif line:match("^%s*%$%$") or match_standalone_math_env(line) ~= nil or match_single_dollar_math(line) then
+      local tex_body, next_i = consume_math_block(raw_lines, i)
+      if tex_body and tex_body ~= "" then
+        render_math_block(tex_body, width, ctx)
       end
-      render_math_block(table.concat(mlines, "\n"), width, ctx)
+      i = next_i
+
+    -- Mid-line display math: prose $$...$$ prose
+    elseif split_inline_dd(line) then
+      local pre, inner, post = split_inline_dd(line)
+      if pre ~= "" then
+        wrap_styled(M.parse_inline(pre), width, "", "", nil, nil, ctx)
+      end
+      render_math_block(inner, width, ctx)
+      if post ~= "" then
+        wrap_styled(M.parse_inline(post), width, "", "", nil, nil, ctx)
+      end
+      i = i + 1
 
     -- Heading # .. ######
     elseif match_heading(line) then
@@ -961,6 +1141,7 @@ function M.render(raw_lines, ctx)
           max_cols = math.max(8, width),
           fg = ctx.heading_fg and ctx.heading_fg[lvl],
           accent = ctx.heading_accent and ctx.heading_accent[lvl],
+          font_family = ctx.font_family,
           font_bold = ctx.font_bold,
           font_regular = ctx.font_regular,
         }
