@@ -1,7 +1,10 @@
--- Buffer lifecycle (BufReadCmd / BufWriteCmd), target .ipynb tracking,
--- <leader>jv plaintext/rendered toggle, and rendered-mode widget interactions.
+-- Buffer lifecycle for .ipynb notebooks and .md/.markdown files:
+-- Raw editable source buffer + dedicated live-synced view-only preview buffer,
+-- responsive resize reflow, link opening, and rendered-mode widget interaction.
 
+local driver = require("pyo.driver")
 local graphics = require("pyo.graphics")
+local markdown = require("pyo.markdown")
 local notebook = require("pyo.notebook")
 local render = require("pyo.render")
 local server = require("pyo.server")
@@ -11,7 +14,8 @@ local M = {}
 
 M.opts = {}
 
-local states = {} -- bufnr -> state
+local states = {} -- src_buf -> state
+local preview_to_source = {} -- preview_buf -> src_buf
 local last_editing_buf = nil
 
 local RENDERED_WIDGET_KEYS = {
@@ -23,40 +27,66 @@ function M.setup(opts)
 end
 
 function M.get_state(bufnr)
-  return states[bufnr]
+  local src = preview_to_source[bufnr] or bufnr
+  return states[src]
 end
 
 function M.all_states()
   return states
 end
 
+local function preview_visible(state)
+  local pbuf = state and state.preview_buf
+  return pbuf ~= nil
+    and vim.api.nvim_buf_is_valid(pbuf)
+    and #vim.fn.win_findbuf(pbuf) > 0
+end
+
 function M.track_enter(bufnr)
   if not vim.api.nvim_buf_is_valid(bufnr) then
     return
   end
-  if states[bufnr] ~= nil or vim.bo[bufnr].buftype == "" then
-    last_editing_buf = bufnr
+  local src = preview_to_source[bufnr] or bufnr
+  if states[src] ~= nil or vim.bo[bufnr].buftype == "" then
+    last_editing_buf = src
   end
 end
 
---- Return (bufnr, state) for the file the user was editing before calling :jr / :ja.
---- Errors if the current file is not an .ipynb notebook.
+--- Return (src_bufnr, state) for the current .ipynb notebook (errors if not .ipynb).
 function M.get_target_notebook()
   local cur = vim.api.nvim_get_current_buf()
-  if states[cur] then
-    return cur, states[cur]
+  local src = preview_to_source[cur] or cur
+  if states[src] and states[src].kind == "ipynb" then
+    return src, states[src]
   end
   if vim.bo[cur].buftype == "" then
     return nil, "pyo: current file is not an .ipynb notebook"
   end
-  if last_editing_buf and vim.api.nvim_buf_is_valid(last_editing_buf) and states[last_editing_buf] then
+  if last_editing_buf and vim.api.nvim_buf_is_valid(last_editing_buf)
+    and states[last_editing_buf] and states[last_editing_buf].kind == "ipynb" then
     return last_editing_buf, states[last_editing_buf]
   end
   return nil, "pyo: current file is not an .ipynb notebook"
 end
 
-local function find_cell_at_line(state, line_nr)
-  for idx, r in ipairs(state.cell_ranges or {}) do
+--- Return (src_bufnr, state) for the current .ipynb or .md/.markdown buffer.
+function M.get_target_viewable()
+  local cur = vim.api.nvim_get_current_buf()
+  local src = preview_to_source[cur] or cur
+  if states[src] then
+    return src, states[src]
+  end
+  if vim.bo[cur].buftype == "" then
+    return nil, "pyo: current file is not an .ipynb or markdown file"
+  end
+  if last_editing_buf and vim.api.nvim_buf_is_valid(last_editing_buf) and states[last_editing_buf] then
+    return last_editing_buf, states[last_editing_buf]
+  end
+  return nil, "pyo: current file is not an .ipynb or markdown file"
+end
+
+local function find_cell_at_line(ranges, line_nr)
+  for idx, r in ipairs(ranges or {}) do
     if line_nr >= r.start_line and line_nr <= r.end_line then
       return idx
     end
@@ -64,35 +94,98 @@ local function find_cell_at_line(state, line_nr)
   return 1
 end
 
-local function refresh_view(bufnr, state)
-  if not vim.api.nvim_buf_is_valid(bufnr) then
+local function open_link(url)
+  if not url or url == "" then
     return
   end
-  local was_modified = vim.bo[bufnr].modified
-  if state.mode == "rendered" then
-    local win = vim.fn.bufwinid(bufnr)
-    local view = nil
-    if win ~= -1 then
-      view = vim.api.nvim_win_call(win, vim.fn.winsaveview)
-    end
-    render.render_buffer(bufnr, state, M.opts)
-    vim.bo[bufnr].modified = was_modified
-    if win ~= -1 and view then
-      local max_line = vim.api.nvim_buf_line_count(bufnr)
-      view.lnum = math.min(view.lnum, max_line)
-      view.topline = math.min(view.topline, max_line)
-      vim.api.nvim_win_call(win, function()
-        vim.fn.winrestview(view)
-      end)
-    end
+  if vim.ui and type(vim.ui.open) == "function" then
+    vim.ui.open(url)
+  elseif vim.fn.has("mac") == 1 then
+    vim.fn.jobstart({ "open", url }, { detach = true })
   else
-    render.render_plaintext_stubs(bufnr, state)
+    vim.fn.jobstart({ "xdg-open", url }, { detach = true })
   end
 end
 
-local function trigger_widget_action(bufnr, action, vcol)
-  local state = states[bufnr]
-  if not state or state.mode ~= "rendered" then
+function M.sync_from_plaintext(src_buf)
+  local state = states[src_buf]
+  if not state or state.kind ~= "ipynb" or not vim.api.nvim_buf_is_valid(src_buf) then
+    return
+  end
+  local lines = vim.api.nvim_buf_get_lines(src_buf, 0, -1, false)
+  notebook.from_plaintext(state.nb, lines)
+  local _, ranges = notebook.to_plaintext(state.nb)
+  state.plaintext_ranges = ranges
+end
+
+--- Re-render the dedicated preview buffer for src_buf and dispatch async driver blocks if needed.
+---@param src_buf integer
+---@param state table
+---@param target_win? integer
+local function render_preview(src_buf, state, target_win)
+  if not vim.api.nvim_buf_is_valid(src_buf) then
+    return
+  end
+  local pbuf = state.preview_buf
+  if not pbuf or not vim.api.nvim_buf_is_valid(pbuf) then
+    return
+  end
+
+  local pwin = (target_win and vim.api.nvim_win_is_valid(target_win) and vim.api.nvim_win_get_buf(target_win) == pbuf)
+    and target_win
+    or vim.fn.bufwinid(pbuf)
+
+  local view = nil
+  if pwin ~= -1 then
+    view = vim.api.nvim_win_call(pwin, vim.fn.winsaveview)
+  end
+
+  state.render_gen = (state.render_gen or 0) + 1
+  local gen = state.render_gen
+
+  if state.kind == "markdown" then
+    state.raw_lines = vim.api.nvim_buf_get_lines(src_buf, 0, -1, false)
+  else
+    M.sync_from_plaintext(src_buf)
+  end
+
+  local pending_blocks
+  if state.kind == "markdown" then
+    pending_blocks = render.render_markdown_buffer(pbuf, state, M.opts, pwin)
+  else
+    pending_blocks = render.render_buffer(pbuf, state, M.opts, pwin)
+  end
+  vim.bo[pbuf].modified = false
+
+  if pwin ~= -1 and view and vim.api.nvim_win_is_valid(pwin) then
+    local new_total = math.max(1, vim.api.nvim_buf_line_count(pbuf))
+    view.lnum = math.max(1, math.min(new_total, view.lnum))
+    view.topline = math.max(1, math.min(new_total, view.topline))
+    vim.api.nvim_win_call(pwin, function()
+      vim.fn.winrestview(view)
+    end)
+  end
+
+  if pending_blocks and #pending_blocks > 0 then
+    driver.request_blocks(pending_blocks, state.rendered_cell_w, state.rendered_cell_h, function()
+      if not vim.api.nvim_buf_is_valid(src_buf) then
+        return
+      end
+      if states[src_buf] ~= state or state.render_gen ~= gen or state.preview_buf ~= pbuf then
+        return
+      end
+      if not preview_visible(state) then
+        return
+      end
+      render_preview(src_buf, state, nil)
+    end)
+  end
+end
+
+local function trigger_widget_action(preview_buf, action, vcol)
+  local src_buf = preview_to_source[preview_buf]
+  local state = src_buf and states[src_buf]
+  if not state then
     return false
   end
   local line_nr = vim.api.nvim_win_get_cursor(0)[1]
@@ -104,7 +197,7 @@ local function trigger_widget_action(bufnr, action, vcol)
   if not method then
     return true
   end
-  refresh_view(bufnr, state)
+  render_preview(src_buf, state, nil)
   if method == "update" then
     server.send_comm_update(state.filepath, winfo.comm_id, payload)
   elseif method == "custom" then
@@ -113,22 +206,51 @@ local function trigger_widget_action(bufnr, action, vcol)
   return true
 end
 
-local function attach_rendered_keymaps(bufnr)
+local function attach_rendered_keymaps(preview_buf, kind)
+  local cr_fallback = vim.api.nvim_replace_termcodes("<CR>", true, false, true)
+
+  if kind == "markdown" then
+    vim.keymap.set("n", "<CR>", function()
+      local src_buf = preview_to_source[preview_buf]
+      local state = src_buf and states[src_buf]
+      if state then
+        local lnum = vim.api.nvim_win_get_cursor(0)[1]
+        local url = (state.link_lines or {})[lnum]
+        if url then
+          vim.schedule(function()
+            open_link(url)
+          end)
+          return ""
+        end
+      end
+      return cr_fallback
+    end, { buffer = preview_buf, expr = true, silent = true, desc = "Pyo open link" })
+    return
+  end
+
   local function map_motion(lhs, action, fallback)
     vim.keymap.set("n", lhs, function()
-      local state = states[bufnr]
-      if not state or state.mode ~= "rendered" then
+      local src_buf = preview_to_source[preview_buf]
+      local state = src_buf and states[src_buf]
+      if not state then
         return fallback
       end
       local line_nr = vim.api.nvim_win_get_cursor(0)[1]
       if (state.widget_lines or {})[line_nr] then
         vim.schedule(function()
-          trigger_widget_action(bufnr, action)
+          trigger_widget_action(preview_buf, action)
+        end)
+        return ""
+      end
+      if lhs == "<CR>" and (state.link_lines or {})[line_nr] then
+        local url = state.link_lines[line_nr]
+        vim.schedule(function()
+          open_link(url)
         end)
         return ""
       end
       return fallback
-    end, { buffer = bufnr, expr = true, silent = true, desc = "Pyo widget / motion" })
+    end, { buffer = preview_buf, expr = true, silent = true, desc = "Pyo widget / link / motion" })
   end
 
   map_motion("h", "dec", "h")
@@ -139,44 +261,170 @@ local function attach_rendered_keymaps(bufnr)
   map_motion("+", "inc", "+")
   map_motion("H", "dec_big", "H")
   map_motion("L", "inc_big", "L")
-  map_motion("<CR>", "toggle", vim.api.nvim_replace_termcodes("<CR>", true, false, true))
+  map_motion("<CR>", "toggle", cr_fallback)
   map_motion("<Space>", "toggle", " ")
 
   vim.keymap.set("n", "<LeftMouse>", function()
-    local state = states[bufnr]
+    local src_buf = preview_to_source[preview_buf]
+    local state = src_buf and states[src_buf]
     local pos = vim.fn.getmousepos()
-    if state and state.mode == "rendered" and pos.winid == vim.api.nvim_get_current_win() then
+    if state and pos.winid == vim.api.nvim_get_current_win() then
       local winfo = (state.widget_lines or {})[pos.line]
       if winfo then
         local info = vim.fn.getwininfo(pos.winid)[1]
         local text_vcol = pos.wincol - (info and info.textoff or 0)
         vim.api.nvim_win_set_cursor(pos.winid, { pos.line, math.max(0, text_vcol - 1) })
         vim.schedule(function()
-          trigger_widget_action(bufnr, "click", text_vcol)
+          trigger_widget_action(preview_buf, "click", text_vcol)
         end)
         return ""
       end
     end
     return vim.api.nvim_replace_termcodes("<LeftMouse>", true, false, true)
-  end, { buffer = bufnr, expr = true, silent = true, desc = "Pyo widget mouse click" })
+  end, { buffer = preview_buf, expr = true, silent = true, desc = "Pyo widget mouse click" })
 end
 
-local function detach_rendered_keymaps(bufnr)
-  for _, lhs in ipairs(RENDERED_WIDGET_KEYS) do
-    pcall(vim.keymap.del, "n", lhs, { buffer = bufnr })
+local function install_toggle_keymap(bufnr)
+  vim.keymap.set("n", "<Plug>(PyoToggleView)", function()
+    M.toggle_view(bufnr)
+  end, { buffer = bufnr, silent = true, desc = "Pyo: toggle plaintext/rendered view" })
+
+  local toggle_lhs = M.opts.keymaps and M.opts.keymaps.toggle_view
+  if type(toggle_lhs) == "string" and toggle_lhs ~= "" then
+    vim.keymap.set("n", toggle_lhs, "<Plug>(PyoToggleView)", {
+      buffer = bufnr,
+      silent = true,
+      desc = "Pyo: toggle plaintext/rendered view",
+    })
   end
 end
 
-function M.sync_from_plaintext(bufnr)
-  local state = states[bufnr]
-  if not state or state.mode ~= "plaintext" then
+local function ensure_preview_buf(src_buf, state)
+  if state.preview_buf and vim.api.nvim_buf_is_valid(state.preview_buf) then
+    return state.preview_buf
+  end
+
+  local pbuf = vim.api.nvim_create_buf(false, true)
+  vim.bo[pbuf].buftype = "nofile"
+  vim.bo[pbuf].bufhidden = "hide"
+  vim.bo[pbuf].swapfile = false
+  vim.bo[pbuf].buflisted = false
+  vim.bo[pbuf].modifiable = false
+  vim.bo[pbuf].readonly = true
+  vim.bo[pbuf].filetype = "pyo_preview"
+
+  local pname = string.format("pyo://preview/%d/%s", src_buf, vim.fn.fnamemodify(state.filepath or "doc", ":t"))
+  pcall(vim.api.nvim_buf_set_name, pbuf, pname)
+
+  preview_to_source[pbuf] = src_buf
+  state.preview_buf = pbuf
+
+  install_toggle_keymap(pbuf)
+  attach_rendered_keymaps(pbuf, state.kind)
+
+  local paug = vim.api.nvim_create_augroup("PyoPreview_" .. pbuf, { clear = true })
+  vim.api.nvim_create_autocmd("BufHidden", {
+    group = paug,
+    buffer = pbuf,
+    callback = function()
+      if #vim.fn.win_findbuf(pbuf) == 0 then
+        graphics.clear_buffer(pbuf)
+      end
+    end,
+  })
+
+  return pbuf
+end
+
+local function stop_sync_timer(state)
+  if state and state.sync_timer then
+    pcall(function()
+      state.sync_timer:stop()
+      state.sync_timer:close()
+    end)
+    state.sync_timer = nil
+  end
+end
+
+local function attach_sync_autocmds(src_buf, state)
+  local aug = vim.api.nvim_create_augroup("PyoSync_" .. src_buf, { clear = true })
+
+  local function flush_sync()
+    if not vim.api.nvim_buf_is_valid(src_buf) or states[src_buf] ~= state then
+      return
+    end
+    if state.kind == "ipynb" then
+      M.sync_from_plaintext(src_buf)
+      render.render_plaintext_stubs(src_buf, state)
+    end
+    if preview_visible(state) then
+      render_preview(src_buf, state, nil)
+    end
+  end
+
+  vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
+    group = aug,
+    buffer = src_buf,
+    callback = function()
+      if states[src_buf] ~= state then
+        return
+      end
+      local need_work = (state.kind == "ipynb") or preview_visible(state)
+      if not need_work then
+        return
+      end
+      stop_sync_timer(state)
+      local timer = vim.uv.new_timer()
+      if timer then
+        state.sync_timer = timer
+        timer:start(120, 0, vim.schedule_wrap(function()
+          if state.sync_timer == timer then
+            stop_sync_timer(state)
+          end
+          flush_sync()
+        end))
+      end
+    end,
+  })
+
+  vim.api.nvim_create_autocmd({ "InsertLeave", "BufWritePost" }, {
+    group = aug,
+    buffer = src_buf,
+    callback = function()
+      if states[src_buf] ~= state then
+        return
+      end
+      stop_sync_timer(state)
+      flush_sync()
+    end,
+  })
+end
+
+function M.attach_markdown(bufnr, filepath)
+  if not vim.api.nvim_buf_is_valid(bufnr) or preview_to_source[bufnr] then
     return
   end
-  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-  notebook.from_plaintext(state.nb, lines)
-  -- Recompute cell_ranges without rewriting buffer text
-  local _, ranges = notebook.to_plaintext(state.nb)
-  state.cell_ranges = ranges
+  if not states[bufnr] then
+    states[bufnr] = {
+      kind = "markdown",
+      bufnr = bufnr,
+      filepath = filepath,
+      norm_path = vim.fs.normalize(filepath),
+      raw_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false),
+      link_lines = {},
+      preview_buf = nil,
+      render_gen = 0,
+      rendered_width = nil,
+      rendered_cell_w = nil,
+      rendered_cell_h = nil,
+    }
+  else
+    states[bufnr].filepath = filepath
+    states[bufnr].norm_path = vim.fs.normalize(filepath)
+  end
+  last_editing_buf = bufnr
+  install_toggle_keymap(bufnr)
+  attach_sync_autocmds(bufnr, states[bufnr])
 end
 
 function M.on_buf_read(bufnr, filepath)
@@ -198,20 +446,27 @@ function M.on_buf_read(bufnr, filepath)
   end
 
   local state = {
+    kind = "ipynb",
     bufnr = bufnr,
     filepath = filepath,
     norm_path = vim.fs.normalize(filepath),
     nb = nb,
-    mode = "plaintext",
-    cell_ranges = {},
+    plaintext_ranges = {},
+    preview_ranges = {},
     widget_lines = {},
+    link_lines = {},
     pending_clear = {},
+    preview_buf = nil,
+    render_gen = 0,
+    rendered_width = nil,
+    rendered_cell_w = nil,
+    rendered_cell_h = nil,
   }
   states[bufnr] = state
   last_editing_buf = bufnr
 
   local lines, ranges = notebook.to_plaintext(nb)
-  state.cell_ranges = ranges
+  state.plaintext_ranges = ranges
 
   local ul = vim.bo[bufnr].undolevels
   vim.bo[bufnr].undolevels = -1
@@ -223,42 +478,16 @@ function M.on_buf_read(bufnr, filepath)
   vim.bo[bufnr].filetype = "python"
 
   render.render_plaintext_stubs(bufnr, state)
-
-  vim.keymap.set("n", "<Plug>(PyoToggleView)", function()
-    M.toggle_view(bufnr)
-  end, { buffer = bufnr, silent = true, desc = "Pyo: toggle plaintext/rendered view" })
-
-  local toggle_lhs = M.opts.keymaps and M.opts.keymaps.toggle_view
-  if type(toggle_lhs) == "string" and toggle_lhs ~= "" then
-    vim.keymap.set("n", toggle_lhs, "<Plug>(PyoToggleView)", {
-      buffer = bufnr,
-      silent = true,
-      desc = "Pyo: toggle plaintext/rendered view",
-    })
-  end
-
-  local aug = vim.api.nvim_create_augroup("PyoBuf_" .. bufnr, { clear = true })
-  vim.api.nvim_create_autocmd({ "InsertLeave", "TextChanged" }, {
-    group = aug,
-    buffer = bufnr,
-    callback = function()
-      local st = states[bufnr]
-      if st and st.mode == "plaintext" then
-        M.sync_from_plaintext(bufnr)
-        render.render_plaintext_stubs(bufnr, st)
-      end
-    end,
-  })
+  install_toggle_keymap(bufnr)
+  attach_sync_autocmds(bufnr, state)
 end
 
 function M.on_buf_write(bufnr, filepath)
   local state = states[bufnr]
-  if not state then
+  if not state or state.kind ~= "ipynb" then
     return
   end
-  if state.mode == "plaintext" then
-    M.sync_from_plaintext(bufnr)
-  end
+  M.sync_from_plaintext(bufnr)
 
   local json_text = notebook.serialize_ipynb(state.nb)
   local f, err = io.open(filepath, "wb")
@@ -272,50 +501,111 @@ function M.on_buf_write(bufnr, filepath)
   vim.notify("pyo: wrote " .. vim.fn.fnamemodify(filepath, ":~:."), vim.log.levels.INFO)
 end
 
+--- Window-scoped toggle between raw source buffer and dedicated live-synced preview buffer.
 function M.toggle_view(bufnr)
-  local state = states[bufnr]
-  if not state then
-    vim.notify("pyo: current file is not an .ipynb notebook", vim.log.levels.ERROR)
-    return
-  end
+  local win = vim.api.nvim_get_current_win()
+  local cur = vim.api.nvim_win_get_buf(win)
 
-  local was_modified = vim.bo[bufnr].modified
-  local win = vim.fn.bufwinid(bufnr)
-  local cur_line = (win ~= -1) and vim.api.nvim_win_get_cursor(win)[1] or 1
-  local target_cell_idx = find_cell_at_line(state, cur_line)
-
-  if state.mode == "plaintext" then
-    M.sync_from_plaintext(bufnr)
-    state.mode = "rendered"
-    pcall(vim.treesitter.stop, bufnr)
-    pcall(vim.diagnostic.enable, false, { bufnr = bufnr })
-    if win ~= -1 then
-      vim.wo[win].wrap = false
+  if not preview_to_source[cur] and not states[cur] then
+    if bufnr and (preview_to_source[bufnr] or states[bufnr]) then
+      cur = bufnr
+      local bwin = vim.fn.bufwinid(cur)
+      if bwin ~= -1 then
+        win = bwin
+      end
     end
-    render.render_buffer(bufnr, state, M.opts)
-    attach_rendered_keymaps(bufnr)
-  else
-    detach_rendered_keymaps(bufnr)
-    state.mode = "plaintext"
-    local lines, ranges = notebook.to_plaintext(state.nb)
-    state.cell_ranges = ranges
-    state.widget_lines = {}
-    local ul = vim.bo[bufnr].undolevels
-    vim.bo[bufnr].undolevels = -1
-    vim.bo[bufnr].modifiable = true
-    vim.bo[bufnr].readonly = false
-    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
-    vim.bo[bufnr].undolevels = ul
-    render.render_plaintext_stubs(bufnr, state)
-    pcall(vim.treesitter.start, bufnr, "python")
-    pcall(vim.diagnostic.enable, true, { bufnr = bufnr })
   end
 
-  vim.bo[bufnr].modified = was_modified
-  local r = state.cell_ranges[target_cell_idx]
-  if win ~= -1 and r then
-    local max_line = vim.api.nvim_buf_line_count(bufnr)
-    vim.api.nvim_win_set_cursor(win, { math.min(r.start_line, max_line), 0 })
+  if preview_to_source[cur] then
+    -- Current window is showing preview -> switch THIS window back to source buffer
+    local src_buf = preview_to_source[cur]
+    local state = states[src_buf]
+    if not state or not vim.api.nvim_buf_is_valid(src_buf) then
+      return
+    end
+
+    local old_total = math.max(1, vim.api.nvim_buf_line_count(cur))
+    local cur_line = vim.api.nvim_win_get_cursor(win)[1]
+    local ratio = (cur_line - 1) / math.max(1, old_total - 1)
+    local target_cell_idx = (state.kind == "ipynb") and find_cell_at_line(state.preview_ranges, cur_line) or nil
+
+    vim.api.nvim_win_set_buf(win, src_buf)
+
+    if #vim.fn.win_findbuf(cur) == 0 then
+      graphics.clear_buffer(cur)
+    end
+
+    if state.kind == "ipynb" and target_cell_idx and state.plaintext_ranges[target_cell_idx] then
+      local r = state.plaintext_ranges[target_cell_idx]
+      local max_line = vim.api.nvim_buf_line_count(src_buf)
+      vim.api.nvim_win_set_cursor(win, { math.min(r.start_line, max_line), 0 })
+    else
+      local new_total = math.max(1, vim.api.nvim_buf_line_count(src_buf))
+      local target_line = math.max(1, math.min(new_total, math.floor(ratio * (new_total - 1) + 0.5) + 1))
+      vim.api.nvim_win_set_cursor(win, { target_line, 0 })
+    end
+  elseif states[cur] then
+    -- Current window is showing raw source -> switch THIS window to dedicated preview buffer
+    local src_buf = cur
+    local state = states[src_buf]
+
+    local old_total = math.max(1, vim.api.nvim_buf_line_count(src_buf))
+    local cur_line = vim.api.nvim_win_get_cursor(win)[1]
+    local ratio = (cur_line - 1) / math.max(1, old_total - 1)
+    local target_cell_idx = (state.kind == "ipynb") and find_cell_at_line(state.plaintext_ranges, cur_line) or nil
+
+    local pbuf = ensure_preview_buf(src_buf, state)
+    vim.api.nvim_win_set_buf(win, pbuf)
+    vim.wo[win].wrap = false
+
+    render_preview(src_buf, state, win)
+
+    if state.kind == "ipynb" and target_cell_idx and state.preview_ranges[target_cell_idx] then
+      local r = state.preview_ranges[target_cell_idx]
+      local max_line = vim.api.nvim_buf_line_count(pbuf)
+      vim.api.nvim_win_set_cursor(win, { math.min(r.start_line, max_line), 0 })
+    else
+      local new_total = math.max(1, vim.api.nvim_buf_line_count(pbuf))
+      local target_line = math.max(1, math.min(new_total, math.floor(ratio * (new_total - 1) + 0.5) + 1))
+      vim.api.nvim_win_set_cursor(win, { target_line, 0 })
+    end
+  else
+    vim.notify("pyo: current file is not an .ipynb or markdown file", vim.log.levels.ERROR)
+  end
+end
+
+--- Reflow all visible preview buffers whose window width or terminal cell size changed.
+function M.reflow_visible()
+  local cs = graphics.refresh_cell_size()
+  for _, win in ipairs(vim.api.nvim_list_wins()) do
+    if vim.api.nvim_win_is_valid(win) then
+      local pbuf = vim.api.nvim_win_get_buf(win)
+      local src_buf = preview_to_source[pbuf]
+      local state = src_buf and states[src_buf]
+      if state then
+        local new_w = markdown.compute_width(win, M.opts)
+        if new_w ~= state.rendered_width
+          or cs.cell_w ~= state.rendered_cell_w
+          or cs.cell_h ~= state.rendered_cell_h then
+          render_preview(src_buf, state, win)
+        end
+      end
+    end
+  end
+end
+
+--- Clear cached rendered headings/math and re-render visible previews on theme change.
+function M.on_colorscheme()
+  driver.clear_cache()
+  for _, win in ipairs(vim.api.nvim_list_wins()) do
+    if vim.api.nvim_win_is_valid(win) then
+      local pbuf = vim.api.nvim_win_get_buf(win)
+      local src_buf = preview_to_source[pbuf]
+      local state = src_buf and states[src_buf]
+      if state then
+        render_preview(src_buf, state, win)
+      end
+    end
   end
 end
 
@@ -324,9 +614,22 @@ function M.on_buf_unload(bufnr)
   if not state then
     return
   end
-  graphics.clear_buffer(bufnr)
-  render.clear_all(bufnr)
+  stop_sync_timer(state)
   pcall(vim.api.nvim_del_augroup_by_name, "PyoBuf_" .. bufnr)
+  pcall(vim.api.nvim_del_augroup_by_name, "PyoSync_" .. bufnr)
+
+  local pbuf = state.preview_buf
+  if pbuf and vim.api.nvim_buf_is_valid(pbuf) then
+    pcall(vim.api.nvim_del_augroup_by_name, "PyoPreview_" .. pbuf)
+    graphics.clear_buffer(pbuf)
+    render.clear_all(pbuf)
+    preview_to_source[pbuf] = nil
+    pcall(vim.api.nvim_buf_delete, pbuf, { force = true })
+  elseif pbuf then
+    preview_to_source[pbuf] = nil
+  end
+
+  render.clear_all(bufnr)
   states[bufnr] = nil
 end
 
@@ -334,7 +637,7 @@ local function find_buffers_for_notebook(notebook_path)
   local norm = vim.fs.normalize(notebook_path)
   local out = {}
   for bufnr, st in pairs(states) do
-    if st.norm_path == norm and vim.api.nvim_buf_is_valid(bufnr) then
+    if st.kind == "ipynb" and st.norm_path == norm and vim.api.nvim_buf_is_valid(bufnr) then
       table.insert(out, { bufnr = bufnr, state = st })
     end
   end
@@ -345,15 +648,20 @@ function M.on_server_event(ev)
   local kind = ev.event
   if kind == "server_exited" or kind == "server_stopped" then
     for bufnr, st in pairs(states) do
-      local changed = false
-      for _, cell in ipairs(st.nb.cells or {}) do
-        if cell.status == "running" then
-          cell.status = "idle"
-          changed = true
+      if st.kind == "ipynb" and vim.api.nvim_buf_is_valid(bufnr) then
+        local changed = false
+        for _, cell in ipairs(st.nb.cells or {}) do
+          if cell.status == "running" then
+            cell.status = "idle"
+            changed = true
+          end
         end
-      end
-      if changed then
-        refresh_view(bufnr, st)
+        if changed then
+          render.render_plaintext_stubs(bufnr, st)
+          if preview_visible(st) then
+            render_preview(bufnr, st, nil)
+          end
+        end
       end
     end
     return
@@ -393,7 +701,10 @@ function M.on_server_event(ev)
     local model = widgets.handle_comm_msg(ev.notebook, ev.comm_id, ev.method, ev.state, ev.content)
     if model then
       for _, entry in ipairs(find_buffers_for_notebook(ev.notebook)) do
-        refresh_view(entry.bufnr, entry.state)
+        render.render_plaintext_stubs(entry.bufnr, entry.state)
+        if preview_visible(entry.state) then
+          render_preview(entry.bufnr, entry.state, nil)
+        end
       end
     end
     return
@@ -404,17 +715,16 @@ function M.on_server_event(ev)
 
   for _, entry in ipairs(find_buffers_for_notebook(ev.notebook)) do
     local st = entry.state
+    local src_buf = entry.bufnr
     local cell = ev.cell_num and notebook.get_code_cell(st.nb, ev.cell_num) or nil
     if cell then
+      local updated = false
       if kind == "cell_status" then
         cell.status = ev.status or "idle"
         if ev.status == "running" then
           cell.elapsed_ms = nil
           st.pending_clear[ev.cell_num] = true
         else
-          if st.pending_clear[ev.cell_num] and ev.status == "ok" and #(cell.outputs or {}) > 0 then
-            -- Cell finished with no new outputs; keep empty if cleared on start
-          end
           if st.pending_clear[ev.cell_num] then
             cell.outputs = {}
             st.pending_clear[ev.cell_num] = nil
@@ -424,14 +734,14 @@ function M.on_server_event(ev)
           end
           cell.elapsed_ms = ev.elapsed_ms
         end
-        refresh_view(entry.bufnr, st)
+        updated = true
       elseif kind == "cell_clear_output" then
         if ev.wait then
           st.pending_clear[ev.cell_num] = true
         else
           cell.outputs = {}
           st.pending_clear[ev.cell_num] = nil
-          refresh_view(entry.bufnr, st)
+          updated = true
         end
       elseif kind == "cell_output" and ev.output then
         if st.pending_clear[ev.cell_num] then
@@ -449,7 +759,14 @@ function M.on_server_event(ev)
         else
           table.insert(outs, ev.output)
         end
-        refresh_view(entry.bufnr, st)
+        updated = true
+      end
+
+      if updated then
+        render.render_plaintext_stubs(src_buf, st)
+        if preview_visible(st) then
+          render_preview(src_buf, st, nil)
+        end
       end
     end
   end

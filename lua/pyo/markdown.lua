@@ -1,0 +1,1088 @@
+-- Responsive VS Code-style Markdown & code-box renderer for pyo.nvim.
+-- Shared between standalone .md/.markdown files and .ipynb markdown/code cells.
+
+local driver = require("pyo.driver")
+local graphics = require("pyo.graphics")
+
+local M = {}
+
+local function strw(s)
+  return vim.fn.strdisplaywidth(s or "")
+end
+
+--- Compute clean render width for a window, accounting for gutter/signcolumn.
+---@param win integer|nil
+---@param opts? table
+---@return integer
+function M.compute_width(win, opts)
+  opts = opts or {}
+  local max_cap = opts.max_width or opts.cell_width
+  local avail = math.max(24, (vim.o.columns or 86) - 2)
+  if win and win ~= -1 and vim.api.nvim_win_is_valid(win) then
+    local info = vim.fn.getwininfo(win)[1]
+    local textoff = info and info.textoff or 0
+    avail = vim.api.nvim_win_get_width(win) - textoff - 2
+  end
+  if type(max_cap) == "number" and max_cap > 0 then
+    avail = math.min(avail, max_cap)
+  end
+  return math.max(24, avail)
+end
+
+--- Split a string into UTF-8 char descriptors { bs, be, ch, w }.
+local function utf8_chars(s)
+  local chars = {}
+  local i = 1
+  local len = #s
+  while i <= len do
+    local b = s:byte(i)
+    local clen = 1
+    if b >= 0xF0 then
+      clen = 4
+    elseif b >= 0xE0 then
+      clen = 3
+    elseif b >= 0xC0 then
+      clen = 2
+    end
+    local j = math.min(len, i + clen - 1)
+    local ch = s:sub(i, j)
+    table.insert(chars, {
+      bs = i - 1, -- 0-indexed start byte
+      be = j,     -- 0-indexed exclusive end byte
+      ch = ch,
+      w = strw(ch),
+    })
+    i = j + 1
+  end
+  return chars
+end
+
+--- Truncate string cleanly to at most max_w display cells.
+local function fit_width(s, max_w)
+  if strw(s) <= max_w then
+    return s
+  end
+  local out = {}
+  local w = 0
+  for _, c in ipairs(utf8_chars(s)) do
+    if w + c.w > math.max(1, max_w - 1) then
+      break
+    end
+    table.insert(out, c.ch)
+    w = w + c.w
+  end
+  table.insert(out, "…")
+  return table.concat(out)
+end
+
+--- Parse inline markdown spans and strip raw delimiters.
+---@param text string
+---@return table { text = string, spans = table[], links = table[] }
+function M.parse_inline(text)
+  local out = {}
+  local out_len = 0
+  local spans = {}
+  local links = {}
+
+  local function append_str(s, hl)
+    if s == "" then
+      return
+    end
+    local start_b = out_len
+    table.insert(out, s)
+    out_len = out_len + #s
+    if hl then
+      table.insert(spans, { col = start_b, end_col = out_len, hl = hl, priority = 210 })
+    end
+  end
+
+  local i = 1
+  local n = #text
+  while i <= n do
+    local ch = text:sub(i, i)
+
+    -- Backslash escape
+    if ch == "\\" and i < n then
+      local nxt = text:sub(i + 1, i + 1)
+      if nxt:match("[\\`*_{}%[%]%(%)#+.!|~-]") then
+        append_str(nxt, nil)
+        i = i + 2
+      else
+        append_str(ch, nil)
+        i = i + 1
+      end
+    -- Inline `code`
+    elseif ch == "`" then
+      local ticks = text:match("^(`+)", i)
+      local close_s, close_e = text:find(ticks, i + #ticks, true)
+      if close_s then
+        local inner = text:sub(i + #ticks, close_s - 1)
+        append_str(inner, "PyoMdCode")
+        i = close_e + 1
+      else
+        append_str(ticks, nil)
+        i = i + #ticks
+      end
+    -- Markdown link [label](url)
+    elseif ch == "[" then
+      local close_b = text:find("]", i + 1, true)
+      if close_b and text:sub(close_b + 1, close_b + 1) == "(" then
+        local close_p = text:find(")", close_b + 2, true)
+        if close_p then
+          local label = text:sub(i + 1, close_b - 1)
+          local url = text:sub(close_b + 2, close_p - 1)
+          append_str(label, "PyoMdLink")
+          table.insert(links, { label = label, url = url })
+          i = close_p + 1
+        else
+          append_str(ch, nil)
+          i = i + 1
+        end
+      else
+        append_str(ch, nil)
+        i = i + 1
+      end
+    -- ***bold italic***
+    elseif text:sub(i, i + 2) == "***" then
+      local close_s = text:find("***", i + 3, true)
+      if close_s and close_s > i + 3 then
+        append_str(text:sub(i + 3, close_s - 1), "PyoMdBoldItalic")
+        i = close_s + 3
+      else
+        append_str("***", nil)
+        i = i + 3
+      end
+    -- **bold** or __bold__
+    elseif text:sub(i, i + 1) == "**" or text:sub(i, i + 1) == "__" then
+      local mark = text:sub(i, i + 1)
+      local close_s = text:find(mark, i + 2, true)
+      if close_s and close_s > i + 2 then
+        append_str(text:sub(i + 2, close_s - 1), "PyoMdBold")
+        i = close_s + 2
+      else
+        append_str(mark, nil)
+        i = i + 2
+      end
+    -- ~~strikethrough~~
+    elseif text:sub(i, i + 1) == "~~" then
+      local close_s = text:find("~~", i + 2, true)
+      if close_s and close_s > i + 2 then
+        append_str(text:sub(i + 2, close_s - 1), "PyoMdStrike")
+        i = close_s + 2
+      else
+        append_str("~~", nil)
+        i = i + 2
+      end
+    -- *italic* or _italic_
+    elseif ch == "*" or ch == "_" then
+      local prev_ok = (ch == "*") or (i == 1) or text:sub(i - 1, i - 1):match("[%s%p]") ~= nil
+      local nxt = (i < n) and text:sub(i + 1, i + 1) or ""
+      if prev_ok and nxt ~= "" and not nxt:match("%s") then
+        local close_s = text:find(ch, i + 1, true)
+        while close_s do
+          local after = (close_s < n) and text:sub(close_s + 1, close_s + 1) or ""
+          local before = text:sub(close_s - 1, close_s - 1)
+          local end_ok = (ch == "*") or (after == "" or after:match("[%s%p]") ~= nil)
+          if not before:match("%s") and end_ok and close_s > i + 1 then
+            break
+          end
+          close_s = text:find(ch, close_s + 1, true)
+        end
+        if close_s then
+          append_str(text:sub(i + 1, close_s - 1), "PyoMdItalic")
+          i = close_s + 1
+        else
+          append_str(ch, nil)
+          i = i + 1
+        end
+      else
+        append_str(ch, nil)
+        i = i + 1
+      end
+    else
+      -- Batch plain runs up to next special marker
+      local next_special = text:find("[\\`%[%*_~]", i + 1)
+      local chunk = next_special and text:sub(i, next_special - 1) or text:sub(i)
+      append_str(chunk, nil)
+      i = i + #chunk
+    end
+  end
+
+  return {
+    text = table.concat(out),
+    spans = spans,
+    links = links,
+  }
+end
+
+--- Tokenize text into word/space runs with 0-indexed byte offsets.
+local function tokenize_runs(s)
+  local tokens = {}
+  local i = 1
+  local len = #s
+  while i <= len do
+    local is_ws = s:sub(i, i):match("%s") ~= nil
+    local j = i + 1
+    while j <= len and ((s:sub(j, j):match("%s") ~= nil) == is_ws) do
+      j = j + 1
+    end
+    local txt = s:sub(i, j - 1)
+    table.insert(tokens, {
+      text = txt,
+      bs = i - 1,
+      be = j - 1,
+      w = strw(txt),
+      is_ws = is_ws,
+    })
+    i = j
+  end
+  return tokens
+end
+
+--- Word-wrap a parsed inline line into ctx.lines preserving byte-accurate highlights.
+---@param parsed table
+---@param width integer
+---@param first_prefix string
+---@param cont_prefix string
+---@param prefix_hl string|nil
+---@param base_hl string|nil
+---@param ctx table
+local function wrap_styled(parsed, width, first_prefix, cont_prefix, prefix_hl, base_hl, ctx)
+  local txt = parsed.text or ""
+  local tokens = tokenize_runs(txt)
+  local segs = {} -- each seg: { prefix, prefix_hl, pieces = { { bs, be, text } } }
+
+  local function new_seg(is_first)
+    return {
+      prefix = is_first and first_prefix or cont_prefix,
+      prefix_hl = is_first and prefix_hl or (prefix_hl and "PyoBoxBorder" or nil),
+      max_w = math.max(8, width - strw(is_first and first_prefix or cont_prefix)),
+      cur_w = 0,
+      pieces = {},
+    }
+  end
+
+  local cur = new_seg(true)
+
+  local function flush_seg()
+    -- Trim trailing whitespace piece
+    while #cur.pieces > 0 and cur.pieces[#cur.pieces].is_ws do
+      table.remove(cur.pieces)
+    end
+    table.insert(segs, cur)
+    cur = new_seg(false)
+  end
+
+  local function push_hard_word(tok)
+    local chars = utf8_chars(tok.text)
+    local idx = 1
+    while idx <= #chars do
+      if cur.cur_w >= cur.max_w and #cur.pieces > 0 then
+        flush_seg()
+      end
+      local piece_chars = {}
+      local piece_bs = tok.bs + chars[idx].bs
+      local piece_be = piece_bs
+      local pw = 0
+      while idx <= #chars do
+        local c = chars[idx]
+        if #piece_chars > 0 and (cur.cur_w + pw + c.w > cur.max_w) then
+          break
+        end
+        table.insert(piece_chars, c.ch)
+        piece_be = tok.bs + c.be
+        pw = pw + c.w
+        idx = idx + 1
+        if cur.cur_w + pw >= cur.max_w then
+          break
+        end
+      end
+      table.insert(cur.pieces, {
+        text = table.concat(piece_chars),
+        bs = piece_bs,
+        be = piece_be,
+        is_ws = false,
+      })
+      cur.cur_w = cur.cur_w + pw
+      if idx <= #chars then
+        flush_seg()
+      end
+    end
+  end
+
+  for _, tok in ipairs(tokens) do
+    if tok.is_ws then
+      if #cur.pieces > 0 then
+        if cur.cur_w + tok.w <= cur.max_w then
+          table.insert(cur.pieces, tok)
+          cur.cur_w = cur.cur_w + tok.w
+        else
+          flush_seg()
+        end
+      end
+    else
+      if cur.cur_w + tok.w <= cur.max_w then
+        table.insert(cur.pieces, tok)
+        cur.cur_w = cur.cur_w + tok.w
+      elseif tok.w <= cur.max_w then
+        if #cur.pieces > 0 then
+          flush_seg()
+        end
+        table.insert(cur.pieces, tok)
+        cur.cur_w = tok.w
+      else
+        if #cur.pieces > 0 then
+          flush_seg()
+        end
+        push_hard_word(tok)
+      end
+    end
+  end
+
+  if #cur.pieces > 0 or #segs == 0 then
+    flush_seg()
+  end
+
+  for _, seg in ipairs(segs) do
+    local line_idx = #ctx.lines + 1
+    local body_parts = {}
+    for _, p in ipairs(seg.pieces) do
+      table.insert(body_parts, p.text)
+    end
+    local body = table.concat(body_parts)
+    local full = seg.prefix .. body
+    table.insert(ctx.lines, full)
+
+    local p_bytes = #seg.prefix
+    if seg.prefix_hl and p_bytes > 0 then
+      table.insert(ctx.hl_ops, {
+        line = line_idx - 1,
+        col = 0,
+        end_col = p_bytes,
+        hl = seg.prefix_hl,
+        priority = 200,
+      })
+    end
+    if base_hl and #body > 0 then
+      table.insert(ctx.hl_ops, {
+        line = line_idx - 1,
+        col = p_bytes,
+        end_col = p_bytes + #body,
+        hl = base_hl,
+        priority = 180,
+      })
+    end
+
+    if #seg.pieces > 0 then
+      local seg_bs = seg.pieces[1].bs
+      local seg_be = seg.pieces[#seg.pieces].be
+      for _, sp in ipairs(parsed.spans or {}) do
+        local ov_s = math.max(seg_bs, sp.col)
+        local ov_e = math.min(seg_be, sp.end_col)
+        if ov_e > ov_s then
+          table.insert(ctx.hl_ops, {
+            line = line_idx - 1,
+            col = p_bytes + (ov_s - seg_bs),
+            end_col = p_bytes + (ov_e - seg_bs),
+            hl = sp.hl,
+            priority = sp.priority or 210,
+          })
+        end
+      end
+    end
+
+    if parsed.links and #parsed.links > 0 and ctx.link_lines then
+      ctx.link_lines[line_idx] = parsed.links[1].url
+    end
+  end
+end
+
+--- Render a responsive boxed code block with wrapped lines & Treesitter highlighting.
+function M.render_code_box(code_src, lang, header_left, header_right, status_hl, width, ctx)
+  width = math.max(24, width or 80)
+
+  local left_prefix = "╭─ "
+  local right_body = (header_right and header_right ~= "") and (" " .. header_right .. " ╮") or " ╮"
+  local max_left_w = math.max(4, width - strw(left_prefix) - strw(right_body) - 3)
+  local hdr_left = fit_width(header_left or (lang or "text"), max_left_w)
+  local left_str = left_prefix .. hdr_left .. " "
+  local fill_n = math.max(1, width - strw(left_str) - strw(right_body))
+  local top = left_str .. string.rep("─", fill_n) .. right_body
+
+  local top_idx = #ctx.lines + 1
+  table.insert(ctx.lines, top)
+  table.insert(ctx.hl_ops, { line = top_idx - 1, col = 0, end_col = #left_prefix, hl = "PyoBoxBorder", priority = 200 })
+
+  -- Highlight [N] vs language label if present in hdr_left
+  local num_part = hdr_left:match("^(%[%d+%])")
+  if num_part then
+    local ns = #left_prefix
+    local ne = ns + #num_part
+    table.insert(ctx.hl_ops, { line = top_idx - 1, col = ns, end_col = ne, hl = "PyoCellNum", priority = 200 })
+    table.insert(ctx.hl_ops, { line = top_idx - 1, col = ne, end_col = #left_str, hl = "PyoCellHeader", priority = 200 })
+  else
+    table.insert(ctx.hl_ops, { line = top_idx - 1, col = #left_prefix, end_col = #left_str, hl = "PyoCellHeader", priority = 200 })
+  end
+
+  local right_byte_start = #left_str + #string.rep("─", fill_n)
+  table.insert(ctx.hl_ops, { line = top_idx - 1, col = #left_str, end_col = right_byte_start, hl = "PyoBoxBorder", priority = 200 })
+  if header_right and header_right ~= "" and status_hl then
+    table.insert(ctx.hl_ops, { line = top_idx - 1, col = right_byte_start, end_col = #top - #" ╮", hl = status_hl, priority = 200 })
+    table.insert(ctx.hl_ops, { line = top_idx - 1, col = #top - #" ╮", end_col = #top, hl = "PyoBoxBorder", priority = 200 })
+  else
+    table.insert(ctx.hl_ops, { line = top_idx - 1, col = right_byte_start, end_col = #top, hl = "PyoBoxBorder", priority = 200 })
+  end
+
+  local src = code_src or ""
+  if src:sub(-1) == "\n" then
+    src = src:sub(1, -2)
+  end
+  local code_lines = (src == "") and { "" } or vim.split(src, "\n", { plain = true })
+
+  -- Collect Treesitter highlight spans per source row (0-indexed)
+  local per_row_hls = {}
+  if src ~= "" and lang and lang ~= "" and lang ~= "text" then
+    local ok_p, parser = pcall(vim.treesitter.get_string_parser, src, lang)
+    local ok_q, query = pcall(vim.treesitter.query.get, lang, "highlights")
+    if ok_p and parser and ok_q and query then
+      local trees = parser:parse()
+      if trees and trees[1] then
+        local root = trees[1]:root()
+        for id, node in query:iter_captures(root, src, 0, -1) do
+          local hl_group = "@" .. query.captures[id] .. "." .. lang
+          local sr, sc, er, ec = node:range()
+          for row = sr, er do
+            local cl = code_lines[row + 1] or ""
+            local s_col = (row == sr) and sc or 0
+            local e_col = (row == er) and ec or #cl
+            if e_col > s_col then
+              per_row_hls[row] = per_row_hls[row] or {}
+              table.insert(per_row_hls[row], { col = s_col, end_col = e_col, hl = hl_group })
+            end
+          end
+        end
+      end
+    end
+  end
+
+  local first_pref = "│ "
+  local cont_pref = "│ ↪ "
+  local max_w1 = math.max(8, width - strw(first_pref))
+  local max_w2 = math.max(8, width - strw(cont_pref))
+
+  for row1, cl in ipairs(code_lines) do
+    local row0 = row1 - 1
+    local chars = utf8_chars(cl)
+    if #chars == 0 then
+      local lidx = #ctx.lines + 1
+      table.insert(ctx.lines, first_pref)
+      table.insert(ctx.hl_ops, { line = lidx - 1, col = 0, end_col = #first_pref, hl = "PyoBoxBorder", priority = 200 })
+    else
+      local idx = 1
+      local first_seg = true
+      while idx <= #chars do
+        local pref = first_seg and first_pref or cont_pref
+        local max_w = first_seg and max_w1 or max_w2
+        local seg_bs = chars[idx].bs
+        local w = 0
+        local end_idx = idx - 1
+        local last_space_idx = nil
+
+        local scan = idx
+        while scan <= #chars do
+          local c = chars[scan]
+          if w + c.w > max_w then
+            break
+          end
+          w = w + c.w
+          end_idx = scan
+          if c.ch == " " or c.ch == "\t" then
+            last_space_idx = scan
+          end
+          scan = scan + 1
+        end
+
+        if scan <= #chars and last_space_idx and last_space_idx > idx then
+          end_idx = last_space_idx
+        elseif end_idx < idx then
+          end_idx = idx
+        end
+
+        local seg_be = chars[end_idx].be
+        local slice = cl:sub(seg_bs + 1, seg_be)
+        local lidx = #ctx.lines + 1
+        table.insert(ctx.lines, pref .. slice)
+        table.insert(ctx.hl_ops, { line = lidx - 1, col = 0, end_col = #"│ ", hl = "PyoBoxBorder", priority = 200 })
+        if not first_seg then
+          table.insert(ctx.hl_ops, { line = lidx - 1, col = #"│ ", end_col = #pref, hl = "PyoWrapMarker", priority = 200 })
+        end
+
+        local pbytes = #pref
+        for _, cap in ipairs(per_row_hls[row0] or {}) do
+          local ov_s = math.max(seg_bs, cap.col)
+          local ov_e = math.min(seg_be, cap.end_col)
+          if ov_e > ov_s then
+            table.insert(ctx.hl_ops, {
+              line = lidx - 1,
+              col = pbytes + (ov_s - seg_bs),
+              end_col = pbytes + (ov_e - seg_bs),
+              hl = cap.hl,
+              priority = 200,
+            })
+          end
+        end
+
+        idx = end_idx + 1
+        first_seg = false
+      end
+    end
+  end
+
+  local bot = "╰" .. string.rep("─", math.max(2, width - 2)) .. "╯"
+  local bot_idx = #ctx.lines + 1
+  table.insert(ctx.lines, bot)
+  table.insert(ctx.hl_ops, { line = bot_idx - 1, col = 0, end_col = #bot, hl = "PyoBoxBorder", priority = 200 })
+end
+
+-- ── Table parsing & responsive rendering ─────────────────────────────────────
+
+local function split_table_row(line)
+  local s = vim.trim(line)
+  if s:sub(1, 1) == "|" then
+    s = s:sub(2)
+  end
+  if s:sub(-1) == "|" then
+    s = s:sub(1, -2)
+  end
+  local cells = {}
+  local cur = {}
+  local i = 1
+  while i <= #s do
+    local ch = s:sub(i, i)
+    if ch == "\\" and i < #s and s:sub(i + 1, i + 1) == "|" then
+      table.insert(cur, "|")
+      i = i + 2
+    elseif ch == "|" then
+      table.insert(cells, vim.trim(table.concat(cur)))
+      cur = {}
+      i = i + 1
+    else
+      table.insert(cur, ch)
+      i = i + 1
+    end
+  end
+  table.insert(cells, vim.trim(table.concat(cur)))
+  return cells
+end
+
+local function parse_alignments(sep_line)
+  local raw = split_table_row(sep_line)
+  if #raw == 0 then
+    return nil
+  end
+  local aligns = {}
+  for _, cell in ipairs(raw) do
+    local left = cell:sub(1, 1) == ":"
+    local right = cell:sub(-1) == ":"
+    local core = cell:gsub("^:", ""):gsub(":$", "")
+    if not core:match("^%-+$") then
+      return nil
+    end
+    if left and right then
+      table.insert(aligns, "center")
+    elseif right then
+      table.insert(aligns, "right")
+    else
+      table.insert(aligns, "left")
+    end
+  end
+  return aligns
+end
+
+local function pad_cell(text, target_w, align)
+  local w = strw(text)
+  local pad = math.max(0, target_w - w)
+  if align == "right" then
+    return string.rep(" ", pad) .. text
+  elseif align == "center" then
+    local l = math.floor(pad / 2)
+    return string.rep(" ", l) .. text .. string.rep(" ", pad - l)
+  end
+  return text .. string.rep(" ", pad)
+end
+
+local function render_table(rows_raw, aligns, width, ctx)
+  local ncols = #aligns
+  local parsed_rows = {}
+  local natural_w = {}
+  for c = 1, ncols do
+    natural_w[c] = 3
+  end
+
+  for r_idx, raw_cells in ipairs(rows_raw) do
+    local prow = {}
+    for c = 1, ncols do
+      local p = M.parse_inline(raw_cells[c] or "")
+      prow[c] = p
+      natural_w[c] = math.max(natural_w[c], strw(p.text))
+    end
+    parsed_rows[r_idx] = prow
+  end
+
+  -- Budget inside borders: total = 1 + sum(col_w) + 3 * ncols
+  local budget = math.max(ncols * 3, width - 1 - 3 * ncols)
+  local col_w = {}
+  local sum_w = 0
+  for c = 1, ncols do
+    col_w[c] = natural_w[c]
+    sum_w = sum_w + col_w[c]
+  end
+  while sum_w > budget do
+    local widest = 1
+    for c = 2, ncols do
+      if col_w[c] > col_w[widest] then
+        widest = c
+      end
+    end
+    if col_w[widest] <= 3 then
+      break
+    end
+    col_w[widest] = col_w[widest] - 1
+    sum_w = sum_w - 1
+  end
+
+  local function border_line(l, mid, r)
+    local parts = {}
+    for c = 1, ncols do
+      parts[c] = string.rep("─", col_w[c] + 2)
+    end
+    local s = l .. table.concat(parts, mid) .. r
+    local idx = #ctx.lines + 1
+    table.insert(ctx.lines, s)
+    table.insert(ctx.hl_ops, { line = idx - 1, col = 0, end_col = #s, hl = "PyoMdTableBorder", priority = 200 })
+  end
+
+  border_line("┌", "┬", "┐")
+
+  for r_idx, prow in ipairs(parsed_rows) do
+    local cell_wrapped = {}
+    local max_sub = 1
+    for c = 1, ncols do
+      local tmp_ctx = { lines = {}, hl_ops = {}, link_lines = ctx.link_lines }
+      wrap_styled(prow[c], col_w[c], "", "", nil, (r_idx == 1) and "PyoMdTableHeader" or nil, tmp_ctx)
+      cell_wrapped[c] = tmp_ctx
+      max_sub = math.max(max_sub, #tmp_ctx.lines)
+    end
+
+    for sub = 1, max_sub do
+      local line_idx = #ctx.lines + 1
+      local parts = { "│" }
+      local cell_byte_starts = {}
+      local cur_bytes = #"│"
+
+      for c = 1, ncols do
+        local sub_txt = cell_wrapped[c].lines[sub] or ""
+        local padded = pad_cell(sub_txt, col_w[c], aligns[c])
+        local left_pad_bytes = (aligns[c] == "right")
+          and math.max(0, col_w[c] - strw(sub_txt))
+          or ((aligns[c] == "center") and math.floor(math.max(0, col_w[c] - strw(sub_txt)) / 2) or 0)
+        local text_b_start = cur_bytes + 1 + left_pad_bytes
+        cell_byte_starts[c] = { start = cur_bytes + 1, text_start = text_b_start, len = #padded }
+        table.insert(parts, " " .. padded .. " │")
+        cur_bytes = cur_bytes + 1 + #padded + #" │"
+      end
+
+      local full = table.concat(parts)
+      table.insert(ctx.lines, full)
+
+      -- Border highlights for every │
+      local pos = 1
+      while true do
+        local s, e = full:find("│", pos, true)
+        if not s then
+          break
+        end
+        table.insert(ctx.hl_ops, { line = line_idx - 1, col = s - 1, end_col = e, hl = "PyoMdTableBorder", priority = 200 })
+        pos = e + 1
+      end
+
+      -- Transfer cell highlights
+      for c = 1, ncols do
+        local tb = cell_byte_starts[c]
+        for _, op in ipairs(cell_wrapped[c].hl_ops) do
+          if op.line == sub - 1 then
+            table.insert(ctx.hl_ops, {
+              line = line_idx - 1,
+              col = tb.text_start + op.col,
+              end_col = tb.text_start + op.end_col,
+              hl = op.hl,
+              priority = op.priority or 200,
+            })
+          end
+        end
+      end
+    end
+
+    if r_idx == 1 then
+      border_line("├", "┼", "┤")
+    end
+  end
+
+  border_line("└", "┴", "┘")
+end
+
+-- ── Block image renderer for .md files ───────────────────────────────────────
+
+local function render_image_block(alt, src, width, ctx)
+  local resolved = src
+  if not resolved:match("^/") and not resolved:match("^https?://") and ctx.base_dir then
+    resolved = ctx.base_dir .. "/" .. resolved
+  end
+  local b64 = nil
+  if not resolved:match("^https?://") and vim.fn.filereadable(resolved) == 1 then
+    local f = io.open(resolved, "rb")
+    if f then
+      local raw = f:read("*a")
+      f:close()
+      if raw and raw:sub(1, 4) == "\137PNG" then
+        b64 = vim.base64.encode(raw)
+      end
+    end
+  end
+
+  if b64 then
+    local max_cols = math.max(12, width - 2)
+    local img = graphics.transmit_png(ctx.bufnr, b64, max_cols, ctx.max_image_rows or 22)
+    if img.supported then
+      for _, pl in ipairs(graphics.placeholder_lines(img)) do
+        local lidx = #ctx.lines + 1
+        local fl = "  " .. pl
+        table.insert(ctx.lines, fl)
+        table.insert(ctx.hl_ops, { line = lidx - 1, col = 2, end_col = #fl, hl = img.hl, priority = 200 })
+      end
+      return
+    else
+      local dims = (img.width and img.height) and string.format(" (%dx%d)", img.width, img.height) or ""
+      local label = fit_width(string.format("[image: %s%s]", (alt ~= "" and alt or src), dims), width - 2)
+      local lidx = #ctx.lines + 1
+      table.insert(ctx.lines, "  " .. label)
+      table.insert(ctx.hl_ops, { line = lidx - 1, col = 2, end_col = 2 + #label, hl = "PyoStub", priority = 200 })
+      return
+    end
+  end
+
+  local label = fit_width(string.format("[image: %s → %s]", alt ~= "" and alt or "img", src), width - 2)
+  local lidx = #ctx.lines + 1
+  table.insert(ctx.lines, "  " .. label)
+  table.insert(ctx.hl_ops, { line = lidx - 1, col = 2, end_col = 2 + #label, hl = "PyoStub", priority = 200 })
+end
+
+local function render_math_block(tex_body, width, ctx)
+  local body = vim.trim(tex_body or "")
+  if body == "" then
+    return
+  end
+
+  if ctx.use_driver_math then
+    local max_m_cols = math.max(12, width - 2)
+    local spec = {
+      kind = "math",
+      tex = body,
+      max_cols = max_m_cols,
+      fg = ctx.math_fg,
+      font_bold = ctx.font_bold,
+      font_regular = ctx.font_regular,
+    }
+    spec.key = driver.make_key(spec, ctx.cell_w, ctx.cell_h)
+    local cached = driver.get_cached(spec.key)
+    if cached and cached.ok and cached.png_b64 then
+      local img = graphics.transmit_png_exact(ctx.bufnr, cached.png_b64, cached.cols, cached.rows)
+      if img.supported then
+        for _, pl in ipairs(graphics.placeholder_lines(img)) do
+          local lidx = #ctx.lines + 1
+          local fl = "  " .. pl
+          table.insert(ctx.lines, fl)
+          table.insert(ctx.hl_ops, { line = lidx - 1, col = 2, end_col = #fl, hl = img.hl, priority = 200 })
+        end
+        return
+      end
+    elseif cached == nil and ctx.pending_driver_blocks then
+      table.insert(ctx.pending_driver_blocks, spec)
+    end
+  end
+
+  local raw_parts = vim.split(body, "\n", { plain = true })
+  local first = true
+  for _, p in ipairs(raw_parts) do
+    local trimmed = vim.trim(p)
+    if trimmed ~= "" then
+      local pref = first and "  ∑ " or "    "
+      local text = fit_width(trimmed, math.max(8, width - strw(pref)))
+      local lidx = #ctx.lines + 1
+      local full = pref .. text
+      table.insert(ctx.lines, full)
+      table.insert(ctx.hl_ops, { line = lidx - 1, col = 2, end_col = #pref, hl = "PyoMdH2", priority = 200 })
+      table.insert(ctx.hl_ops, { line = lidx - 1, col = #pref, end_col = #full, hl = "PyoMdCode", priority = 200 })
+      first = false
+    end
+  end
+end
+
+local function emit_text_heading(lvl, parsed, width, ctx)
+  local hl = "PyoMdH" .. math.min(lvl, 4)
+  wrap_styled(parsed, width, "", "", nil, hl, ctx)
+  if lvl == 1 then
+    local rule = string.rep("━", width)
+    local ridx = #ctx.lines + 1
+    table.insert(ctx.lines, rule)
+    table.insert(ctx.hl_ops, { line = ridx - 1, col = 0, end_col = #rule, hl = "PyoMdH1Rule", priority = 200 })
+  elseif lvl == 2 then
+    local rule = string.rep("─", width)
+    local ridx = #ctx.lines + 1
+    table.insert(ctx.lines, rule)
+    table.insert(ctx.hl_ops, { line = ridx - 1, col = 0, end_col = #rule, hl = "PyoMdH2Rule", priority = 200 })
+  end
+end
+
+-- ── Main markdown block parser ───────────────────────────────────────────────
+
+local function match_heading(line)
+  local hashes, title = line:match("^(#+)%s+(.-)%s*#*%s*$")
+  if hashes and #hashes <= 6 then
+    return #hashes, title
+  end
+  return nil, nil
+end
+
+local function is_block_start(lines, i)
+  local line = lines[i]
+  if not line or line:match("^%s*$") then
+    return true
+  end
+  if line:match("^%s*```") or line:match("^%s*~~~") then
+    return true
+  end
+  if line:match("^%s*%$%$") then
+    return true
+  end
+  if match_heading(line) then
+    return true
+  end
+  if line:match("^%s*[%-%*_][%-%*_][%-%*_]+%s*$") then
+    local stripped = line:gsub("%s+", "")
+    if stripped:match("^%-+$") or stripped:match("^%*+$") or stripped:match("^_+$") then
+      return true
+    end
+  end
+  if line:match("^%s*>%s?") then
+    return true
+  end
+  if line:match("^%s*[%-%*%+]%s+") or line:match("^%s*%d+[%.%)]%s+") then
+    return true
+  end
+  if line:match("^%s*!%[.-%]%(.-%)%s*$") then
+    return true
+  end
+  if line:match("^%s*|.*|%s*$") and lines[i + 1] and parse_alignments(lines[i + 1]) then
+    return true
+  end
+  return false
+end
+
+--- Render markdown raw_lines into ctx.{lines, hl_ops, link_lines}.
+---@param raw_lines string[]
+---@param ctx table
+function M.render(raw_lines, ctx)
+  local width = ctx.width or 80
+  local i = 1
+  local n = #raw_lines
+
+  while i <= n do
+    local line = raw_lines[i]
+
+    -- Blank line (collapse runs of multiple blank lines cleanly)
+    if line:match("^%s*$") then
+      if #ctx.lines > 0 and ctx.lines[#ctx.lines] ~= "" then
+        table.insert(ctx.lines, "")
+      end
+      i = i + 1
+
+    -- Fenced code block ``` or ~~~
+    elseif line:match("^%s*```") or line:match("^%s*~~~") then
+      local fence = line:match("^%s*(```+)") or line:match("^%s*(~~~+)")
+      local fence_ch = fence:sub(1, 1)
+      local lang = vim.trim(line:gsub("^%s*" .. fence, "", 1))
+      if lang == "" then
+        lang = "text"
+      end
+      local block = {}
+      i = i + 1
+      while i <= n do
+        local cur = raw_lines[i]
+        if cur:match("^%s*" .. fence_ch .. string.rep(fence_ch, #fence - 1) .. "+%s*$") then
+          i = i + 1
+          break
+        end
+        table.insert(block, cur)
+        i = i + 1
+      end
+      M.render_code_box(table.concat(block, "\n"), lang, lang, nil, nil, width, ctx)
+
+    -- Display math $$...$$ (single-line or multi-line block)
+    elseif line:match("^%s*%$%$(.+)%$%$%s*$") then
+      local tex_body = line:match("^%s*%$%$(.+)%$%$%s*$")
+      render_math_block(tex_body, width, ctx)
+      i = i + 1
+
+    elseif line:match("^%s*%$%$%s*$") then
+      local mlines = {}
+      i = i + 1
+      while i <= n do
+        local cur = raw_lines[i]
+        if cur:match("^%s*%$%$%s*$") then
+          i = i + 1
+          break
+        end
+        table.insert(mlines, cur)
+        i = i + 1
+      end
+      render_math_block(table.concat(mlines, "\n"), width, ctx)
+
+    -- Heading # .. ######
+    elseif match_heading(line) then
+      local lvl, title = match_heading(line)
+      local parsed = M.parse_inline(title or "")
+      local rendered_img = false
+      if lvl <= 3 and ctx.use_driver_headings then
+        local spec = {
+          kind = "heading",
+          level = lvl,
+          text = parsed.text or "",
+          max_cols = math.max(8, width),
+          fg = ctx.heading_fg and ctx.heading_fg[lvl],
+          accent = ctx.heading_accent and ctx.heading_accent[lvl],
+          font_bold = ctx.font_bold,
+          font_regular = ctx.font_regular,
+        }
+        spec.key = driver.make_key(spec, ctx.cell_w, ctx.cell_h)
+        local cached = driver.get_cached(spec.key)
+        if cached and cached.ok and cached.png_b64 then
+          local img = graphics.transmit_png_exact(ctx.bufnr, cached.png_b64, cached.cols, cached.rows)
+          if img.supported then
+            for _, pl in ipairs(graphics.placeholder_lines(img)) do
+              local lidx = #ctx.lines + 1
+              table.insert(ctx.lines, pl)
+              table.insert(ctx.hl_ops, { line = lidx - 1, col = 0, end_col = #pl, hl = img.hl, priority = 200 })
+            end
+            rendered_img = true
+          end
+        elseif cached == nil and ctx.pending_driver_blocks then
+          table.insert(ctx.pending_driver_blocks, spec)
+        end
+      end
+      if not rendered_img then
+        emit_text_heading(lvl, parsed, width, ctx)
+      end
+      i = i + 1
+
+    -- Horizontal rule
+    elseif line:match("^%s*[%-%*_][%-%*_][%-%*_]+%s*$")
+      and (line:gsub("%s+", ""):match("^%-+$") or line:gsub("%s+", ""):match("^%*+$") or line:gsub("%s+", ""):match("^_+$")) then
+      local rule = string.rep("─", width)
+      local ridx = #ctx.lines + 1
+      table.insert(ctx.lines, rule)
+      table.insert(ctx.hl_ops, { line = ridx - 1, col = 0, end_col = #rule, hl = "PyoMdRule", priority = 200 })
+      i = i + 1
+
+    -- Standalone image ![alt](src)
+    elseif line:match("^%s*!%[.-%]%(.-%)%s*$") then
+      local alt, src = line:match("^%s*!%[(.-)%]%((.-)%)%s*$")
+      render_image_block(alt or "", src or "", width, ctx)
+      i = i + 1
+
+    -- Table
+    elseif line:match("^%s*|.*|%s*$") and raw_lines[i + 1] and parse_alignments(raw_lines[i + 1]) then
+      local aligns = parse_alignments(raw_lines[i + 1])
+      local rows = { split_table_row(line) }
+      i = i + 2
+      while i <= n and raw_lines[i]:match("^%s*|.*|%s*$") do
+        table.insert(rows, split_table_row(raw_lines[i]))
+        i = i + 1
+      end
+      render_table(rows, aligns, width, ctx)
+
+    -- Blockquote (> ...)
+    elseif line:match("^%s*>%s?") then
+      local qparts = {}
+      while i <= n and raw_lines[i]:match("^%s*>%s?") do
+        local stripped = raw_lines[i]:gsub("^%s*>%s?", "", 1)
+        table.insert(qparts, vim.trim(stripped))
+        i = i + 1
+      end
+      local joined = table.concat(qparts, " ")
+      if joined == "" then
+        local idx = #ctx.lines + 1
+        table.insert(ctx.lines, "▌ ")
+        table.insert(ctx.hl_ops, { line = idx - 1, col = 0, end_col = #"▌ ", hl = "PyoMdQuote", priority = 200 })
+      else
+        wrap_styled(M.parse_inline(joined), width, "▌ ", "▌ ", "PyoMdQuote", "PyoMdQuote", ctx)
+      end
+
+    -- Task list, bullet list, or ordered list
+    elseif line:match("^%s*[%-%*%+]%s+") or line:match("^%s*%d+[%.%)]%s+") then
+      local indent, mark, rest = line:match("^(%s*)([%-%*%+])%s+(.*)$")
+      local is_ordered = false
+      if not indent then
+        indent, mark, rest = line:match("^(%s*)(%d+[%.%)])%s+(.*)$")
+        is_ordered = true
+      end
+      local depth = math.floor(#(indent or "") / 2)
+      local pad = string.rep("  ", depth)
+      local first_pref, cont_pref, pref_hl
+
+      if not is_ordered then
+        local chk, body = rest:match("^%[([xX ])%]%s*(.*)$")
+        if chk then
+          if chk == "x" or chk == "X" then
+            first_pref = pad .. "☑ "
+            pref_hl = "PyoMdTaskDone"
+          else
+            first_pref = pad .. "☐ "
+            pref_hl = "PyoMdTaskTodo"
+          end
+          rest = body
+        else
+          local bullet = (depth % 2 == 0) and "• " or "◦ "
+          first_pref = pad .. bullet
+          pref_hl = "PyoMdH2"
+        end
+        cont_pref = pad .. "  "
+      else
+        first_pref = pad .. mark .. " "
+        cont_pref = pad .. string.rep(" ", #mark + 1)
+        pref_hl = "PyoCellNum"
+      end
+
+      -- Join lazy continuation lines of the same list item
+      local item_parts = { vim.trim(rest) }
+      i = i + 1
+      while i <= n and not is_block_start(raw_lines, i) do
+        table.insert(item_parts, vim.trim(raw_lines[i]))
+        i = i + 1
+      end
+      wrap_styled(M.parse_inline(table.concat(item_parts, " ")), width, first_pref, cont_pref, pref_hl, nil, ctx)
+
+    -- Paragraph (reflow consecutive prose lines)
+    else
+      local p_parts = { vim.trim(line) }
+      i = i + 1
+      while i <= n and not is_block_start(raw_lines, i) do
+        table.insert(p_parts, vim.trim(raw_lines[i]))
+        i = i + 1
+      end
+      wrap_styled(M.parse_inline(table.concat(p_parts, " ")), width, "", "", nil, nil, ctx)
+    end
+  end
+end
+
+return M

@@ -1,8 +1,9 @@
 -- pyo.nvim: Native .ipynb editing, session-bound Jupyter kernel execution,
--- and view-only rendered mode with Kitty figures & interactive ipywidgets.
+-- and live-synced VS Code-style view-only rendered mode for .ipynb & .md files.
 
 local buffer = require("pyo.buffer")
 local commands = require("pyo.commands")
+local driver = require("pyo.driver")
 local graphics = require("pyo.graphics")
 local render = require("pyo.render")
 local server = require("pyo.server")
@@ -11,8 +12,17 @@ local M = {}
 
 local defaults = {
   python_path = nil,
-  cell_width = 92,
+  cell_width = nil,
+  max_width = nil,
   max_image_rows = 22,
+  graphics = "auto", -- "auto" | "kitty" | "off"
+  driver = {
+    enabled = true,
+    headings = "auto", -- "auto" | "graphics" | "text"
+    math = true,
+    font = nil,
+    font_bold = nil,
+  },
   keymaps = {
     toggle_view = false,
   },
@@ -24,6 +34,8 @@ M._did_setup = false
 function M.setup(opts)
   M.config = vim.tbl_deep_extend("force", M.config, opts or {})
   local cfg = M.config
+  graphics.setup(cfg)
+  driver.setup(cfg)
   buffer.setup(cfg)
 
   if M._did_setup then
@@ -39,7 +51,10 @@ function M.setup(opts)
 
   vim.api.nvim_create_autocmd("ColorScheme", {
     group = aug,
-    callback = render.setup_highlights,
+    callback = function()
+      render.setup_highlights()
+      buffer.on_colorscheme()
+    end,
   })
 
   vim.api.nvim_create_autocmd("BufEnter", {
@@ -67,17 +82,50 @@ function M.setup(opts)
     end,
   })
 
+  vim.api.nvim_create_autocmd({ "BufReadPost", "BufNewFile" }, {
+    group = aug,
+    pattern = { "*.md", "*.markdown" },
+    callback = function(args)
+      local filepath = vim.fn.fnamemodify(args.match, ":p")
+      buffer.attach_markdown(args.buf, filepath)
+    end,
+  })
+
   vim.api.nvim_create_autocmd("BufUnload", {
     group = aug,
-    pattern = "*.ipynb",
+    pattern = { "*.ipynb", "*.md", "*.markdown" },
     callback = function(args)
       buffer.on_buf_unload(args.buf)
+    end,
+  })
+
+  local resize_timer = nil
+  vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
+    group = aug,
+    callback = function()
+      if resize_timer then
+        resize_timer:stop()
+        resize_timer:close()
+        resize_timer = nil
+      end
+      resize_timer = vim.uv.new_timer()
+      if resize_timer then
+        resize_timer:start(50, 0, vim.schedule_wrap(function()
+          if resize_timer then
+            resize_timer:stop()
+            resize_timer:close()
+            resize_timer = nil
+          end
+          buffer.reflow_visible()
+        end))
+      end
     end,
   })
 
   vim.api.nvim_create_autocmd("VimLeavePre", {
     group = aug,
     callback = function()
+      driver.stop()
       graphics.cleanup_all()
       server.stop({ silent = true, detach_cleanup = true })
     end,

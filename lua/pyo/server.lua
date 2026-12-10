@@ -253,7 +253,7 @@ end
 
 function M.enqueue_cells(bufnr, filepath, cell_nums, get_code_fn, kernelspec)
   if not M.running then
-    return false, "pyo: Jupyter server not started — run :jstart first"
+    return false, "pyo: Jupyter server not started — run :Jstart first"
   end
   local norm = vim.fs.normalize(filepath)
   queues[norm] = queues[norm] or {}
@@ -271,7 +271,7 @@ end
 
 function M.execute_batch(_bufnr, filepath, targets, all_cells, opts)
   if not M.running then
-    return false, "pyo: Jupyter server not started — run :jstart first"
+    return false, "pyo: Jupyter server not started — run :Jstart first"
   end
   opts = opts or {}
   local norm = vim.fs.normalize(filepath)

@@ -1,8 +1,9 @@
--- View-only rendered mode (boxed code cells with Python Treesitter syntax,
--- formatted markdown cells, Kitty Unicode-placeholder figures, and interactive
--- widgets) plus compact plaintext virtual-line stubs.
+-- View-only rendered mode for .ipynb notebooks and standalone .md files,
+-- plus compact plaintext virtual-line stubs for .ipynb cells.
 
+local driver = require("pyo.driver")
 local graphics = require("pyo.graphics")
+local markdown = require("pyo.markdown")
 local widgets = require("pyo.widgets")
 
 local M = {}
@@ -26,15 +27,26 @@ function M.setup_highlights()
   set_default("PyoOutputText", { link = "Normal" })
   set_default("PyoOutputError", { link = "DiagnosticError" })
   set_default("PyoStub", { link = "Comment" })
+  set_default("PyoWrapMarker", { link = "NonText" })
 
   set_default("PyoMdH1", { link = "Title" })
+  set_default("PyoMdH1Rule", { link = "Title" })
   set_default("PyoMdH2", { link = "Statement" })
+  set_default("PyoMdH2Rule", { link = "Comment" })
   set_default("PyoMdH3", { link = "Type" })
   set_default("PyoMdH4", { link = "Identifier" })
   set_default("PyoMdCode", { link = "String" })
   set_default("PyoMdBold", { bold = true })
+  set_default("PyoMdItalic", { italic = true })
+  set_default("PyoMdBoldItalic", { bold = true, italic = true })
+  set_default("PyoMdStrike", { strikethrough = true })
+  set_default("PyoMdLink", { link = "Underlined" })
   set_default("PyoMdQuote", { link = "Comment" })
   set_default("PyoMdRule", { link = "NonText" })
+  set_default("PyoMdTableBorder", { link = "Comment" })
+  set_default("PyoMdTableHeader", { bold = true })
+  set_default("PyoMdTaskDone", { link = "DiagnosticOk" })
+  set_default("PyoMdTaskTodo", { link = "DiagnosticWarn" })
 
   set_default("PyoWidgetLabel", { link = "Identifier" })
   set_default("PyoWidgetFill", { link = "Function" })
@@ -71,7 +83,7 @@ function M.render_plaintext_stubs(bufnr, state)
   vim.api.nvim_buf_clear_namespace(bufnr, NS_STUBS, 0, -1)
 
   local nb = state.nb
-  local ranges = state.cell_ranges or {}
+  local ranges = state.plaintext_ranges or state.cell_ranges or {}
   local line_count = vim.api.nvim_buf_line_count(bufnr)
 
   for idx, cell in ipairs(nb.cells) do
@@ -132,172 +144,184 @@ function M.render_plaintext_stubs(bufnr, state)
   end
 end
 
-local function apply_treesitter_hl(code_src, lang, line_offset, col_offset, hl_ops)
-  if not code_src or code_src == "" then
-    return
-  end
-  local ok_parser, parser = pcall(vim.treesitter.get_string_parser, code_src, lang)
-  if not ok_parser or not parser then
-    return
-  end
-  local ok_query, query = pcall(vim.treesitter.query.get, lang, "highlights")
-  if not ok_query or not query then
-    return
+local function apply_rendered_lines(bufnr, lines, hl_ops)
+  vim.bo[bufnr].modifiable = true
+  vim.bo[bufnr].readonly = false
+  vim.api.nvim_buf_clear_namespace(bufnr, NS_STUBS, 0, -1)
+  vim.api.nvim_buf_clear_namespace(bufnr, NS_RENDER, 0, -1)
+  vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
+
+  for _, op in ipairs(hl_ops) do
+    pcall(vim.api.nvim_buf_set_extmark, bufnr, NS_RENDER, op.line, op.col, {
+      end_col = op.end_col,
+      hl_group = op.hl,
+      priority = op.priority or 200,
+    })
   end
 
-  local trees = parser:parse()
-  if not trees or not trees[1] then
-    return
-  end
-  local root = trees[1]:root()
-  local code_lines = vim.split(code_src, "\n", { plain = true })
-
-  for id, node in query:iter_captures(root, code_src, 0, -1) do
-    local name = query.captures[id]
-    local hl_group = "@" .. name .. "." .. lang
-    local sr, sc, er, ec = node:range()
-    for row = sr, er do
-      local src_line = code_lines[row + 1] or ""
-      local s_col = (row == sr) and sc or 0
-      local e_col = (row == er) and ec or #src_line
-      if e_col > s_col then
-        table.insert(hl_ops, {
-          line = line_offset + row,
-          col = col_offset + s_col,
-          end_col = col_offset + e_col,
-          hl = hl_group,
-        })
-      end
-    end
-  end
+  vim.bo[bufnr].modifiable = false
+  vim.bo[bufnr].readonly = true
 end
 
-local function render_markdown_cell(cell, lines, hl_ops, box_width)
-  local src = cell.source or ""
-  if src:sub(-1) == "\n" then
-    src = src:sub(1, -2)
+local function wrap_plain_line(s, max_w)
+  if vim.fn.strdisplaywidth(s) <= max_w then
+    return { s }
   end
-  local md_lines = (src == "") and { "" } or vim.split(src, "\n", { plain = true })
-  local i = 1
-
-  while i <= #md_lines do
-    local raw = md_lines[i]
-    local fence_lang = raw:match("^%s*```([%w_%-]*)%s*$")
-    if fence_lang ~= nil then
-      local code_block = {}
-      i = i + 1
-      while i <= #md_lines and not md_lines[i]:match("^%s*```%s*$") do
-        table.insert(code_block, md_lines[i])
-        i = i + 1
-      end
-      local lang = (fence_lang ~= "") and fence_lang or "text"
-      local label = "┌─ " .. lang .. " "
-      local top = label .. string.rep("─", math.max(2, box_width - vim.fn.strdisplaywidth(label)))
-      local top_idx = #lines + 1
-      table.insert(lines, top)
-      table.insert(hl_ops, { line = top_idx - 1, col = 0, end_col = #top, hl = "PyoBoxBorder" })
-
-      local code_start_0 = #lines
-      local code_str = table.concat(code_block, "\n")
-      if #code_block == 0 then
-        local idx = #lines + 1
-        table.insert(lines, "│ ")
-        table.insert(hl_ops, { line = idx - 1, col = 0, end_col = #"│ ", hl = "PyoBoxBorder" })
+  local out = {}
+  local cur = s
+  while vim.fn.strdisplaywidth(cur) > max_w do
+    local cut = math.max(1, max_w)
+    -- Clamp cleanly on ASCII/UTF-8 char boundary via strcharpart
+    local nchars = vim.fn.strchars(cur)
+    local lo, hi = 1, nchars
+    while lo < hi do
+      local mid = math.floor((lo + hi + 1) / 2)
+      local sub = vim.fn.strcharpart(cur, 0, mid)
+      if vim.fn.strdisplaywidth(sub) <= max_w then
+        lo = mid
       else
-        for _, cl in ipairs(code_block) do
-          local idx = #lines + 1
-          table.insert(lines, "│ " .. cl)
-          table.insert(hl_ops, { line = idx - 1, col = 0, end_col = #"│ ", hl = "PyoBoxBorder" })
-        end
-        if lang ~= "text" then
-          apply_treesitter_hl(code_str, lang, code_start_0, #"│ ", hl_ops)
-        end
-      end
-
-      local bot = "└" .. string.rep("─", math.max(2, box_width - 1))
-      local bot_idx = #lines + 1
-      table.insert(lines, bot)
-      table.insert(hl_ops, { line = bot_idx - 1, col = 0, end_col = #bot, hl = "PyoBoxBorder" })
-    elseif raw:match("^%s*%-%-%-+%s*$") or raw:match("^%s*%*%*%*+%s*$") then
-      local idx = #lines + 1
-      local rule = string.rep("─", math.min(box_width, 60))
-      table.insert(lines, rule)
-      table.insert(hl_ops, { line = idx - 1, col = 0, end_col = #rule, hl = "PyoMdRule" })
-    else
-      local hashes, title = raw:match("^(#+)%s+(.*)$")
-      if hashes and #hashes <= 4 then
-        local lvl = #hashes
-        local idx = #lines + 1
-        table.insert(lines, title)
-        table.insert(hl_ops, { line = idx - 1, col = 0, end_col = #title, hl = "PyoMdH" .. lvl })
-        if lvl == 1 then
-          local u_idx = #lines + 1
-          local u = string.rep("═", math.min(box_width, math.max(8, vim.fn.strdisplaywidth(title))))
-          table.insert(lines, u)
-          table.insert(hl_ops, { line = u_idx - 1, col = 0, end_col = #u, hl = "PyoMdH1" })
-        end
-      elseif raw:match("^%s*>%s?") then
-        local body = raw:gsub("^%s*>%s?", "", 1)
-        local idx = #lines + 1
-        local fl = "▌ " .. body
-        table.insert(lines, fl)
-        table.insert(hl_ops, { line = idx - 1, col = 0, end_col = #"▌ ", hl = "PyoMdQuote" })
-        table.insert(hl_ops, { line = idx - 1, col = #"▌ ", end_col = #fl, hl = "PyoMdQuote" })
-      elseif raw:match("^(%s*)[%-%*]%s+") then
-        local indent, rest = raw:match("^(%s*)[%-%*]%s+(.*)$")
-        local idx = #lines + 1
-        local fl = indent .. "• " .. rest
-        table.insert(lines, fl)
-        table.insert(hl_ops, { line = idx - 1, col = #indent, end_col = #indent + #"•", hl = "PyoMdH2" })
-      else
-        local idx = #lines + 1
-        table.insert(lines, raw)
-        -- Inline `code` highlights
-        local pos = 1
-        while true do
-          local s, e = raw:find("`[^`]+`", pos)
-          if not s then
-            break
-          end
-          table.insert(hl_ops, { line = idx - 1, col = s - 1, end_col = e, hl = "PyoMdCode" })
-          pos = e + 1
-        end
-        -- Inline **bold** highlights
-        pos = 1
-        while true do
-          local s, e = raw:find("%*%*[^%*]+%*%*", pos)
-          if not s then
-            break
-          end
-          table.insert(hl_ops, { line = idx - 1, col = s - 1, end_col = e, hl = "PyoMdBold" })
-          pos = e + 1
-        end
+        hi = mid - 1
       end
     end
-    i = i + 1
+    cut = math.max(1, lo)
+    local seg = vim.fn.strcharpart(cur, 0, cut)
+    table.insert(out, seg)
+    cur = vim.fn.strcharpart(cur, cut)
   end
+  if cur ~= "" then
+    table.insert(out, cur)
+  end
+  return out
 end
 
---- Render full view-only notebook into bufnr.
+--- Resolve active foreground hex color for a highlight group (theme-portable).
+---@param hl_name string
+---@param fallback_hex? string
+---@return string
+function M.resolve_hl_hex(hl_name, fallback_hex)
+  local ok, hl = pcall(vim.api.nvim_get_hl, 0, { name = hl_name, link = false })
+  if ok and type(hl) == "table" and type(hl.fg) == "number" then
+    return string.format("#%06x", hl.fg)
+  end
+  if hl_name ~= "Normal" then
+    local ok_n, norm = pcall(vim.api.nvim_get_hl, 0, { name = "Normal", link = false })
+    if ok_n and type(norm) == "table" and type(norm.fg) == "number" then
+      return string.format("#%06x", norm.fg)
+    end
+  end
+  if fallback_hex then
+    return fallback_hex
+  end
+  return (vim.o.background == "light") and "#222222" or "#e6e6e6"
+end
+
+local function build_driver_ctx(opts)
+  local cs = graphics.get_cell_size()
+  local default_fg = M.resolve_hl_hex("Normal")
+  local d_opts = (opts and opts.driver) or {}
+  return {
+    cell_w = cs.cell_w,
+    cell_h = cs.cell_h,
+    use_driver_headings = driver.should_use_headings(opts),
+    use_driver_math = driver.should_use_math(opts),
+    heading_fg = {
+      [1] = M.resolve_hl_hex("PyoMdH1", default_fg),
+      [2] = M.resolve_hl_hex("PyoMdH2", default_fg),
+      [3] = M.resolve_hl_hex("PyoMdH3", default_fg),
+    },
+    heading_accent = {
+      [1] = M.resolve_hl_hex("PyoMdH1Rule", default_fg),
+      [2] = M.resolve_hl_hex("PyoMdH2Rule", default_fg),
+      [3] = M.resolve_hl_hex("PyoBoxBorder", default_fg),
+    },
+    math_fg = default_fg,
+    font_bold = d_opts.font_bold,
+    font_regular = d_opts.font,
+    pending_driver_blocks = {},
+  }
+end
+
+--- Render a standalone .md / .markdown preview buffer in view-only VS Code style.
 ---@param bufnr integer
 ---@param state table
 ---@param opts? table
-function M.render_buffer(bufnr, state, opts)
+---@param target_win? integer
+---@return table[]
+function M.render_markdown_buffer(bufnr, state, opts, target_win)
   if not vim.api.nvim_buf_is_valid(bufnr) then
-    return
+    return {}
   end
   opts = opts or {}
 
-  local win = vim.fn.bufwinid(bufnr)
-  local win_width = (win ~= -1) and vim.api.nvim_win_get_width(win) or 88
-  local box_width = math.max(40, math.min(win_width - 4, opts.cell_width or 92))
-  local max_img_cols = math.max(20, math.min(box_width - 2, 84))
+  local win = (target_win and vim.api.nvim_win_is_valid(target_win)) and target_win or vim.fn.bufwinid(bufnr)
+  local width = markdown.compute_width(win, opts)
+  local dctx = build_driver_ctx(opts)
+
+  graphics.begin_render(bufnr)
+
+  local lines = {}
+  local hl_ops = {}
+  local link_lines = {}
+
+  markdown.render(state.raw_lines or {}, {
+    bufnr = bufnr,
+    base_dir = vim.fn.fnamemodify(state.filepath or "", ":p:h"),
+    width = width,
+    max_image_rows = opts.max_image_rows or 22,
+    lines = lines,
+    hl_ops = hl_ops,
+    link_lines = link_lines,
+    cell_w = dctx.cell_w,
+    cell_h = dctx.cell_h,
+    use_driver_headings = dctx.use_driver_headings,
+    use_driver_math = dctx.use_driver_math,
+    heading_fg = dctx.heading_fg,
+    heading_accent = dctx.heading_accent,
+    math_fg = dctx.math_fg,
+    font_bold = dctx.font_bold,
+    font_regular = dctx.font_regular,
+    pending_driver_blocks = dctx.pending_driver_blocks,
+  })
+
+  if #lines == 0 then
+    lines = { "(empty markdown file)" }
+  end
+
+  apply_rendered_lines(bufnr, lines, hl_ops)
+  graphics.end_render(bufnr)
+  state.link_lines = link_lines
+  state.rendered_width = width
+  state.rendered_cell_w = dctx.cell_w
+  state.rendered_cell_h = dctx.cell_h
+  return dctx.pending_driver_blocks
+end
+
+--- Render full view-only .ipynb notebook preview into bufnr.
+---@param bufnr integer
+---@param state table
+---@param opts? table
+---@param target_win? integer
+---@return table[]
+function M.render_buffer(bufnr, state, opts, target_win)
+  if not vim.api.nvim_buf_is_valid(bufnr) then
+    return {}
+  end
+  opts = opts or {}
+
+  local win = (target_win and vim.api.nvim_win_is_valid(target_win)) and target_win or vim.fn.bufwinid(bufnr)
+  local box_width = markdown.compute_width(win, opts)
+  local max_img_cols = math.max(16, box_width - 2)
   local max_img_rows = opts.max_image_rows or 22
+  local base_dir = vim.fn.fnamemodify(state.filepath or "", ":p:h")
+  local dctx = build_driver_ctx(opts)
+
+  graphics.begin_render(bufnr)
 
   local lines = {}
   local hl_ops = {}
   local cell_ranges = {}
   local widget_lines = {}
+  local link_lines = {}
 
   local function emit_prefixed_text(text, hl)
     local clean = sanitize_line(text)
@@ -305,12 +329,15 @@ function M.render_buffer(bufnr, state, opts)
       clean = clean:sub(1, -2)
     end
     local parts = (clean == "") and { "" } or vim.split(clean, "\n", { plain = true })
+    local max_out_w = math.max(16, box_width - 2)
     for _, p in ipairs(parts) do
-      local idx = #lines + 1
-      local fl = "  " .. p
-      table.insert(lines, fl)
-      if hl and #fl > 2 then
-        table.insert(hl_ops, { line = idx - 1, col = 2, end_col = #fl, hl = hl })
+      for _, seg in ipairs(wrap_plain_line(p, max_out_w)) do
+        local idx = #lines + 1
+        local fl = "  " .. seg
+        table.insert(lines, fl)
+        if hl and #fl > 2 then
+          table.insert(hl_ops, { line = idx - 1, col = 2, end_col = #fl, hl = hl, priority = 200 })
+        end
       end
     end
   end
@@ -347,14 +374,14 @@ function M.render_buffer(bufnr, state, opts)
               local idx = #lines + 1
               local fl = "  " .. pl
               table.insert(lines, fl)
-              table.insert(hl_ops, { line = idx - 1, col = 2, end_col = #fl, hl = img.hl })
+              table.insert(hl_ops, { line = idx - 1, col = 2, end_col = #fl, hl = img.hl, priority = 200 })
             end
           else
             local dims = (img.width and img.height) and string.format("%dx%d", img.width, img.height) or "png"
-            local stub = string.format("  ┌─ figure (%s) ─────────────────────┐", dims)
+            local stub = string.format("  [figure: image/png %s]", dims)
             local idx = #lines + 1
             table.insert(lines, stub)
-            table.insert(hl_ops, { line = idx - 1, col = 2, end_col = #stub, hl = "PyoStub" })
+            table.insert(hl_ops, { line = idx - 1, col = 2, end_col = #stub, hl = "PyoStub", priority = 200 })
           end
         elseif data["text/plain"] then
           emit_prefixed_text(text_from_field(data["text/plain"]), "PyoOutputText")
@@ -370,7 +397,7 @@ function M.render_buffer(bufnr, state, opts)
     if cell.cell_type == "code" then
       local exec_tag = cell.execution_count and string.format("In [%d]", cell.execution_count) or "In [ ]"
       local status_str = ""
-      local status_hl = "PyoBoxBorder"
+      local status_hl = "PyoStub"
       if cell.status == "running" then
         status_str = " ⠋ running"
         status_hl = "PyoStatusRunning"
@@ -383,74 +410,54 @@ function M.render_buffer(bufnr, state, opts)
         status_hl = "PyoStatusError"
       end
 
-      local left_label = string.format("╭─ [%d] python ", cell.code_num)
-      local right_label = string.format(" %s%s ╮", exec_tag, status_str)
-      local fill_n = math.max(2, box_width - vim.fn.strdisplaywidth(left_label) - vim.fn.strdisplaywidth(right_label))
-      local top = left_label .. string.rep("─", fill_n) .. right_label
-      local top_idx = #lines + 1
-      table.insert(lines, top)
+      markdown.render_code_box(
+        cell.source or "",
+        "python",
+        string.format("[%d] python", cell.code_num),
+        exec_tag .. status_str,
+        status_hl,
+        box_width,
+        { lines = lines, hl_ops = hl_ops, link_lines = link_lines }
+      )
 
-      -- Highlight top border pieces
-      local b_num_s = #"╭─ "
-      local b_num_e = b_num_s + #string.format("[%d]", cell.code_num)
-      local b_lang_e = #left_label
-      table.insert(hl_ops, { line = top_idx - 1, col = 0, end_col = b_num_s, hl = "PyoBoxBorder" })
-      table.insert(hl_ops, { line = top_idx - 1, col = b_num_s, end_col = b_num_e, hl = "PyoCellNum" })
-      table.insert(hl_ops, { line = top_idx - 1, col = b_num_e, end_col = b_lang_e, hl = "PyoCellHeader" })
-      local right_byte_start = #left_label + #string.rep("─", fill_n)
-      table.insert(hl_ops, { line = top_idx - 1, col = b_lang_e, end_col = right_byte_start, hl = "PyoBoxBorder" })
-      if status_str ~= "" then
-        local st_start = right_byte_start + #(" " .. exec_tag)
-        table.insert(hl_ops, { line = top_idx - 1, col = right_byte_start, end_col = st_start, hl = "PyoStub" })
-        table.insert(hl_ops, { line = top_idx - 1, col = st_start, end_col = st_start + #status_str, hl = status_hl })
-        table.insert(hl_ops, { line = top_idx - 1, col = st_start + #status_str, end_col = #top, hl = "PyoBoxBorder" })
-      else
-        table.insert(hl_ops, { line = top_idx - 1, col = right_byte_start, end_col = #top, hl = "PyoBoxBorder" })
-      end
-
-      -- Code body with Python Treesitter syntax
-      local code_src = cell.source or ""
-      if code_src:sub(-1) == "\n" then
-        code_src = code_src:sub(1, -2)
-      end
-      local code_lines = (code_src == "") and { "" } or vim.split(code_src, "\n", { plain = true })
-      local code_start_0 = #lines
-      for _, cl in ipairs(code_lines) do
-        local cidx = #lines + 1
-        table.insert(lines, "│ " .. cl)
-        table.insert(hl_ops, { line = cidx - 1, col = 0, end_col = #"│ ", hl = "PyoBoxBorder" })
-      end
-      apply_treesitter_hl(code_src, "python", code_start_0, #"│ ", hl_ops)
-
-      local bot = "╰" .. string.rep("─", math.max(2, box_width - 2)) .. "╯"
-      local bot_idx = #lines + 1
-      table.insert(lines, bot)
-      table.insert(hl_ops, { line = bot_idx - 1, col = 0, end_col = #bot, hl = "PyoBoxBorder" })
-
-      -- Outputs / figures / widgets
       if #(cell.outputs or {}) > 0 then
         emit_outputs(cell.outputs)
       end
     elseif cell.cell_type == "markdown" then
-      render_markdown_cell(cell, lines, hl_ops, box_width)
+      local src = cell.source or ""
+      if src:sub(-1) == "\n" then
+        src = src:sub(1, -2)
+      end
+      local md_lines = (src == "") and {} or vim.split(src, "\n", { plain = true })
+      markdown.render(md_lines, {
+        bufnr = bufnr,
+        base_dir = base_dir,
+        width = box_width,
+        max_image_rows = max_img_rows,
+        lines = lines,
+        hl_ops = hl_ops,
+        link_lines = link_lines,
+        cell_w = dctx.cell_w,
+        cell_h = dctx.cell_h,
+        use_driver_headings = dctx.use_driver_headings,
+        use_driver_math = dctx.use_driver_math,
+        heading_fg = dctx.heading_fg,
+        heading_accent = dctx.heading_accent,
+        math_fg = dctx.math_fg,
+        font_bold = dctx.font_bold,
+        font_regular = dctx.font_regular,
+        pending_driver_blocks = dctx.pending_driver_blocks,
+      })
     else
-      local raw_src = cell.source or ""
-      if raw_src:sub(-1) == "\n" then
-        raw_src = raw_src:sub(1, -2)
-      end
-      local top = "┌─ raw " .. string.rep("─", math.max(2, box_width - 7))
-      local tidx = #lines + 1
-      table.insert(lines, top)
-      table.insert(hl_ops, { line = tidx - 1, col = 0, end_col = #top, hl = "PyoBoxBorder" })
-      for _, rl in ipairs(vim.split(raw_src, "\n", { plain = true })) do
-        local ridx = #lines + 1
-        table.insert(lines, "│ " .. rl)
-        table.insert(hl_ops, { line = ridx - 1, col = 0, end_col = #"│ " + #rl, hl = "PyoStub" })
-      end
-      local bot = "└" .. string.rep("─", math.max(2, box_width - 1))
-      local bidx = #lines + 1
-      table.insert(lines, bot)
-      table.insert(hl_ops, { line = bidx - 1, col = 0, end_col = #bot, hl = "PyoBoxBorder" })
+      markdown.render_code_box(
+        cell.source or "",
+        "text",
+        "raw",
+        nil,
+        nil,
+        box_width,
+        { lines = lines, hl_ops = hl_ops, link_lines = link_lines }
+      )
     end
 
     local end_line = #lines
@@ -470,25 +477,15 @@ function M.render_buffer(bufnr, state, opts)
     lines = { "(empty notebook)" }
   end
 
-  vim.bo[bufnr].modifiable = true
-  vim.bo[bufnr].readonly = false
-  vim.api.nvim_buf_clear_namespace(bufnr, NS_STUBS, 0, -1)
-  vim.api.nvim_buf_clear_namespace(bufnr, NS_RENDER, 0, -1)
-  vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
-
-  for _, op in ipairs(hl_ops) do
-    pcall(vim.api.nvim_buf_set_extmark, bufnr, NS_RENDER, op.line, op.col, {
-      end_col = op.end_col,
-      hl_group = op.hl,
-      priority = 200,
-    })
-  end
-
-  vim.bo[bufnr].modifiable = false
-  vim.bo[bufnr].readonly = true
-
-  state.cell_ranges = cell_ranges
+  apply_rendered_lines(bufnr, lines, hl_ops)
+  graphics.end_render(bufnr)
+  state.preview_ranges = cell_ranges
   state.widget_lines = widget_lines
+  state.link_lines = link_lines
+  state.rendered_width = box_width
+  state.rendered_cell_w = dctx.cell_w
+  state.rendered_cell_h = dctx.cell_h
+  return dctx.pending_driver_blocks
 end
 
 function M.clear_all(bufnr)

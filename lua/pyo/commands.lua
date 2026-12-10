@@ -47,14 +47,12 @@ function M.run_range(arg, opts)
   local state = state_or_err
 
   if not server.running then
-    local msg = "pyo: Jupyter server not started — run :jstart first"
+    local msg = "pyo: Jupyter server not started — run :Jstart first"
     vim.notify(msg, vim.log.levels.ERROR)
     return false, msg
   end
 
-  if state.mode == "plaintext" then
-    buffer.sync_from_plaintext(bufnr)
-  end
+  buffer.sync_from_plaintext(bufnr)
 
   local count = notebook.code_cell_count(state.nb)
   local cell_nums, perr = notebook.parse_range(arg, count)
@@ -95,14 +93,12 @@ function M.run_all()
   local state = state_or_err
 
   if not server.running then
-    local msg = "pyo: Jupyter server not started — run :jstart first"
+    local msg = "pyo: Jupyter server not started — run :Jstart first"
     vim.notify(msg, vim.log.levels.ERROR)
     return false, msg
   end
 
-  if state.mode == "plaintext" then
-    buffer.sync_from_plaintext(bufnr)
-  end
+  buffer.sync_from_plaintext(bufnr)
 
   local count = notebook.code_cell_count(state.nb)
   if count <= 0 then
@@ -135,7 +131,7 @@ function M.run_all()
 end
 
 function M.toggle_view()
-  local bufnr, err = buffer.get_target_notebook()
+  local bufnr, err = buffer.get_target_viewable()
   if not bufnr then
     vim.notify(err, vim.log.levels.ERROR)
     return false, err
@@ -167,7 +163,7 @@ function M.register(opts)
 
   vim.api.nvim_create_user_command("Jview", function()
     M.toggle_view()
-  end, { desc = "Toggle plaintext/rendered view for current .ipynb notebook" })
+  end, { desc = "Toggle plaintext/rendered view for current .ipynb or markdown file" })
 end
 
 return M

@@ -1,6 +1,6 @@
 -- Kitty Graphics Protocol via Unicode Placeholders (U+10EEEE) + tmux passthrough.
--- Transmits PNGs via compact temp-file packets (t=f) + virtual placement (a=p,U=1)
--- and ensures tmux pane allow-passthrough is enabled automatically.
+-- Supports local temp-file transmission (t=f), SSH-portable direct chunked transmission (t=d),
+-- dynamic terminal cell geometry via TIOCGWINSZ, and accurate outer-terminal detection.
 
 local M = {}
 
@@ -32,17 +32,126 @@ for idx, cp in ipairs(DIACRITIC_CODEPOINTS) do
   DIACRITICS[idx - 1] = vim.fn.nr2char(cp)
 end
 
--- State: cache by sha256(b64 + dims) -> { id, hl, cols, rows, width, height, tmp_path }
+-- State
+local graphics_mode = "auto" -- "auto" | "kitty" | "off"
+local force_direct = false
 local next_img_id = 0x010101
-local hash_cache = {}
+local hash_cache = {} -- key -> entry
 local buf_images = {} -- bufnr -> { img_id = true }
+local active_render_ids = {} -- bufnr -> { img_id = true }
 local temp_files = {} -- tmp_path -> true
+local session_tmp_dir = nil
+
 local tmux_passthrough_checked = false
 local tmux_passthrough_ok = false
 local warned_passthrough = false
+local tmux_outer_checked = false
+local tmux_outer_ok = false
+local cached_cell_size = nil
+
+local ffi_ok, ffi = pcall(require, "ffi")
+if ffi_ok then
+  pcall(ffi.cdef, [[
+    struct pyo_winsize {
+      unsigned short ws_row;
+      unsigned short ws_col;
+      unsigned short ws_xpixel;
+      unsigned short ws_ypixel;
+    };
+    int ioctl(int fd, unsigned long request, ...);
+  ]])
+end
+
+--- Configure graphics options.
+---@param opts? table { graphics?: string, force_direct?: boolean }
+function M.setup(opts)
+  opts = opts or {}
+  graphics_mode = opts.graphics or "auto"
+  force_direct = opts.force_direct == true
+end
+
+--- Reset cached terminal/tmux detection and cell geometry (primarily for tests).
+function M.reset_detection_cache()
+  tmux_passthrough_checked = false
+  tmux_passthrough_ok = false
+  tmux_outer_checked = false
+  tmux_outer_ok = false
+  cached_cell_size = nil
+end
 
 local function in_tmux()
   return vim.env.TMUX ~= nil and vim.env.TMUX ~= ""
+end
+
+local function is_nonempty(val)
+  return val ~= nil and val ~= ""
+end
+
+--- Check whether direct remote base64 streaming (t=d) should be used instead of temp files.
+function M.is_remote()
+  if force_direct then
+    return true
+  end
+  return is_nonempty(vim.env.SSH_CONNECTION)
+    or is_nonempty(vim.env.SSH_TTY)
+    or is_nonempty(vim.env.SSH_CLIENT)
+end
+
+local function direct_env_kitty_capable()
+  if is_nonempty(vim.env.KITTY_WINDOW_ID)
+    or is_nonempty(vim.env.KITTY_PID)
+    or is_nonempty(vim.env.GHOSTTY_RESOURCES_DIR)
+    or is_nonempty(vim.env.WEZTERM_PANE) then
+    return true
+  end
+  local term = (vim.env.TERM or ""):lower()
+  if term:find("kitty", 1, true) or term:find("ghostty", 1, true) then
+    return true
+  end
+  local tp = vim.env.TERM_PROGRAM
+  if tp == "kitty" or tp == "ghostty" or tp == "WezTerm" then
+    return true
+  end
+  return false
+end
+
+local function tmux_outer_kitty_capable()
+  if tmux_outer_checked then
+    return tmux_outer_ok
+  end
+  tmux_outer_checked = true
+
+  local client_info = vim.fn.system({ "tmux", "display-message", "-p", "#{client_termname}|#{client_termtype}" })
+  if vim.v.shell_error == 0 and client_info then
+    local lower = client_info:lower()
+    if lower:find("kitty", 1, true) or lower:find("ghostty", 1, true) or lower:find("wezterm", 1, true) then
+      tmux_outer_ok = true
+      return true
+    end
+  end
+
+  local env_out = vim.fn.system({ "tmux", "show-environment" })
+  if vim.v.shell_error == 0 and env_out then
+    for _, line in ipairs(vim.split(env_out, "\n", { plain = true })) do
+      if line ~= "" and line:sub(1, 1) ~= "-" then
+        if line:match("^KITTY_WINDOW_ID=.+")
+          or line:match("^KITTY_PID=.+")
+          or line:match("^GHOSTTY_RESOURCES_DIR=.+")
+          or line:match("^WEZTERM_PANE=.+") then
+          tmux_outer_ok = true
+          return true
+        end
+        local tp = line:match("^TERM_PROGRAM=(.+)$")
+        if tp == "kitty" or tp == "ghostty" or tp == "WezTerm" then
+          tmux_outer_ok = true
+          return true
+        end
+      end
+    end
+  end
+
+  tmux_outer_ok = false
+  return false
 end
 
 local function ensure_tmux_passthrough()
@@ -64,7 +173,6 @@ local function ensure_tmux_passthrough()
     return true
   end
 
-  -- Fallback: check if already enabled globally/per-pane
   local check_cmd = (pane and pane ~= "")
     and { "tmux", "show-options", "-pv", "-t", pane, "allow-passthrough" }
     or { "tmux", "show-options", "-pv", "allow-passthrough" }
@@ -106,17 +214,20 @@ local function can_write_tty()
 end
 
 local function has_tty_and_kitty()
+  if graphics_mode == "off" then
+    return false
+  end
   if #vim.api.nvim_list_uis() == 0 then
     return false
   end
-  local is_kitty_term = (vim.env.KITTY_WINDOW_ID ~= nil and vim.env.KITTY_WINDOW_ID ~= "")
-    or (vim.env.KITTY_PID ~= nil and vim.env.KITTY_PID ~= "")
-    or (vim.env.TERM and vim.env.TERM:find("kitty", 1, true) ~= nil)
-    or (vim.env.TERM_PROGRAM == "ghostty")
-    or (vim.env.TERM_PROGRAM == "WezTerm")
-    or in_tmux()
-  if not is_kitty_term then
-    return false
+  if graphics_mode ~= "kitty" then
+    local capable = direct_env_kitty_capable()
+    if not capable and in_tmux() then
+      capable = tmux_outer_kitty_capable()
+    end
+    if not capable then
+      return false
+    end
   end
   if not can_write_tty() then
     return false
@@ -146,6 +257,62 @@ function M.tmux_passthrough_status()
   end
   local gval = vim.trim(vim.fn.system({ "tmux", "show-options", "-gv", "allow-passthrough" }) or "")
   return gval ~= "" and gval or "off"
+end
+
+--- Probe terminal pixel cell dimensions via TIOCGWINSZ ioctl, then tmux fallback.
+---@return table { cell_w = number, cell_h = number, detected = boolean }
+function M.refresh_cell_size()
+  if ffi_ok then
+    local req = (ffi.os == "OSX") and 0x40087468 or 0x5413
+    for _, fd in ipairs({ 2, 1, 0 }) do
+      local ws = ffi.new("struct pyo_winsize")
+      local ok, rc = pcall(ffi.C.ioctl, fd, req, ws)
+      if ok and rc == 0 and ws.ws_col > 0 and ws.ws_row > 0 and ws.ws_xpixel > 0 and ws.ws_ypixel > 0 then
+        cached_cell_size = {
+          cell_w = ws.ws_xpixel / ws.ws_col,
+          cell_h = ws.ws_ypixel / ws.ws_row,
+          detected = true,
+        }
+        return cached_cell_size
+      end
+    end
+  end
+
+  if in_tmux() then
+    local out = vim.trim(vim.fn.system({
+      "tmux",
+      "display-message",
+      "-p",
+      "#{client_cell_width} #{client_cell_height}",
+    }) or "")
+    if vim.v.shell_error == 0 then
+      local cw, ch = out:match("^(%d+)%s+(%d+)$")
+      cw = tonumber(cw)
+      ch = tonumber(ch)
+      if cw and ch and cw > 0 and ch > 0 then
+        cached_cell_size = {
+          cell_w = cw,
+          cell_h = ch,
+          detected = true,
+        }
+        return cached_cell_size
+      end
+    end
+  end
+
+  cached_cell_size = {
+    cell_w = 10,
+    cell_h = 20,
+    detected = false,
+  }
+  return cached_cell_size
+end
+
+function M.get_cell_size()
+  if not cached_cell_size then
+    return M.refresh_cell_size()
+  end
+  return cached_cell_size
 end
 
 --- Extract pixel width & height from base64-encoded PNG IHDR chunk.
@@ -178,26 +345,33 @@ function M.png_dimensions(b64_data)
   return w, h
 end
 
---- Compute terminal cell dimensions preserving image aspect ratio (~0.5 cell ratio).
+--- Compute terminal cell dimensions preserving image aspect ratio using real cell geometry.
 ---@param width integer|nil
 ---@param height integer|nil
 ---@param max_cols integer
 ---@param max_rows integer
 ---@return integer, integer
 function M.compute_grid(width, height, max_cols, max_rows)
-  max_cols = math.min(max_cols or 72, 120)
-  max_rows = math.min(max_rows or 22, 120)
+  max_cols = math.max(4, math.min(math.floor(max_cols or 120), 512))
+  max_rows = math.max(1, math.min(math.floor(max_rows or 22), 127))
   if not width or not height or width <= 0 or height <= 0 then
     return math.min(60, max_cols), math.min(16, max_rows)
   end
 
-  local desired_cols = math.min(max_cols, math.max(12, math.floor(width / 10)))
-  local desired_rows = math.max(2, math.floor(desired_cols * (height / width) * 0.5 + 0.5))
+  local cs = M.get_cell_size()
+  local cell_w = cs.cell_w
+  local cell_h = cs.cell_h
+  local cell_aspect = cell_w / cell_h
+
+  local desired_cols = math.min(max_cols, math.max(12, math.floor(width / cell_w + 0.5)))
+  local desired_rows = math.max(2, math.floor(desired_cols * (height / width) * cell_aspect + 0.5))
 
   if desired_rows > max_rows then
     desired_rows = max_rows
-    desired_cols = math.max(4, math.floor(desired_rows * (width / height) * 2.0 + 0.5))
-    desired_cols = math.min(desired_cols, max_cols)
+    desired_cols = math.min(
+      max_cols,
+      math.max(4, math.floor(desired_rows * (width / height) / cell_aspect + 0.5))
+    )
   end
 
   return desired_cols, desired_rows
@@ -230,12 +404,29 @@ local function ensure_img_hl(img_id)
   return hl
 end
 
+local function ensure_session_tmp_dir()
+  if session_tmp_dir and vim.fn.isdirectory(session_tmp_dir) == 1 then
+    return session_tmp_dir
+  end
+  local base = (vim.uv and vim.uv.os_tmpdir and vim.uv.os_tmpdir())
+    or vim.fn.fnamemodify(vim.fn.tempname(), ":h")
+  session_tmp_dir = string.format("%s/pyo.nvim-img-%d", base:gsub("/+$", ""), vim.fn.getpid())
+  vim.fn.mkdir(session_tmp_dir, "p")
+  return session_tmp_dir
+end
+
+--- Expose current session image temp directory (for health/testing).
+function M.get_session_tmp_dir()
+  return ensure_session_tmp_dir()
+end
+
 local function write_temp_png(key, clean_b64)
   local ok, raw = pcall(vim.base64.decode, clean_b64)
   if not ok or not raw or raw == "" then
     return nil
   end
-  local path = string.format("/tmp/pyo-img-%s.png", key:sub(1, 16))
+  local dir = ensure_session_tmp_dir()
+  local path = string.format("%s/%s.png", dir, key:sub(1, 16))
   local f = io.open(path, "wb")
   if not f then
     return nil
@@ -247,18 +438,36 @@ local function write_temp_png(key, clean_b64)
   return path
 end
 
---- Transmit base64 PNG to Kitty as a virtual placement for Unicode placeholders
---- using compact two-step t=f file transmission + a=p,U=1 virtual placement.
----@param bufnr integer
----@param b64_data string
----@param max_cols integer
----@param max_rows integer
----@return table
-function M.transmit_png(bufnr, b64_data, max_cols, max_rows)
-  local clean = (b64_data or ""):gsub("%s+", "")
-  local w, h = M.png_dimensions(clean)
-  local cols, rows = M.compute_grid(w, h, max_cols, max_rows)
+--- Split base64 payload into <=4096-byte direct Kitty graphics chunks (t=d).
+---@param img_id integer
+---@param clean_b64 string
+---@return string[]
+function M.build_direct_chunks(img_id, clean_b64)
+  local chunks = {}
+  local chunk_size = 4096
+  local n = #clean_b64
+  if n <= chunk_size then
+    chunks[1] = string.format("\027_Ga=t,t=d,f=100,i=%d,q=2;%s\027\\", img_id, clean_b64)
+    return chunks
+  end
+  local idx = 1
+  local pos = 1
+  while pos <= n do
+    local next_pos = math.min(n, pos + chunk_size - 1)
+    local part = clean_b64:sub(pos, next_pos)
+    local more = (next_pos < n) and 1 or 0
+    if idx == 1 then
+      chunks[idx] = string.format("\027_Ga=t,t=d,f=100,i=%d,q=2,m=%d;%s\027\\", img_id, more, part)
+    else
+      chunks[idx] = string.format("\027_Gm=%d;%s\027\\", more, part)
+    end
+    idx = idx + 1
+    pos = next_pos + 1
+  end
+  return chunks
+end
 
+local function transmit_with_grid(bufnr, clean, w, h, cols, rows)
   if not has_tty_and_kitty() then
     return {
       supported = false,
@@ -269,24 +478,17 @@ function M.transmit_png(bufnr, b64_data, max_cols, max_rows)
     }
   end
 
-  local key = vim.fn.sha256(clean .. ":" .. cols .. "x" .. rows)
+  local remote = M.is_remote()
+  local key = vim.fn.sha256(clean .. ":" .. cols .. "x" .. rows .. (remote and ":d" or ":f"))
   local cached = hash_cache[key]
   if cached then
     buf_images[bufnr] = buf_images[bufnr] or {}
     buf_images[bufnr][cached.id] = true
+    if active_render_ids[bufnr] then
+      active_render_ids[bufnr][cached.id] = true
+    end
     ensure_img_hl(cached.id)
     return cached
-  end
-
-  local tmp_path = write_temp_png(key, clean)
-  if not tmp_path then
-    return {
-      supported = false,
-      width = w,
-      height = h,
-      cols = cols,
-      rows = rows,
-    }
   end
 
   local img_id = next_img_id
@@ -295,11 +497,45 @@ function M.transmit_png(bufnr, b64_data, max_cols, max_rows)
     next_img_id = 0x010101
   end
 
-  local b64_path = vim.base64.encode(tmp_path)
-  local transmit_seq = string.format("\027_Ga=t,t=f,f=100,i=%d,q=2;%s\027\\", img_id, b64_path)
-  local place_seq = string.format("\027_Ga=p,U=1,i=%d,c=%d,r=%d,q=2;\027\\", img_id, cols, rows)
+  local tmp_path = nil
+  if remote then
+    for _, seq in ipairs(M.build_direct_chunks(img_id, clean)) do
+      if not write_tty(seq) then
+        return {
+          supported = false,
+          width = w,
+          height = h,
+          cols = cols,
+          rows = rows,
+        }
+      end
+    end
+  else
+    tmp_path = write_temp_png(key, clean)
+    if not tmp_path then
+      return {
+        supported = false,
+        width = w,
+        height = h,
+        cols = cols,
+        rows = rows,
+      }
+    end
+    local b64_path = vim.base64.encode(tmp_path)
+    local transmit_seq = string.format("\027_Ga=t,t=f,f=100,i=%d,q=2;%s\027\\", img_id, b64_path)
+    if not write_tty(transmit_seq) then
+      return {
+        supported = false,
+        width = w,
+        height = h,
+        cols = cols,
+        rows = rows,
+      }
+    end
+  end
 
-  if not write_tty(transmit_seq) or not write_tty(place_seq) then
+  local place_seq = string.format("\027_Ga=p,U=1,i=%d,c=%d,r=%d,q=2;\027\\", img_id, cols, rows)
+  if not write_tty(place_seq) then
     return {
       supported = false,
       width = w,
@@ -323,7 +559,83 @@ function M.transmit_png(bufnr, b64_data, max_cols, max_rows)
   hash_cache[key] = entry
   buf_images[bufnr] = buf_images[bufnr] or {}
   buf_images[bufnr][img_id] = true
+  if active_render_ids[bufnr] then
+    active_render_ids[bufnr][img_id] = true
+  end
   return entry
+end
+
+--- Transmit base64 PNG to Kitty as a virtual placement sized to fit max_cols x max_rows.
+---@param bufnr integer
+---@param b64_data string
+---@param max_cols integer
+---@param max_rows integer
+---@return table
+function M.transmit_png(bufnr, b64_data, max_cols, max_rows)
+  local clean = (b64_data or ""):gsub("%s+", "")
+  local w, h = M.png_dimensions(clean)
+  local cols, rows = M.compute_grid(w, h, max_cols, max_rows)
+  return transmit_with_grid(bufnr, clean, w, h, cols, rows)
+end
+
+--- Transmit base64 PNG pre-rendered at exact terminal cell dimensions (cols x rows).
+---@param bufnr integer
+---@param b64_data string
+---@param exact_cols integer
+---@param exact_rows integer
+---@return table
+function M.transmit_png_exact(bufnr, b64_data, exact_cols, exact_rows)
+  local clean = (b64_data or ""):gsub("%s+", "")
+  local w, h = M.png_dimensions(clean)
+  local cols = math.max(1, math.min(512, math.floor(exact_cols or 1)))
+  local rows = math.max(1, math.min(127, math.floor(exact_rows or 1)))
+  return transmit_with_grid(bufnr, clean, w, h, cols, rows)
+end
+
+--- Begin tracking image IDs used during the current render pass for flicker-free pruning.
+function M.begin_render(bufnr)
+  active_render_ids[bufnr] = {}
+end
+
+--- Prune unused buffer image IDs once a buffer accumulates > 64 cached IDs.
+function M.end_render(bufnr)
+  local active = active_render_ids[bufnr]
+  active_render_ids[bufnr] = nil
+  local ids = buf_images[bufnr]
+  if not ids or not active then
+    return
+  end
+
+  local count = 0
+  for _ in pairs(ids) do
+    count = count + 1
+  end
+  if count <= 64 then
+    return
+  end
+
+  local stale = {}
+  for img_id, _ in pairs(ids) do
+    if not active[img_id] then
+      stale[img_id] = true
+      ids[img_id] = nil
+    end
+  end
+
+  if has_tty_and_kitty() then
+    for img_id, _ in pairs(stale) do
+      write_tty(string.format("\027_Ga=d,d=I,i=%d,q=2\027\\", img_id))
+    end
+  end
+  for k, v in pairs(hash_cache) do
+    if stale[v.id] then
+      if v.tmp_path then
+        pcall(os.remove, v.tmp_path)
+        temp_files[v.tmp_path] = nil
+      end
+      hash_cache[k] = nil
+    end
+  end
 end
 
 --- Build placeholder lines for a transmitted image (row/col diacritics).
@@ -332,12 +644,18 @@ end
 function M.placeholder_lines(img)
   local lines = {}
   local max_r = math.min(img.rows or 1, 127)
-  local max_c = math.min(img.cols or 1, 127)
+  local max_c = math.min(img.cols or 1, 512)
   for r = 0, max_r - 1 do
     local row_d = DIACRITICS[r]
     local cells = {}
     for c = 0, max_c - 1 do
-      cells[c + 1] = PLACEHOLDER .. row_d .. DIACRITICS[c]
+      local col_d = DIACRITICS[c]
+      if col_d then
+        cells[c + 1] = PLACEHOLDER .. row_d .. col_d
+      else
+        -- Kitty spec: bare placeholder inherits same row and increments col by 1
+        cells[c + 1] = PLACEHOLDER
+      end
     end
     lines[r + 1] = table.concat(cells)
   end
@@ -347,6 +665,7 @@ end
 --- Delete all Kitty images and temp PNGs associated with a buffer.
 ---@param bufnr integer
 function M.clear_buffer(bufnr)
+  active_render_ids[bufnr] = nil
   local ids = buf_images[bufnr]
   if not ids then
     return
@@ -368,14 +687,19 @@ function M.clear_buffer(bufnr)
   buf_images[bufnr] = nil
 end
 
---- Remove all temp PNG files created during this Neovim session.
+--- Remove all temp PNG files and session temp directory created during this Neovim session.
 function M.cleanup_all()
   for path, _ in pairs(temp_files) do
     pcall(os.remove, path)
   end
+  if session_tmp_dir then
+    pcall(vim.fn.delete, session_tmp_dir, "rf")
+    session_tmp_dir = nil
+  end
   temp_files = {}
   hash_cache = {}
   buf_images = {}
+  active_render_ids = {}
 end
 
 return M
