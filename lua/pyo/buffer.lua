@@ -14,6 +14,7 @@ local M = {}
 
 M.opts = {}
 
+local install_toggle_keymap
 local states = {} -- src_buf -> state
 local preview_to_source = {} -- preview_buf -> src_buf
 local last_editing_buf = nil
@@ -40,6 +41,15 @@ function M.setup(opts)
   latex_max_scale = max_s
   local def_s = tonumber(l.default_scale) or 1.0
   latex_default_scale = math.max(min_s, math.min(max_s, def_s))
+
+  for src_buf, st in pairs(states) do
+    if vim.api.nvim_buf_is_valid(src_buf) then
+      install_toggle_keymap(src_buf)
+    end
+    if st.preview_buf and vim.api.nvim_buf_is_valid(st.preview_buf) then
+      install_toggle_keymap(st.preview_buf)
+    end
+  end
 end
 
 function M.get_state(bufnr)
@@ -110,17 +120,201 @@ local function find_cell_at_line(ranges, line_nr)
   return 1
 end
 
-local function open_link(url)
-  if not url or url == "" then
+local function url_decode(s)
+  return (tostring(s or ""):gsub("%%(%x%x)", function(hex)
+    return string.char(tonumber(hex, 16))
+  end))
+end
+
+local function split_url_fragment(raw_url)
+  local s = vim.trim(tostring(raw_url or ""))
+  if s:sub(1, 1) == "<" and s:sub(-1) == ">" then
+    s = vim.trim(s:sub(2, -2))
+  end
+  local path, frag = s:match("^([^#]*)#(.*)$")
+  if path then
+    return path, frag
+  end
+  return s, nil
+end
+
+local function resolve_anchor_line(state, frag)
+  if not state or not state.anchors or not frag or frag == "" then
+    return nil
+  end
+  local dec = url_decode(frag)
+  local candidates = {
+    frag,
+    dec,
+    frag:lower(),
+    dec:lower(),
+    markdown.slugify(dec),
+  }
+  for _, key in ipairs(candidates) do
+    local ln = key ~= "" and state.anchors[key] or nil
+    if ln then
+      return ln
+    end
+  end
+  return nil
+end
+
+local function jump_to_anchor(win, state, frag)
+  local target_line = resolve_anchor_line(state, frag)
+  if not target_line or not win or not vim.api.nvim_win_is_valid(win) then
+    return false
+  end
+  local pbuf = state.preview_buf
+  if not pbuf or not vim.api.nvim_buf_is_valid(pbuf) then
+    return false
+  end
+  local total = math.max(1, vim.api.nvim_buf_line_count(pbuf))
+  local clamped = math.max(1, math.min(total, target_line))
+  vim.api.nvim_win_call(win, function()
+    vim.api.nvim_win_set_cursor(win, { clamped, 0 })
+    pcall(vim.cmd, "normal! zz")
+  end)
+  return true
+end
+
+local function find_link_at(state, line_nr, col0, exact_only)
+  if not state or not line_nr then
+    return nil, false
+  end
+  local spans = (state.link_spans or {})[line_nr]
+  if spans and #spans > 0 then
+    if col0 ~= nil then
+      for _, sp in ipairs(spans) do
+        if col0 >= sp.col and col0 < sp.end_col then
+          return sp.url, true
+        end
+      end
+    end
+    if exact_only then
+      return nil, false
+    end
+    if #spans == 1 or col0 == nil then
+      return spans[1].url, false
+    end
+    local best_url = spans[1].url
+    local best_dist = math.huge
+    for _, sp in ipairs(spans) do
+      local d
+      if col0 < sp.col then
+        d = sp.col - col0
+      elseif col0 >= sp.end_col then
+        d = col0 - sp.end_col + 1
+      else
+        d = 0
+      end
+      if d < best_dist then
+        best_dist = d
+        best_url = sp.url
+      end
+    end
+    return best_url, false
+  end
+
+  if exact_only then
+    return nil, false
+  end
+  local line_url = (state.link_lines or {})[line_nr]
+  return line_url, false
+end
+
+local EXTERNAL_MEDIA_EXTS = {
+  pdf = true, png = true, jpg = true, jpeg = true, gif = true,
+  webp = true, svg = true, mp4 = true, mov = true, mp3 = true,
+  wav = true, zip = true, tar = true, gz = true, docx = true,
+  xlsx = true, pptx = true,
+}
+
+local function open_external(target)
+  if vim.ui and type(vim.ui.open) == "function" then
+    vim.ui.open(target)
+  elseif vim.fn.has("mac") == 1 then
+    vim.fn.jobstart({ "open", target }, { detach = true })
+  elseif vim.fn.has("win32") == 1 then
+    vim.fn.jobstart({ "cmd.exe", "/c", "start", "", target }, { detach = true })
+  else
+    vim.fn.jobstart({ "xdg-open", target }, { detach = true })
+  end
+end
+
+local function open_link(state, raw_url)
+  local url = vim.trim(tostring(raw_url or ""))
+  if url == "" then
     return
   end
-  if vim.ui and type(vim.ui.open) == "function" then
-    vim.ui.open(url)
-  elseif vim.fn.has("mac") == 1 then
-    vim.fn.jobstart({ "open", url }, { detach = true })
-  else
-    vim.fn.jobstart({ "xdg-open", url }, { detach = true })
+  if url:sub(1, 1) == "<" and url:sub(-1) == ">" then
+    url = vim.trim(url:sub(2, -2))
   end
+
+  local scheme = url:match("^([a-zA-Z][a-zA-Z0-9+.-]*)://")
+  if (scheme and scheme:lower() ~= "file") or url:lower():match("^mailto:") then
+    open_external(url)
+    return
+  end
+
+  if url:sub(1, 1) == "#" then
+    local frag = url:sub(2)
+    local win = vim.api.nvim_get_current_win()
+    local target_line = resolve_anchor_line(state, frag)
+    if target_line and state and state.preview_buf then
+      vim.cmd("normal! m'")
+      jump_to_anchor(win, state, frag)
+    else
+      vim.notify("pyo: anchor not found: #" .. frag, vim.log.levels.WARN)
+    end
+    return
+  end
+
+  local path_part, frag = split_url_fragment(url)
+  if scheme and scheme:lower() == "file" then
+    path_part = path_part:gsub("^[fF][iI][lL][eE]://", "", 1)
+  end
+  path_part = url_decode(path_part)
+  if path_part == "" then
+    return
+  end
+
+  local is_abs = path_part:sub(1, 1) == "/" or path_part:match("^%a:[/\\]") ~= nil
+  local base_dir = (state and state.filepath and state.filepath ~= "")
+    and vim.fn.fnamemodify(state.filepath, ":p:h")
+    or vim.fn.getcwd()
+  local joined = is_abs and path_part or (base_dir .. "/" .. path_part)
+  local abs_path = vim.fn.fnamemodify(joined, ":p")
+
+  local stat = vim.uv.fs_stat(abs_path)
+  if not stat or stat.type == "directory" then
+    vim.notify("pyo: link target not found: " .. abs_path, vim.log.levels.WARN)
+    return
+  end
+
+  local ext = (abs_path:match("%.([^./\\]+)$") or ""):lower()
+  if ext == "ipynb" or ext == "md" or ext == "markdown" then
+    vim.cmd("normal! m'")
+    local cur_win = vim.api.nvim_get_current_win()
+    local target_src = vim.fn.bufadd(abs_path)
+    pcall(vim.fn.bufload, target_src)
+    if not states[target_src] then
+      if ext == "ipynb" then
+        M.on_buf_read(target_src, abs_path)
+      else
+        M.attach_markdown(target_src, abs_path)
+      end
+    end
+    M.open_preview_in_win(target_src, cur_win, frag)
+    return
+  end
+
+  if EXTERNAL_MEDIA_EXTS[ext] then
+    open_external(abs_path)
+    return
+  end
+
+  vim.cmd("normal! m'")
+  vim.cmd("edit " .. vim.fn.fnameescape(abs_path))
 end
 
 function M.sync_from_plaintext(src_buf)
@@ -166,6 +360,7 @@ local function render_preview(src_buf, state, target_win)
   end
 
   local pending_blocks
+  state.graphics_cleared = false
   if state.kind == "markdown" then
     pending_blocks = render.render_markdown_buffer(pbuf, state, M.opts, pwin, latex_default_scale)
   else
@@ -173,13 +368,20 @@ local function render_preview(src_buf, state, target_win)
   end
   vim.bo[pbuf].modified = false
 
-  if pwin ~= -1 and view and vim.api.nvim_win_is_valid(pwin) then
-    local new_total = math.max(1, vim.api.nvim_buf_line_count(pbuf))
-    view.lnum = math.max(1, math.min(new_total, view.lnum))
-    view.topline = math.max(1, math.min(new_total, view.topline))
-    vim.api.nvim_win_call(pwin, function()
-      vim.fn.winrestview(view)
-    end)
+  if pwin ~= -1 and vim.api.nvim_win_is_valid(pwin) then
+    if state.pending_anchor then
+      jump_to_anchor(pwin, state, state.pending_anchor)
+      if not pending_blocks or #pending_blocks == 0 then
+        state.pending_anchor = nil
+      end
+    elseif view then
+      local new_total = math.max(1, vim.api.nvim_buf_line_count(pbuf))
+      view.lnum = math.max(1, math.min(new_total, view.lnum))
+      view.topline = math.max(1, math.min(new_total, view.topline))
+      vim.api.nvim_win_call(pwin, function()
+        vim.fn.winrestview(view)
+      end)
+    end
   end
 
   if pending_blocks and #pending_blocks > 0 then
@@ -224,20 +426,77 @@ end
 
 local function attach_rendered_keymaps(preview_buf, kind)
   local cr_fallback = vim.api.nvim_replace_termcodes("<CR>", true, false, true)
+  local gx_fallback = vim.api.nvim_replace_termcodes("gx", true, false, true)
+  local gf_fallback = vim.api.nvim_replace_termcodes("gf", true, false, true)
+  local mouse_fallback = vim.api.nvim_replace_termcodes("<LeftMouse>", true, false, true)
 
-  if kind == "markdown" then
-    vim.keymap.set("n", "<CR>", function()
-      local src_buf = preview_to_source[preview_buf]
-      local state = src_buf and states[src_buf]
-      if state then
-        local lnum = vim.api.nvim_win_get_cursor(0)[1]
-        local url = (state.link_lines or {})[lnum]
-        if url then
+  local function open_cursor_link(exact_only)
+    local src_buf = preview_to_source[preview_buf]
+    local state = src_buf and states[src_buf]
+    if not state then
+      return false
+    end
+    local cursor = vim.api.nvim_win_get_cursor(0)
+    local url = find_link_at(state, cursor[1], cursor[2], exact_only)
+    if not url then
+      return false
+    end
+    vim.schedule(function()
+      open_link(state, url)
+    end)
+    return true
+  end
+
+  vim.keymap.set("n", "gx", function()
+    if open_cursor_link(false) then
+      return ""
+    end
+    return gx_fallback
+  end, { buffer = preview_buf, expr = true, silent = true, desc = "Pyo follow link (gx)" })
+
+  vim.keymap.set("n", "gf", function()
+    if open_cursor_link(false) then
+      return ""
+    end
+    return gf_fallback
+  end, { buffer = preview_buf, expr = true, silent = true, desc = "Pyo follow link (gf)" })
+
+  vim.keymap.set("n", "<LeftMouse>", function()
+    local src_buf = preview_to_source[preview_buf]
+    local state = src_buf and states[src_buf]
+    local pos = vim.fn.getmousepos()
+    if state and pos.winid == vim.api.nvim_get_current_win() and pos.line >= 1 then
+      if kind == "ipynb" then
+        local winfo = (state.widget_lines or {})[pos.line]
+        if winfo then
+          local info = vim.fn.getwininfo(pos.winid)[1]
+          local text_vcol = pos.wincol - (info and info.textoff or 0)
+          vim.api.nvim_win_set_cursor(pos.winid, { pos.line, math.max(0, text_vcol - 1) })
           vim.schedule(function()
-            open_link(url)
+            trigger_widget_action(preview_buf, "click", text_vcol)
           end)
           return ""
         end
+      end
+      if pos.column and pos.column >= 1 then
+        local col0 = pos.column - 1
+        local url = find_link_at(state, pos.line, col0, true)
+        if url then
+          pcall(vim.api.nvim_win_set_cursor, pos.winid, { pos.line, col0 })
+          vim.schedule(function()
+            open_link(state, url)
+          end)
+          return ""
+        end
+      end
+    end
+    return mouse_fallback
+  end, { buffer = preview_buf, expr = true, silent = true, desc = "Pyo widget/link mouse click" })
+
+  if kind == "markdown" then
+    vim.keymap.set("n", "<CR>", function()
+      if open_cursor_link(false) then
+        return ""
       end
       return cr_fallback
     end, { buffer = preview_buf, expr = true, silent = true, desc = "Pyo open link" })
@@ -251,19 +510,22 @@ local function attach_rendered_keymaps(preview_buf, kind)
       if not state then
         return fallback
       end
-      local line_nr = vim.api.nvim_win_get_cursor(0)[1]
+      local cursor = vim.api.nvim_win_get_cursor(0)
+      local line_nr = cursor[1]
       if (state.widget_lines or {})[line_nr] then
         vim.schedule(function()
           trigger_widget_action(preview_buf, action)
         end)
         return ""
       end
-      if lhs == "<CR>" and (state.link_lines or {})[line_nr] then
-        local url = state.link_lines[line_nr]
-        vim.schedule(function()
-          open_link(url)
-        end)
-        return ""
+      if lhs == "<CR>" then
+        local url = find_link_at(state, line_nr, cursor[2], false)
+        if url then
+          vim.schedule(function()
+            open_link(state, url)
+          end)
+          return ""
+        end
       end
       return fallback
     end, { buffer = preview_buf, expr = true, silent = true, desc = "Pyo widget / link / motion" })
@@ -279,28 +541,9 @@ local function attach_rendered_keymaps(preview_buf, kind)
   map_motion("L", "inc_big", "L")
   map_motion("<CR>", "toggle", cr_fallback)
   map_motion("<Space>", "toggle", " ")
-
-  vim.keymap.set("n", "<LeftMouse>", function()
-    local src_buf = preview_to_source[preview_buf]
-    local state = src_buf and states[src_buf]
-    local pos = vim.fn.getmousepos()
-    if state and pos.winid == vim.api.nvim_get_current_win() then
-      local winfo = (state.widget_lines or {})[pos.line]
-      if winfo then
-        local info = vim.fn.getwininfo(pos.winid)[1]
-        local text_vcol = pos.wincol - (info and info.textoff or 0)
-        vim.api.nvim_win_set_cursor(pos.winid, { pos.line, math.max(0, text_vcol - 1) })
-        vim.schedule(function()
-          trigger_widget_action(preview_buf, "click", text_vcol)
-        end)
-        return ""
-      end
-    end
-    return vim.api.nvim_replace_termcodes("<LeftMouse>", true, false, true)
-  end, { buffer = preview_buf, expr = true, silent = true, desc = "Pyo widget mouse click" })
 end
 
-local function install_toggle_keymap(bufnr)
+install_toggle_keymap = function(bufnr)
   vim.keymap.set("n", "<Plug>(PyoToggleView)", function()
     M.toggle_view(bufnr)
   end, { buffer = bufnr, silent = true, desc = "Pyo: toggle plaintext/rendered view" })
@@ -344,7 +587,23 @@ local function ensure_preview_buf(src_buf, state)
     buffer = pbuf,
     callback = function()
       if #vim.fn.win_findbuf(pbuf) == 0 then
+        state.graphics_cleared = true
         graphics.clear_buffer(pbuf)
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd("BufWinEnter", {
+    group = paug,
+    buffer = pbuf,
+    callback = function()
+      if state.graphics_cleared then
+        state.graphics_cleared = false
+        local win = vim.fn.bufwinid(pbuf)
+        vim.schedule(function()
+          if vim.api.nvim_buf_is_valid(src_buf) and states[src_buf] == state then
+            render_preview(src_buf, state, win)
+          end
+        end)
       end
     end,
   })
@@ -428,6 +687,10 @@ function M.attach_markdown(bufnr, filepath)
       norm_path = vim.fs.normalize(filepath),
       raw_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false),
       link_lines = {},
+      link_spans = {},
+      anchors = {},
+      graphics_cleared = false,
+      pending_anchor = nil,
       latex_sizes = {},
       math_count = 0,
       preview_buf = nil,
@@ -473,6 +736,10 @@ function M.on_buf_read(bufnr, filepath)
     preview_ranges = {},
     widget_lines = {},
     link_lines = {},
+    link_spans = {},
+    anchors = {},
+    graphics_cleared = false,
+    pending_anchor = nil,
     pending_clear = {},
     latex_sizes = {},
     math_count = 0,
@@ -521,6 +788,29 @@ function M.on_buf_write(bufnr, filepath)
   vim.notify("pyo: wrote " .. vim.fn.fnamemodify(filepath, ":~:."), vim.log.levels.INFO)
 end
 
+--- Open src_buf directly in its view-only rendered preview buffer inside win (with optional #frag jump).
+---@param src_buf integer
+---@param win? integer
+---@param frag? string
+function M.open_preview_in_win(src_buf, win, frag)
+  local state = states[src_buf]
+  if not state or not vim.api.nvim_buf_is_valid(src_buf) then
+    return false
+  end
+  win = (win and vim.api.nvim_win_is_valid(win)) and win or vim.api.nvim_get_current_win()
+  state.pending_anchor = (frag and frag ~= "") and frag or nil
+  local pbuf = ensure_preview_buf(src_buf, state)
+  vim.api.nvim_win_set_buf(win, pbuf)
+  vim.wo[win].wrap = false
+  render_preview(src_buf, state, win)
+  if frag and frag ~= "" then
+    jump_to_anchor(win, state, frag)
+  else
+    vim.api.nvim_win_set_cursor(win, { 1, 0 })
+  end
+  return true
+end
+
 --- Window-scoped toggle between raw source buffer and dedicated live-synced preview buffer.
 function M.toggle_view(bufnr)
   local win = vim.api.nvim_get_current_win()
@@ -552,6 +842,7 @@ function M.toggle_view(bufnr)
     vim.api.nvim_win_set_buf(win, src_buf)
 
     if #vim.fn.win_findbuf(cur) == 0 then
+      state.graphics_cleared = true
       graphics.clear_buffer(cur)
     end
 
@@ -597,19 +888,26 @@ end
 --- Reflow all visible preview buffers whose window width or terminal cell size changed.
 function M.reflow_visible()
   local cs = graphics.refresh_cell_size()
+  local targets = {}
   for _, win in ipairs(vim.api.nvim_list_wins()) do
     if vim.api.nvim_win_is_valid(win) then
       local pbuf = vim.api.nvim_win_get_buf(win)
       local src_buf = preview_to_source[pbuf]
       local state = src_buf and states[src_buf]
       if state then
-        local new_w = markdown.compute_width(win, M.opts)
-        if new_w ~= state.rendered_width
-          or cs.cell_w ~= state.rendered_cell_w
-          or cs.cell_h ~= state.rendered_cell_h then
-          render_preview(src_buf, state, win)
+        local w = markdown.compute_width(win, M.opts)
+        local cur = targets[src_buf]
+        if not cur or w < cur.width then
+          targets[src_buf] = { win = win, width = w, state = state }
         end
       end
+    end
+  end
+  for src_buf, t in pairs(targets) do
+    if t.width ~= t.state.rendered_width
+      or cs.cell_w ~= t.state.rendered_cell_w
+      or cs.cell_h ~= t.state.rendered_cell_h then
+      render_preview(src_buf, t.state, t.win)
     end
   end
 end

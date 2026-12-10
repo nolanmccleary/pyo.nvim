@@ -105,7 +105,7 @@ local function open_telescope_picker(fonts, on_selected)
   local ok_f, finders = pcall(require, "telescope.finders")
   local ok_c, conf_mod = pcall(require, "telescope.config")
   local ok_a, actions = pcall(require, "telescope.actions")
-  local ok_s, action_state = pcall(require, "telescope.action_state")
+  local ok_s, action_state = pcall(require, "telescope.actions.state")
   local ok_v, previewers = pcall(require, "telescope.previewers")
   if not (ok_p and ok_f and ok_c and ok_a and ok_s and ok_v) then
     return false
@@ -115,7 +115,13 @@ local function open_telescope_picker(fonts, on_selected)
   local previewer = previewers.new_buffer_previewer({
     title = "Font Details",
     define_preview = function(self, entry)
-      local e = entry.value
+      if not self.state or not self.state.bufnr or not vim.api.nvim_buf_is_valid(self.state.bufnr) then
+        return
+      end
+      local e = entry and entry.value
+      if not e then
+        return
+      end
       local status = (e.name == active.name) and "Active" or "Available"
       local math_fs = e.mathtext_fontset
         and string.format("%s (updates headings + LaTeX math)", e.mathtext_fontset)
@@ -134,6 +140,12 @@ local function open_telescope_picker(fonts, on_selected)
 
   pickers.new({}, {
     prompt_title = "Pyo Renderer Fonts",
+    initial_mode = "insert",
+    sorting_strategy = "ascending",
+    scroll_strategy = "cycle",
+    layout_config = {
+      prompt_position = "top",
+    },
     finder = finders.new_table({
       results = fonts,
       entry_maker = function(entry)
@@ -146,10 +158,10 @@ local function open_telescope_picker(fonts, on_selected)
     }),
     sorter = conf.generic_sorter({}),
     previewer = previewer,
-    attach_mappings = function(prompt_bufnr)
+    attach_mappings = function(prompt_bufnr, map)
       actions.select_default:replace(function()
-        actions.close(prompt_bufnr)
         local selection = action_state.get_selected_entry()
+        actions.close(prompt_bufnr)
         if selection and selection.value then
           M.apply_entry(selection.value)
           if on_selected then
@@ -157,6 +169,12 @@ local function open_telescope_picker(fonts, on_selected)
           end
         end
       end)
+      for _, mode in ipairs({ "i", "n" }) do
+        map(mode, "<Down>", actions.move_selection_next)
+        map(mode, "<C-n>", actions.move_selection_next)
+        map(mode, "<Up>", actions.move_selection_previous)
+        map(mode, "<C-p>", actions.move_selection_previous)
+      end
       return true
     end,
   }):find()
@@ -179,6 +197,8 @@ local function open_builtin_fuzzy_picker(fonts, on_selected)
     vim.bo[b].bufhidden = "wipe"
     vim.bo[b].swapfile = false
   end
+  vim.b[pbuf].completion = false
+  vim.b[pbuf].cmp_enabled = false
 
   local pwin = vim.api.nvim_open_win(pbuf, true, {
     relative = "editor",
@@ -204,8 +224,13 @@ local function open_builtin_fuzzy_picker(fonts, on_selected)
   local ns = vim.api.nvim_create_namespace("pyo_font_picker")
   local filtered = vim.list_extend({}, fonts)
   local sel_idx = 1
+  local closed = false
 
   local function close_picker()
+    if closed then
+      return
+    end
+    closed = true
     pcall(vim.cmd, "stopinsert")
     if vim.api.nvim_win_is_valid(lwin) then
       pcall(vim.api.nvim_win_close, lwin, true)
@@ -216,9 +241,16 @@ local function open_builtin_fuzzy_picker(fonts, on_selected)
   end
 
   local function render_list()
+    if closed or not vim.api.nvim_buf_is_valid(lbuf) then
+      return
+    end
+    if #filtered > 0 then
+      sel_idx = math.max(1, math.min(#filtered, sel_idx))
+    end
     local names = {}
     for i, entry in ipairs(filtered) do
-      names[i] = format_display(entry)
+      local prefix = (i == sel_idx) and "> " or "  "
+      names[i] = prefix .. format_display(entry)
     end
     if #names == 0 then
       names = { "  (no matching fonts)" }
@@ -228,7 +260,6 @@ local function open_builtin_fuzzy_picker(fonts, on_selected)
     vim.bo[lbuf].modifiable = false
     vim.api.nvim_buf_clear_namespace(lbuf, ns, 0, -1)
     if #filtered > 0 then
-      sel_idx = math.max(1, math.min(#filtered, sel_idx))
       vim.api.nvim_buf_set_extmark(lbuf, ns, sel_idx - 1, 0, {
         line_hl_group = "CursorLine",
       })
@@ -246,6 +277,9 @@ local function open_builtin_fuzzy_picker(fonts, on_selected)
   end
 
   local function update_filter()
+    if closed or not vim.api.nvim_buf_is_valid(pbuf) then
+      return
+    end
     local q = vim.trim(vim.api.nvim_buf_get_lines(pbuf, 0, 1, false)[1] or "")
     if q == "" then
       filtered = vim.list_extend({}, fonts)
@@ -285,15 +319,19 @@ local function open_builtin_fuzzy_picker(fonts, on_selected)
     buffer = pbuf,
     callback = update_filter,
   })
+  vim.api.nvim_create_autocmd({ "BufLeave", "WinClosed" }, {
+    buffer = pbuf,
+    callback = close_picker,
+  })
 
   for _, mode in ipairs({ "i", "n" }) do
-    vim.keymap.set(mode, "<C-n>", function() move_sel(1) end, { buffer = pbuf, silent = true })
-    vim.keymap.set(mode, "<Down>", function() move_sel(1) end, { buffer = pbuf, silent = true })
-    vim.keymap.set(mode, "<C-p>", function() move_sel(-1) end, { buffer = pbuf, silent = true })
-    vim.keymap.set(mode, "<Up>", function() move_sel(-1) end, { buffer = pbuf, silent = true })
-    vim.keymap.set(mode, "<CR>", accept_sel, { buffer = pbuf, silent = true })
-    vim.keymap.set(mode, "<Esc>", close_picker, { buffer = pbuf, silent = true })
-    vim.keymap.set(mode, "<C-c>", close_picker, { buffer = pbuf, silent = true })
+    vim.keymap.set(mode, "<C-n>", function() move_sel(1) end, { buffer = pbuf, silent = true, nowait = true })
+    vim.keymap.set(mode, "<Down>", function() move_sel(1) end, { buffer = pbuf, silent = true, nowait = true })
+    vim.keymap.set(mode, "<C-p>", function() move_sel(-1) end, { buffer = pbuf, silent = true, nowait = true })
+    vim.keymap.set(mode, "<Up>", function() move_sel(-1) end, { buffer = pbuf, silent = true, nowait = true })
+    vim.keymap.set(mode, "<CR>", accept_sel, { buffer = pbuf, silent = true, nowait = true })
+    vim.keymap.set(mode, "<Esc>", close_picker, { buffer = pbuf, silent = true, nowait = true })
+    vim.keymap.set(mode, "<C-c>", close_picker, { buffer = pbuf, silent = true, nowait = true })
   end
 
   render_list()

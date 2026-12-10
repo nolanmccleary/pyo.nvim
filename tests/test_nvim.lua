@@ -1,0 +1,259 @@
+-- Headless Neovim test suite for pyo.nvim.
+-- Run with:
+--   nvim --headless -u NONE --cmd "set rtp+=." -l tests/test_nvim.lua
+
+local function assert_eq(got, want, msg)
+  if got ~= want then
+    error(string.format("%s: got=%s want=%s", msg or "assert_eq", vim.inspect(got), vim.inspect(want)))
+  end
+end
+
+local function assert_true(val, msg)
+  if not val then
+    error(msg or "expected truthy value")
+  end
+end
+
+local function write_text(path, content)
+  vim.fn.mkdir(vim.fn.fnamemodify(path, ":h"), "p")
+  local f = assert(io.open(path, "wb"))
+  f:write(content)
+  f:close()
+end
+
+-- Initialize plugin cleanly
+local pyo = require("pyo")
+pyo.setup({ graphics = "off" })
+
+local driver = require("pyo.driver")
+local fonts = require("pyo.fonts")
+local graphics = require("pyo.graphics")
+local install = require("pyo.install")
+local markdown = require("pyo.markdown")
+local notebook = require("pyo.notebook")
+
+-- 1. Official command surface & zero lowercase / <leader> leaks
+local cmds = vim.api.nvim_get_commands({})
+for _, name in ipairs({ "Jstart", "Jstop", "Jr", "Ja", "Jview", "Jsl", "Jf", "Jinstall" }) do
+  assert_true(cmds[name] ~= nil, "Missing official command :" .. name)
+end
+for _, bad in ipairs({ "jstart", "jstop", "jr", "ja", "jview", "jsl", "jf", "jinstall" }) do
+  assert_true(cmds[bad] == nil, "Forbidden lowercase command leaked: :" .. bad)
+end
+assert_eq(vim.fn.has("nvim-0.10"), 1, "Neovim >= 0.10 required")
+
+-- 2. Notebook codec round-trip & uppercase :Jr error message
+local sample_nb_json = [[{
+ "cells": [
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": ["# Title\n"]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": 1,
+   "metadata": {},
+   "outputs": [],
+   "source": ["x = 1 + 2\n", "x\n"]
+  }
+ ],
+ "metadata": {},
+ "nbformat": 4,
+ "nbformat_minor": 5
+}]]
+local nb, nerr = notebook.parse_ipynb(sample_nb_json)
+assert_true(nb ~= nil, nerr)
+local plines, ranges = notebook.to_plaintext(nb)
+assert_eq(#ranges, 2, "Expected 2 ranges")
+notebook.from_plaintext(nb, plines)
+local reserialized = notebook.serialize_ipynb(nb)
+assert_true(reserialized:find('"x = 1 + 2\\n"', 1, true) ~= nil, "Notebook round-trip preserved code")
+
+local _, rerr = notebook.parse_range("", 2)
+assert_true(rerr ~= nil and rerr:find(":Jr", 1, true) ~= nil, "Expected uppercase :Jr in usage error: " .. tostring(rerr))
+local rev, rev_err = notebook.parse_range("2-1", 2)
+assert_true(rev ~= nil and rev_err == nil and rev[1] == 2 and rev[2] == 1, "Reverse range 2-1 failed")
+
+-- 3. Markdown inline parsing: bold links, multiple links per line, HTML <a>, autolinks, reference links, anchors
+local md_lines = {
+  "<center><h1>Kalman Book</h1></center>",
+  "",
+  "See [**Chapter 7: Kalman Math**](./07-math.ipynb) and [`API`](https://example.com/a_(b)) or <https://neovim.io>.",
+  "",
+  '<a id="custom-sec"></a>',
+  '<a href="./appendix.md#sec-two">Appendix <b>Link</b></a> and [Ref][myref]',
+  "",
+  "## Sec Two",
+  "",
+  "[myref]: https://github.com/neovim/neovim",
+}
+local ctx = {
+  width = 120,
+  lines = {},
+  hl_ops = {},
+  link_lines = {},
+  link_spans = {},
+  anchors = {},
+}
+markdown.render(md_lines, ctx)
+
+local joined = table.concat(ctx.lines, "\n")
+assert_true(joined:find("Kalman Book", 1, true) ~= nil, "HTML heading text should render")
+assert_true(joined:find("<center>", 1, true) == nil, "<center> wrapper should be stripped")
+assert_true(joined:find("**Chapter 7", 1, true) == nil, "Raw ** inside bold link label must be stripped")
+assert_true(joined:find("Chapter 7: Kalman Math", 1, true) ~= nil, "Bold link label missing")
+assert_true(joined:find("Appendix Link", 1, true) ~= nil, "HTML anchor inner label should strip <b> tags cleanly")
+
+local found_multi = false
+for _, spans in pairs(ctx.link_spans) do
+  if #spans >= 3 then
+    found_multi = true
+    assert_eq(spans[1].url, "./07-math.ipynb", "1st link URL mismatch")
+    assert_eq(spans[2].url, "https://example.com/a_(b)", "Balanced parens URL mismatch")
+    assert_eq(spans[3].url, "https://neovim.io", "Autolink URL mismatch")
+  end
+end
+assert_true(found_multi, "Expected line with 3 column-accurate link spans")
+
+assert_true(ctx.anchors["kalman-book"] ~= nil, "Missing heading slug anchor")
+assert_true(ctx.anchors["custom-sec"] ~= nil, "Missing HTML <a id='custom-sec'> anchor")
+assert_true(ctx.anchors["sec-two"] ~= nil, "Missing ## Sec Two anchor")
+
+-- 3b. README.md logo (<p align="center"><img src="assets/pyo.png" .../></p>) renders cleanly
+local readme_path = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":h:h") .. "/README.md"
+local readme_lines = vim.fn.readfile(readme_path)
+local rctx = {
+  base_dir = vim.fn.fnamemodify(readme_path, ":h"),
+  width = 100,
+  lines = {},
+  hl_ops = {},
+  link_lines = {},
+  link_spans = {},
+  anchors = {},
+}
+markdown.render(readme_lines, rctx)
+local rjoined = table.concat(rctx.lines, "\n")
+assert_true(rjoined:find("<p align", 1, true) == nil, "README preview leaked <p align=...")
+assert_true(rjoined:find("<img", 1, true) == nil, "README preview leaked raw <img")
+assert_true(rjoined:find("pyo.png", 1, true) ~= nil or rjoined:find("%[image: pyo%.nvim", 1, false) ~= nil,
+  "Expected README logo image block/dimensions to render")
+
+-- 4. End-to-end hot link navigation & <C-o> jumplist between rendered notebooks/markdown
+local tmp_dir = vim.fn.tempname()
+vim.fn.mkdir(tmp_dir, "p")
+local nb_a = tmp_dir .. "/a.ipynb"
+local nb_b = tmp_dir .. "/b.ipynb"
+
+write_text(nb_a, [[{
+ "cells": [
+  {"cell_type": "markdown", "metadata": {}, "source": ["[Table of Contents](./b.ipynb)\n\n# Target Heading\n\nBody text."]},
+  {"cell_type": "code", "execution_count": null, "metadata": {}, "outputs": [], "source": ["a = 1"]}
+ ],
+ "metadata": {}, "nbformat": 4, "nbformat_minor": 5
+}]])
+write_text(nb_b, [[{
+ "cells": [
+  {"cell_type": "markdown", "metadata": {}, "source": ["<center><h1>TOC</h1></center>\n\n[**Back to Heading**](./a.ipynb#target-heading)"]},
+  {"cell_type": "code", "execution_count": null, "metadata": {}, "outputs": [], "source": ["b = 2"]}
+ ],
+ "metadata": {}, "nbformat": 4, "nbformat_minor": 5
+}]])
+
+vim.cmd("edit " .. vim.fn.fnameescape(nb_a))
+local buf_a_src = vim.api.nvim_get_current_buf()
+pyo.toggle_view(buf_a_src)
+local pbuf_a = vim.api.nvim_get_current_buf()
+assert_true(vim.api.nvim_buf_get_name(pbuf_a):find("pyo://preview/", 1, true) ~= nil, "Expected preview buffer for a.ipynb")
+
+-- Put cursor on "Table of Contents" link line (line 1) and press <CR>
+vim.api.nvim_win_set_cursor(0, { 1, 2 })
+local cr_keys = vim.api.nvim_replace_termcodes("<CR>", true, false, true)
+vim.api.nvim_feedkeys(cr_keys, "tx", false)
+vim.wait(300, function()
+  local cur_name = vim.api.nvim_buf_get_name(vim.api.nvim_get_current_buf())
+  return cur_name:find("/b.ipynb", 1, true) ~= nil
+end, 10)
+local pbuf_b = vim.api.nvim_get_current_buf()
+assert_true(vim.api.nvim_buf_get_name(pbuf_b):find("pyo://preview/.*/b%.ipynb$") ~= nil,
+  "Hot link should land directly in rendered preview of b.ipynb, got: " .. vim.api.nvim_buf_get_name(pbuf_b))
+
+-- Follow [**Back to Heading**](./a.ipynb#target-heading) back with gf
+local b_lines = vim.api.nvim_buf_get_lines(pbuf_b, 0, -1, false)
+local link_row = nil
+for i, l in ipairs(b_lines) do
+  if l:find("Back to Heading", 1, true) then
+    link_row = i
+    break
+  end
+end
+assert_true(link_row ~= nil, "Expected 'Back to Heading' link line in rendered b.ipynb")
+vim.api.nvim_win_set_cursor(0, { link_row, 2 })
+vim.api.nvim_feedkeys("gf", "tx", false)
+vim.wait(300, function()
+  return vim.api.nvim_get_current_buf() == pbuf_a
+end, 10)
+assert_eq(vim.api.nvim_get_current_buf(), pbuf_a, "Expected gf on Back link to return to rendered a.ipynb preview")
+local jumped_line = vim.api.nvim_win_get_cursor(0)[1]
+local heading_text = vim.api.nvim_buf_get_lines(pbuf_a, jumped_line - 1, jumped_line, false)[1] or ""
+assert_true(heading_text:find("Target Heading", 1, true) ~= nil,
+  "Expected #target-heading jump to land on Target Heading line, landed on: " .. heading_text)
+
+-- 5. Graphics portability & cross-buffer refcounting
+graphics.setup({ graphics = "off", tmux_auto_passthrough = false })
+local dummy_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
+local b1 = vim.api.nvim_create_buf(false, true)
+local b2 = vim.api.nvim_create_buf(false, true)
+local g1 = graphics.transmit_png(b1, dummy_png_b64, 10, 5)
+local g2 = graphics.transmit_png(b2, dummy_png_b64, 10, 5)
+assert_eq(g1.id, g2.id, "Identical PNGs share img_id")
+-- clear_buffer(b1) must keep g2 alive if b2 still references it
+graphics.clear_buffer(b1)
+local g2_again = graphics.transmit_png(b2, dummy_png_b64, 10, 5)
+assert_eq(g2_again.id, g2.id, "Refcounting must preserve shared hash_cache entry while b2 holds it")
+graphics.clear_buffer(b2)
+graphics.cleanup_all()
+
+-- SSH detection switches transport to remote (t=d)
+local prev_ssh = vim.env.SSH_CONNECTION
+vim.env.SSH_CONNECTION = "127.0.0.1 1234 127.0.0.1 22"
+assert_true(graphics.is_remote(), "Expected is_remote() true under SSH_CONNECTION")
+vim.env.SSH_CONNECTION = prev_ssh
+
+-- 6. :Jsl scale bounds & opts overrides
+local min_s, max_s = require("pyo.buffer").get_latex_bounds()
+assert_eq(min_s, 0.5, "Default min latex scale")
+assert_eq(max_s, 3.0, "Default max latex scale")
+
+-- 7. Installer build_plan (pure computation against temp dir)
+local steps, vdir, ierr = install.build_plan({ venv_dir = tmp_dir .. "/test-pyo-venv" })
+assert_true(steps ~= nil and #steps >= 2 and ierr == nil, "install.build_plan failed: " .. tostring(ierr))
+assert_eq(vdir, tmp_dir .. "/test-pyo-venv", "build_plan venv_dir mismatch")
+
+-- 8. :Jf font picker selection & :checkhealth pyo
+local picked = nil
+fonts.open_picker(function(act)
+  picked = act
+end)
+vim.wait(3000, function()
+  return vim.api.nvim_get_mode().mode:sub(1, 1) == "i"
+end, 20)
+if vim.api.nvim_get_mode().mode:sub(1, 1) == "i" then
+  local keys = vim.api.nvim_replace_termcodes("<Down><CR>", true, false, true)
+  vim.api.nvim_feedkeys(keys, "tx", false)
+  vim.wait(500, function()
+    return picked ~= nil
+  end, 20)
+  assert_true(picked ~= nil and picked.name ~= "Computer Modern", "Fallback picker <Down><CR> should select 2nd font")
+end
+
+-- 8b. Re-calling pyo.setup() with an already-open buffer binds toggle_view cleanly without error
+pyo.setup({ graphics = "off", max_width = 96 })
+
+-- Checkhealth runs without Lua errors
+local ok_h, h_err = pcall(require("pyo.health").check)
+assert_true(ok_h, ":checkhealth pyo failed: " .. tostring(h_err))
+
+driver.stop()
+vim.fn.delete(tmp_dir, "rf")
+print("ALL_PYO_NVIM_HEADLESS_TESTS_OK")

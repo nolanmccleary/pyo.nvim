@@ -1,4 +1,4 @@
--- User commands (:Jstart, :Jstop, :Jr, :Ja) and lowercase cmdline abbreviations.
+-- Official user commands (:Jstart, :Jstop, :Jr, :Ja, :Jview, :Jsl, :Jf, :Jinstall).
 
 local buffer = require("pyo.buffer")
 local fonts = require("pyo.fonts")
@@ -282,6 +282,14 @@ function M.register(opts)
   end, {
     nargs = "?",
     desc = "Select renderer font (opens fuzzy picker, or pass font name / 'reset')",
+  })
+
+  vim.api.nvim_create_user_command("Jinstall", function(cmd_opts)
+    local install = require("pyo.install")
+    install.install(vim.tbl_extend("force", buffer.opts or {}, { force = cmd_opts.bang }))
+  end, {
+    bang = true,
+    desc = "Install or update pyo-venv Python dependencies (:Jinstall! recreates venv)",
   })
 end
 

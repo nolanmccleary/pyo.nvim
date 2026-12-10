@@ -35,6 +35,7 @@ end
 -- State
 local graphics_mode = "auto" -- "auto" | "kitty" | "off"
 local force_direct = false
+local tmux_auto_passthrough = true
 local next_img_id = 0x010101
 local hash_cache = {} -- key -> entry
 local buf_images = {} -- bufnr -> { img_id = true }
@@ -63,11 +64,12 @@ if ffi_ok then
 end
 
 --- Configure graphics options.
----@param opts? table { graphics?: string, force_direct?: boolean }
+---@param opts? table { graphics?: string, force_direct?: boolean, tmux_auto_passthrough?: boolean }
 function M.setup(opts)
   opts = opts or {}
   graphics_mode = opts.graphics or "auto"
   force_direct = opts.force_direct == true
+  tmux_auto_passthrough = (opts.tmux_auto_passthrough ~= false)
 end
 
 --- Reset cached terminal/tmux detection and cell geometry (primarily for tests).
@@ -164,13 +166,15 @@ local function ensure_tmux_passthrough()
   tmux_passthrough_checked = true
 
   local pane = vim.env.TMUX_PANE
-  local cmd = (pane and pane ~= "")
-    and { "tmux", "set", "-p", "-t", pane, "allow-passthrough", "on" }
-    or { "tmux", "set", "-p", "allow-passthrough", "on" }
-  vim.fn.system(cmd)
-  if vim.v.shell_error == 0 then
-    tmux_passthrough_ok = true
-    return true
+  if tmux_auto_passthrough then
+    local cmd = (pane and pane ~= "")
+      and { "tmux", "set", "-p", "-t", pane, "allow-passthrough", "on" }
+      or { "tmux", "set", "-p", "allow-passthrough", "on" }
+    vim.fn.system(cmd)
+    if vim.v.shell_error == 0 then
+      tmux_passthrough_ok = true
+      return true
+    end
   end
 
   local check_cmd = (pane and pane ~= "")
@@ -199,6 +203,9 @@ local function ensure_tmux_passthrough()
 end
 
 local function can_write_tty()
+  if vim.fn.has("win32") == 1 then
+    return false
+  end
   if vim.v.stderr and vim.v.stderr > 0 then
     local ok, h = pcall(vim.uv.guess_handle, 2)
     if ok and (h == "tty" or h == "pipe") then
@@ -259,11 +266,23 @@ function M.tmux_passthrough_status()
   return gval ~= "" and gval or "off"
 end
 
+local function tiocgwinsz_request()
+  if not ffi_ok or ffi.os == "Windows" then
+    return nil
+  end
+  if ffi.os == "OSX" or ffi.os == "BSD" then
+    return 0x40087468
+  elseif ffi.os == "Linux" then
+    return 0x5413
+  end
+  return nil
+end
+
 --- Probe terminal pixel cell dimensions via TIOCGWINSZ ioctl, then tmux fallback.
 ---@return table { cell_w = number, cell_h = number, detected = boolean }
 function M.refresh_cell_size()
-  if ffi_ok then
-    local req = (ffi.os == "OSX") and 0x40087468 or 0x5413
+  local req = tiocgwinsz_request()
+  if req then
     for _, fd in ipairs({ 2, 1, 0 }) do
       local ws = ffi.new("struct pyo_winsize")
       local ok, rc = pcall(ffi.C.ioctl, fd, req, ws)
@@ -378,6 +397,9 @@ function M.compute_grid(width, height, max_cols, max_rows)
 end
 
 local function write_tty(seq)
+  if vim.fn.has("win32") == 1 then
+    return false
+  end
   local payload = seq
   if in_tmux() then
     payload = "\027Ptmux;" .. seq:gsub("\027", "\027\027") .. "\027\\"
@@ -592,6 +614,15 @@ function M.transmit_png_exact(bufnr, b64_data, exact_cols, exact_rows)
   return transmit_with_grid(bufnr, clean, w, h, cols, rows)
 end
 
+local function id_used_by_other_buf(img_id, exclude_bufnr)
+  for obuf, oids in pairs(buf_images) do
+    if obuf ~= exclude_bufnr and oids[img_id] then
+      return true
+    end
+  end
+  return false
+end
+
 --- Begin tracking image IDs used during the current render pass for flicker-free pruning.
 function M.begin_render(bufnr)
   active_render_ids[bufnr] = {}
@@ -614,21 +645,23 @@ function M.end_render(bufnr)
     return
   end
 
-  local stale = {}
+  local evict = {}
   for img_id, _ in pairs(ids) do
     if not active[img_id] then
-      stale[img_id] = true
       ids[img_id] = nil
+      if not id_used_by_other_buf(img_id, bufnr) then
+        evict[img_id] = true
+      end
     end
   end
 
   if has_tty_and_kitty() then
-    for img_id, _ in pairs(stale) do
+    for img_id, _ in pairs(evict) do
       write_tty(string.format("\027_Ga=d,d=I,i=%d,q=2\027\\", img_id))
     end
   end
   for k, v in pairs(hash_cache) do
-    if stale[v.id] then
+    if evict[v.id] then
       if v.tmp_path then
         pcall(os.remove, v.tmp_path)
         temp_files[v.tmp_path] = nil
@@ -662,7 +695,7 @@ function M.placeholder_lines(img)
   return lines
 end
 
---- Delete all Kitty images and temp PNGs associated with a buffer.
+--- Delete all Kitty images and temp PNGs associated exclusively with a buffer.
 ---@param bufnr integer
 function M.clear_buffer(bufnr)
   active_render_ids[bufnr] = nil
@@ -670,13 +703,22 @@ function M.clear_buffer(bufnr)
   if not ids then
     return
   end
+  buf_images[bufnr] = nil
+
+  local evict = {}
+  for img_id, _ in pairs(ids) do
+    if not id_used_by_other_buf(img_id, bufnr) then
+      evict[img_id] = true
+    end
+  end
+
   if has_tty_and_kitty() then
-    for img_id, _ in pairs(ids) do
+    for img_id, _ in pairs(evict) do
       write_tty(string.format("\027_Ga=d,d=I,i=%d,q=2\027\\", img_id))
     end
   end
   for k, v in pairs(hash_cache) do
-    if ids[v.id] then
+    if evict[v.id] then
       if v.tmp_path then
         pcall(os.remove, v.tmp_path)
         temp_files[v.tmp_path] = nil
@@ -684,7 +726,6 @@ function M.clear_buffer(bufnr)
       hash_cache[k] = nil
     end
   end
-  buf_images[bufnr] = nil
 end
 
 --- Remove all temp PNG files and session temp directory created during this Neovim session.

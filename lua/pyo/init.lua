@@ -13,10 +13,12 @@ local M = {}
 
 local defaults = {
   python_path = nil,
+  uv_path = nil,
   cell_width = nil,
   max_width = nil,
   max_image_rows = 22,
   graphics = "auto", -- "auto" | "kitty" | "off"
+  tmux_auto_passthrough = true,
   latex = {
     default_scale = 1.0,
     min_scale = 0.5,
@@ -169,6 +171,10 @@ end
 
 function M.select_font(arg)
   return commands.select_font(arg)
+end
+
+function M.install(opts)
+  return require("pyo.install").install(vim.tbl_extend("force", M.config or {}, opts or {}))
 end
 
 return M

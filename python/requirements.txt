@@ -1,0 +1,5 @@
+jupyter_client>=8.0
+ipykernel>=6.20
+ipywidgets>=8.0
+matplotlib>=3.7
+Pillow>=10.0

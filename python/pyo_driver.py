@@ -17,7 +17,9 @@ import json
 import math
 import os
 import re
+import shutil
 import signal
+import subprocess
 import sys
 import threading
 import typing as t
@@ -237,6 +239,42 @@ def _pick_best_style(variants: list[tuple[str, str]], want_bold: bool) -> str | 
     return best_path
 
 
+def _fc_list_fonts(bundled_names: set[str]) -> dict[str, list[tuple[str, str]]] | None:
+    """Fast Linux/BSD font enumeration via fontconfig (`fc-list`) when available."""
+    if sys.platform == "darwin" or os.name == "nt":
+        return None
+    fc_bin = shutil.which("fc-list")
+    if not fc_bin:
+        return None
+    try:
+        res = subprocess.run(
+            [fc_bin, "--format=%{family}\t%{style}\t%{file}\n"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+    except Exception:
+        return None
+    if res.returncode != 0 or not res.stdout.strip():
+        return None
+
+    grouped: dict[str, list[tuple[str, str]]] = {}
+    for line in res.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        fam_raw, style_raw, path = parts[0], parts[1], parts[2]
+        path = path.strip()
+        if not path.lower().endswith((".ttf", ".otf", ".ttc")) or not os.path.isfile(path):
+            continue
+        fam = fam_raw.split(",")[0].strip()
+        if not fam or fam.startswith(".") or fam.lower() in bundled_names:
+            continue
+        style = style_raw.split(",")[0].strip()
+        grouped.setdefault(fam, []).append((style, path))
+    return grouped if grouped else None
+
+
 def _system_fonts() -> list[dict[str, t.Any]]:
     """Scan standard OS font directories once and cache discovered font families."""
     global _SYSTEM_FONTS_CACHE
@@ -247,24 +285,25 @@ def _system_fonts() -> list[dict[str, t.Any]]:
         return _SYSTEM_FONTS_CACHE
 
     bundled_names = {entry["name"].lower() for entry in _bundled_fonts()}
-    grouped: dict[str, list[tuple[str, str]]] = {}
-
-    for root_dir in _system_font_dirs():
-        if not root_dir or not os.path.isdir(root_dir):
-            continue
-        for cur_root, _, files in os.walk(root_dir):
-            for fn in files:
-                if not fn.lower().endswith((".ttf", ".otf", ".ttc")):
-                    continue
-                path = os.path.join(cur_root, fn)
-                try:
-                    f = ImageFont.truetype(path, 16)
-                    fam, style = f.getname()
-                except Exception:
-                    continue
-                if not fam or fam.startswith(".") or fam.lower() in bundled_names:
-                    continue
-                grouped.setdefault(fam, []).append((style or "", path))
+    grouped = _fc_list_fonts(bundled_names)
+    if grouped is None:
+        grouped = {}
+        for root_dir in _system_font_dirs():
+            if not root_dir or not os.path.isdir(root_dir):
+                continue
+            for cur_root, _, files in os.walk(root_dir):
+                for fn in files:
+                    if not fn.lower().endswith((".ttf", ".otf", ".ttc")):
+                        continue
+                    path = os.path.join(cur_root, fn)
+                    try:
+                        f = ImageFont.truetype(path, 16)
+                        fam, style = f.getname()
+                    except Exception:
+                        continue
+                    if not fam or fam.startswith(".") or fam.lower() in bundled_names:
+                        continue
+                    grouped.setdefault(fam, []).append((style or "", path))
 
     out: list[dict[str, t.Any]] = []
     for fam in sorted(grouped.keys(), key=lambda s: s.lower()):
@@ -824,6 +863,7 @@ def _normalize_tex(tex: str) -> str:
 
     # Alias replacements
     aliases = [
+        (r"(?<!\\)\\qquad(?![A-Za-z])", r"\\quad\\quad"),
         (r"(?<!\\)\\boldsymbol(?![A-Za-z])", r"\\mathbf"),
         (r"(?<!\\)\\bm(?![A-Za-z])", r"\\mathbf"),
         (r"(?<!\\)\\stackrel(?![A-Za-z])", r"\\overset"),
@@ -852,6 +892,9 @@ def _normalize_tex(tex: str) -> str:
     # Brace font/accent/\frac commands in ^ and _ scripts (loop for nested cases)
     for _ in range(2):
         s = _brace_sup_sub_cmds(s)
+
+    # Collapse internal newlines so matplotlib mathtext never falls back to literal '$...$' text
+    s = re.sub(r"[\r\n]+", " ", s)
 
     return s.strip()
 
@@ -1083,7 +1126,7 @@ def _render_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[
     fontsize = target_px * 72.0 / dpi
 
     def render_atom(expr: str, custom_fontsize: float | None = None) -> t.Any:
-        expr_s = expr.strip()
+        expr_s = " ".join(expr.split())
         if not expr_s:
             return None
         fig = Figure(figsize=(8.0, 2.0), dpi=dpi)
@@ -1435,6 +1478,52 @@ def _render_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[
     }
 
 
+def _render_image(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[str, t.Any]:
+    """Convert local non-PNG image (JPEG/WebP/GIF/BMP/TIFF) to PNG sized within max_cols x max_rows."""
+    key = str(block.get("key") or "")
+    path = str(block.get("path") or "")
+    if not _HAS_PIL:
+        return {"key": key, "ok": False, "error": "Pillow not available"}
+    if not path or not os.path.isfile(path):
+        return {"key": key, "ok": False, "error": f"image not found: {path}"}
+
+    max_cols = max(8, min(512, int(block.get("max_cols") or 80)))
+    max_rows = max(2, min(127, int(block.get("max_rows") or 22)))
+    max_w_px = max(64, int(round(max_cols * cell_w)))
+    max_h_px = max(32, int(round(max_rows * cell_h)))
+
+    try:
+        with Image.open(path) as im:
+            img = im.convert("RGBA") if im.mode not in ("RGB", "RGBA") else im.copy()
+    except Exception as exc:
+        return {"key": key, "ok": False, "error": f"failed to decode image: {exc}"}
+
+    w_px, h_px = img.size
+    if w_px <= 0 or h_px <= 0:
+        return {"key": key, "ok": False, "error": "empty image"}
+
+    if w_px > max_w_px or h_px > max_h_px:
+        scale = min(max_w_px / float(w_px), max_h_px / float(h_px))
+        new_w = max(1, int(round(w_px * scale)))
+        new_h = max(1, int(round(h_px * scale)))
+        resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+        img = img.resize((new_w, new_h), resample)
+        w_px, h_px = img.size
+
+    cols = max(1, min(max_cols, math.ceil(w_px / max(1.0, cell_w))))
+    rows = max(1, min(max_rows, math.ceil(h_px / max(1.0, cell_h))))
+
+    return {
+        "key": key,
+        "ok": True,
+        "png_b64": _encode_png_b64(img),
+        "cols": cols,
+        "rows": rows,
+        "px_w": w_px,
+        "px_h": h_px,
+    }
+
+
 def _cache_get(key: str) -> dict[str, t.Any] | None:
     if not key:
         return None
@@ -1477,6 +1566,8 @@ def _handle_render_blocks(req: dict[str, t.Any]) -> dict[str, t.Any]:
             res = _render_heading(block, cell_w, cell_h)
         elif kind == "math":
             res = _render_math(block, cell_w, cell_h)
+        elif kind == "image":
+            res = _render_image(block, cell_w, cell_h)
         else:
             res = {"key": key, "ok": False, "error": f"unknown block kind: {kind}"}
 

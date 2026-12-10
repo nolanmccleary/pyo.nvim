@@ -42,6 +42,13 @@ function M.setup_highlights()
   set_default("PyoMdBoldItalic", { bold = true, italic = true })
   set_default("PyoMdStrike", { strikethrough = true })
   set_default("PyoMdLink", { link = "Underlined" })
+  local ok_ul, ul_hl = pcall(vim.api.nvim_get_hl, 0, { name = "Underlined", link = false })
+  local link_bold_opts = { bold = true, underline = true }
+  if ok_ul and type(ul_hl) == "table" then
+    if ul_hl.fg then link_bold_opts.fg = ul_hl.fg end
+    if ul_hl.ctermfg then link_bold_opts.ctermfg = ul_hl.ctermfg end
+  end
+  set_default("PyoMdLinkBold", link_bold_opts)
   set_default("PyoMdQuote", { link = "Comment" })
   set_default("PyoMdRule", { link = "NonText" })
   set_default("PyoMdTableBorder", { link = "Comment" })
@@ -226,6 +233,7 @@ local function build_driver_ctx(opts, state, latex_default_scale)
     cell_h = cs.cell_h,
     use_driver_headings = driver.should_use_headings(opts),
     use_driver_math = driver.should_use_math(opts),
+    use_driver_images = driver.should_use_images(opts),
     heading_fg = {
       [1] = M.resolve_hl_hex("PyoMdH1", default_fg),
       [2] = M.resolve_hl_hex("PyoMdH2", default_fg),
@@ -271,6 +279,8 @@ function M.render_markdown_buffer(bufnr, state, opts, target_win, latex_default_
   local lines = {}
   local hl_ops = {}
   local link_lines = {}
+  local link_spans = {}
+  local anchors = {}
 
   markdown.render(state.raw_lines or {}, {
     bufnr = bufnr,
@@ -280,10 +290,13 @@ function M.render_markdown_buffer(bufnr, state, opts, target_win, latex_default_
     lines = lines,
     hl_ops = hl_ops,
     link_lines = link_lines,
+    link_spans = link_spans,
+    anchors = anchors,
     cell_w = dctx.cell_w,
     cell_h = dctx.cell_h,
     use_driver_headings = dctx.use_driver_headings,
     use_driver_math = dctx.use_driver_math,
+    use_driver_images = dctx.use_driver_images,
     heading_fg = dctx.heading_fg,
     heading_accent = dctx.heading_accent,
     math_fg = dctx.math_fg,
@@ -305,6 +318,8 @@ function M.render_markdown_buffer(bufnr, state, opts, target_win, latex_default_
   apply_rendered_lines(bufnr, lines, hl_ops)
   graphics.end_render(bufnr)
   state.link_lines = link_lines
+  state.link_spans = link_spans
+  state.anchors = anchors
   state.math_count = math_counter.count
   state.rendered_width = width
   state.rendered_cell_w = dctx.cell_w
@@ -340,6 +355,8 @@ function M.render_buffer(bufnr, state, opts, target_win, latex_default_scale)
   local cell_ranges = {}
   local widget_lines = {}
   local link_lines = {}
+  local link_spans = {}
+  local anchors = {}
 
   local function emit_prefixed_text(text, hl)
     local clean = sanitize_line(text)
@@ -455,10 +472,13 @@ function M.render_buffer(bufnr, state, opts, target_win, latex_default_scale)
         lines = lines,
         hl_ops = hl_ops,
         link_lines = link_lines,
+        link_spans = link_spans,
+        anchors = anchors,
         cell_w = dctx.cell_w,
         cell_h = dctx.cell_h,
         use_driver_headings = dctx.use_driver_headings,
         use_driver_math = dctx.use_driver_math,
+        use_driver_images = dctx.use_driver_images,
         heading_fg = dctx.heading_fg,
         heading_accent = dctx.heading_accent,
         math_fg = dctx.math_fg,
@@ -480,7 +500,7 @@ function M.render_buffer(bufnr, state, opts, target_win, latex_default_scale)
         nil,
         nil,
         box_width,
-        { lines = lines, hl_ops = hl_ops, link_lines = link_lines }
+        { lines = lines, hl_ops = hl_ops, link_lines = link_lines, link_spans = link_spans }
       )
     end
 
@@ -506,6 +526,8 @@ function M.render_buffer(bufnr, state, opts, target_win, latex_default_scale)
   state.preview_ranges = cell_ranges
   state.widget_lines = widget_lines
   state.link_lines = link_lines
+  state.link_spans = link_spans
+  state.anchors = anchors
   state.math_count = math_counter.count
   state.rendered_width = box_width
   state.rendered_cell_w = dctx.cell_w

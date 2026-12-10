@@ -19,6 +19,8 @@ local python_override = nil
 local job_id = nil
 local running = false
 local unavailable = false
+local crash_count = 0
+local MAX_CRASHES = 3
 local resolved_python = nil
 local stdout_buf = ""
 local next_req_id = 0
@@ -71,15 +73,29 @@ function M.should_use_math(opts)
   return graphics.is_supported()
 end
 
---- Build deterministic content-addressable cache key for a heading or math block.
+function M.should_use_images(opts)
+  local d = (opts and opts.driver) or driver_opts
+  if d.enabled == false or unavailable then
+    return false
+  end
+  return graphics.is_supported()
+end
+
+function M.reset()
+  unavailable = false
+  crash_count = 0
+end
+
+--- Build deterministic content-addressable cache key for a heading, math, or image block.
 function M.make_key(block, cell_w, cell_h)
   local cw = math.floor((cell_w or 10) * 10 + 0.5)
   local ch = math.floor((cell_h or 20) * 10 + 0.5)
   local parts = {
     tostring(block.kind or ""),
     tostring(block.level or ""),
-    tostring(block.text or block.tex or ""),
+    tostring(block.text or block.tex or block.path or ""),
     tostring(block.max_cols or ""),
+    tostring(block.max_rows or ""),
     string.format("%.3f", tonumber(block.scale) or 1.0),
     string.format("%.3f", tonumber(block.base_factor) or 1.46),
     tostring(cw),
@@ -139,6 +155,7 @@ local function handle_line(line)
   end
 
   if ev.event == "fonts_list" then
+    crash_count = 0
     cached_fonts = ev.fonts or {}
     local waiters = fonts_waiters[ev.id]
     fonts_waiters[ev.id] = nil
@@ -151,6 +168,7 @@ local function handle_line(line)
   end
 
   if ev.event == "rendered_blocks" then
+    crash_count = 0
     local cbs_to_run = {}
     local seen_cb = {}
 
@@ -253,8 +271,18 @@ local function ensure_started()
         in_flight = {}
         pending_reqs = {}
         key_waiters = {}
+        local pending_fonts = fonts_waiters
+        fonts_waiters = {}
+        for _, waiters in pairs(pending_fonts) do
+          for _, fn in ipairs(waiters) do
+            pcall(fn, {})
+          end
+        end
         if was_running and code ~= 0 then
-          unavailable = true
+          crash_count = crash_count + 1
+          if crash_count >= MAX_CRASHES then
+            unavailable = true
+          end
         end
       end)
     end,

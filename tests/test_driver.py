@@ -1,0 +1,171 @@
+from __future__ import annotations
+
+import base64
+import io
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PY_DIR = os.path.join(REPO_ROOT, "python")
+if PY_DIR not in sys.path:
+    sys.path.insert(0, PY_DIR)
+
+import pyo_driver as drv  # noqa: E402
+
+
+class DriverUnitTests(unittest.TestCase):
+    def test_heading_render(self) -> None:
+        res = drv._handle_render_blocks({
+            "id": 1,
+            "cell_w": 10.0,
+            "cell_h": 20.0,
+            "blocks": [{
+                "key": "h1-test",
+                "kind": "heading",
+                "level": 1,
+                "text": "Kalman Filters — Overview",
+                "max_cols": 80,
+                "fg": "#e6e6e6",
+                "accent": "#61afef",
+                "font_family": "Computer Modern",
+            }],
+        })
+        self.assertEqual(res["event"], "rendered_blocks")
+        item = res["results"][0]
+        self.assertTrue(item["ok"], item)
+        self.assertGreater(item["cols"], 1)
+        self.assertGreater(item["rows"], 0)
+        png = base64.b64decode(item["png_b64"])
+        self.assertTrue(png.startswith(b"\x89PNG"))
+
+    def test_math_and_matrix_render(self) -> None:
+        tex_cases = [
+            r"\hat{x} = x + K(z - H x)",
+            r"\mathbf{P} = \begin{bmatrix} 1 & 0 \\ 0 & 2 \end{bmatrix}",
+            r"\begin{aligned} a &= b + c \\ d &= \boxed{42} \end{aligned}",
+            r"\mathbf{x}_k = \mathbf{F}\mathbf{x}_{k-1}, \qquad" + "\n" + r"\mathbf{F} = \begin{bmatrix} 1 & \Delta t \\ 0 & 1 \end{bmatrix}",
+        ]
+        blocks = [
+            {
+                "key": f"m-{i}",
+                "kind": "math",
+                "tex": tex,
+                "max_cols": 80,
+                "scale": 1.0,
+                "base_factor": 1.46,
+                "mathtext_fontset": "cm",
+                "fg": "#e6e6e6",
+            }
+            for i, tex in enumerate(tex_cases)
+        ]
+        res = drv._handle_render_blocks({
+            "id": 2,
+            "cell_w": 10.0,
+            "cell_h": 20.0,
+            "blocks": blocks,
+        })
+        for item in res["results"]:
+            self.assertTrue(item["ok"], item)
+            png = base64.b64decode(item["png_b64"])
+            self.assertTrue(png.startswith(b"\x89PNG"))
+
+    def test_non_png_image_conversion(self) -> None:
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for fmt, ext in (("JPEG", "jpg"), ("GIF", "gif")):
+                path = os.path.join(tmp, f"sample.{ext}")
+                img = Image.new("RGB", (64, 48), (120, 40, 200))
+                img.save(path, format=fmt)
+
+                res = drv._handle_render_blocks({
+                    "id": 3,
+                    "cell_w": 10.0,
+                    "cell_h": 20.0,
+                    "blocks": [{
+                        "key": f"img-{ext}",
+                        "kind": "image",
+                        "path": path,
+                        "max_cols": 60,
+                        "max_rows": 20,
+                    }],
+                })
+                item = res["results"][0]
+                self.assertTrue(item["ok"], item)
+                png = base64.b64decode(item["png_b64"])
+                self.assertTrue(png.startswith(b"\x89PNG"))
+                parsed = Image.open(io.BytesIO(png))
+                self.assertEqual(parsed.format, "PNG")
+
+    def test_list_fonts_catalog(self) -> None:
+        fonts = drv._list_fonts()
+        self.assertGreaterEqual(len(fonts), 6)
+        names = {f["name"] for f in fonts}
+        self.assertIn("Computer Modern", names)
+
+    def test_daemon_ping_shutdown_and_sighup(self) -> None:
+        driver_py = os.path.join(PY_DIR, "pyo_driver.py")
+        proc = subprocess.Popen(
+            [sys.executable, driver_py],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert proc.stdin and proc.stdout
+            proc.stdin.write(json.dumps({"id": 1, "cmd": "ping"}) + "\n")
+            proc.stdin.flush()
+            pong = json.loads(proc.stdout.readline())
+            self.assertEqual(pong["event"], "pong")
+            self.assertTrue(pong["pil"])
+
+            proc.stdin.write(json.dumps({"id": 2, "cmd": "shutdown"}) + "\n")
+            proc.stdin.flush()
+            bye = json.loads(proc.stdout.readline())
+            self.assertEqual(bye["event"], "shutdown_ok")
+            rc = proc.wait(timeout=5)
+            self.assertEqual(rc, 0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    pipe.close()
+
+        if hasattr(signal, "SIGHUP"):
+            proc2 = subprocess.Popen(
+                [sys.executable, driver_py],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                assert proc2.stdin and proc2.stdout
+                proc2.stdin.write(json.dumps({"id": 1, "cmd": "ping"}) + "\n")
+                proc2.stdin.flush()
+                proc2.stdout.readline()
+                proc2.send_signal(signal.SIGHUP)
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and proc2.poll() is None:
+                    time.sleep(0.05)
+                self.assertIsNotNone(proc2.poll(), "driver did not exit after SIGHUP")
+            finally:
+                if proc2.poll() is None:
+                    proc2.kill()
+                    proc2.wait()
+                for pipe in (proc2.stdin, proc2.stdout, proc2.stderr):
+                    if pipe is not None:
+                        pipe.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

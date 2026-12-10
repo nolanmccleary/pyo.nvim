@@ -151,20 +151,51 @@ def _has_ipykernel(python_bin: str) -> bool:
         return False
 
 
+def _venv_python(venv_dir: str) -> str:
+    """Return the Python interpreter path inside a virtualenv directory (POSIX or Windows)."""
+    if os.name == "nt":
+        return os.path.join(venv_dir, "Scripts", "python.exe")
+    return os.path.join(venv_dir, "bin", "python")
+
+
+def _find_uv(uv_override: str | None = None) -> str | None:
+    """Locate `uv` binary across PATH and standard user/system install locations."""
+    candidates: list[str] = []
+    if uv_override:
+        candidates.append(uv_override)
+    env_uv = os.environ.get("PYO_UV_PATH")
+    if env_uv:
+        candidates.append(env_uv)
+    which_uv = shutil.which("uv")
+    if which_uv:
+        candidates.append(which_uv)
+    exe_name = "uv.exe" if os.name == "nt" else "uv"
+    candidates.extend([
+        os.path.expanduser(os.path.join("~", ".local", "bin", exe_name)),
+        os.path.expanduser(os.path.join("~", ".cargo", "bin", exe_name)),
+        os.path.join("/opt/homebrew/bin", exe_name),
+        os.path.join("/usr/local/bin", exe_name),
+    ])
+    for cand in candidates:
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
 def resolve_kernel_python(
     notebook_path: str, kernelspec_name: str | None
 ) -> tuple[str | None, str | None, str]:
     """Resolve fallback kernel Python when no ephemeral requirements.txt venv is used.
 
     Priority:
-      1. Nearest ancestor .venv/bin/python or venv/bin/python with ipykernel.
+      1. Nearest ancestor .venv or venv Python with ipykernel.
       2. Installed Jupyter kernelspec matching kernelspec_name.
       3. Fallback to sys.executable (pyo-venv's Python).
     """
     cur = os.path.dirname(os.path.abspath(notebook_path))
     for _ in range(8):
-        for rel in (".venv/bin/python", "venv/bin/python"):
-            candidate = os.path.join(cur, rel)
+        for env_name in (".venv", "venv"):
+            candidate = _venv_python(os.path.join(cur, env_name))
             if _has_ipykernel(candidate):
                 return (None, candidate, candidate)
         if os.path.exists(os.path.join(cur, ".git")):
@@ -956,22 +987,26 @@ class PyoServer:
         return km
 
     def _run_tracked(self, cmd: list[str], timeout: int) -> tuple[int, str, str]:
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-        )
+        popen_kwargs: dict[str, t.Any] = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+        }
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
+        proc = subprocess.Popen(cmd, **popen_kwargs)
         with self._proc_lock:
             self._active_procs.add(proc)
         try:
             stdout, stderr = proc.communicate(timeout=timeout)
             return proc.returncode, stdout or "", stderr or ""
         except Exception:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except Exception:
+            if os.name != "nt" and hasattr(os, "killpg"):
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except Exception:
+                    proc.kill()
+            else:
                 proc.kill()
             proc.wait()
             raise
@@ -1002,10 +1037,8 @@ class PyoServer:
                 }
             )
 
-            uv_bin = shutil.which("uv") or (
-                "/opt/homebrew/bin/uv" if os.path.isfile("/opt/homebrew/bin/uv") else None
-            )
-            venv_py = os.path.join(venv_dir, "bin", "python")
+            uv_bin = _find_uv()
+            venv_py = _venv_python(venv_dir)
 
             try:
                 if uv_bin:
@@ -1155,7 +1188,10 @@ class PyoServer:
                 procs = list(self._active_procs)
             for proc in procs:
                 try:
-                    os.killpg(proc.pid, signal.SIGTERM)
+                    if os.name != "nt" and hasattr(os, "killpg"):
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    else:
+                        proc.terminate()
                 except Exception:
                     pass
             if procs:
@@ -1166,7 +1202,10 @@ class PyoServer:
                         proc.wait(timeout=rem)
                     except Exception:
                         try:
-                            os.killpg(proc.pid, signal.SIGKILL)
+                            if os.name != "nt" and hasattr(os, "killpg"):
+                                os.killpg(proc.pid, signal.SIGKILL)
+                            else:
+                                proc.kill()
                         except Exception:
                             proc.kill()
 

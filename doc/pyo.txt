@@ -1,0 +1,195 @@
+*pyo.txt*  VS Code-style Jupyter notebooks and live Markdown preview for Neovim
+
+==============================================================================
+CONTENTS                                                        *pyo.nvim* *pyo*
+
+  1. Introduction ............................................ |pyo-intro|
+  2. Requirements ............................................ |pyo-requirements|
+  3. Installation ............................................ |pyo-install|
+  4. Commands ................................................ |pyo-commands|
+  5. Preview Keymaps & Hot Links ............................. |pyo-links|
+  6. Configuration ........................................... |pyo-config|
+  7. Graphics, SSH, and tmux ................................. |pyo-graphics|
+  8. Health Check & Known Limitations ........................ |pyo-health|
+
+==============================================================================
+1. INTRODUCTION                                                    *pyo-intro*
+
+`pyo.nvim` provides:
+- Native `.ipynb` editing using numbered percent-format code cells (`1..N`,
+  code cells only; markdown/raw cells are unnumbered) with zero shadow files.
+- Session-bound Jupyter kernel execution (`:Jstart`, `:Jr`, `:Ja`, `:Jstop`)
+  with Python AST cell dependency resolution and ephemeral per-session
+  `requirements.txt` virtualenvs.
+- Unified view-only rendered preview (`:Jview`) for both `.ipynb` and
+  `.md`/`.markdown` files, backed by a dedicated live-synced `nofile` buffer
+  that updates as you edit side-by-side and reflows on window resize/zoom.
+- Real-time Kitty graphics typography & LaTeX math driver (Computer Modern by
+  default) with graceful styled-text fallback on any terminal.
+- Hot VS Code-style link navigation across notebooks, markdown files,
+  heading anchors, external URLs, and `<C-o>` back jumps.
+
+==============================================================================
+2. REQUIREMENTS                                             *pyo-requirements*
+
+Required:
+- Neovim >= 0.10.0
+- Python >= 3.10
+
+Python Packages (for stdpath("data")/pyo-venv or configured python_path):
+- `jupyter_client>=8.0`, `ipykernel>=6.20` (required for `:Jstart`/`:Jr`/`:Ja`)
+- `ipywidgets>=8.0` (optional; interactive notebook widgets)
+- `matplotlib>=3.7`, `Pillow>=10.0` (optional; scaled headings, Computer Modern
+  fonts, LaTeX math blocks, matrices, and non-PNG image conversion)
+
+Optional Tools & Plugins:
+- Kitty Graphics Protocol terminal (`kitty`, `ghostty`, `wezterm`) + `tmux >= 3.3a`
+- `uv` (fast ephemeral venvs; falls back to `python -m venv` + `pip`)
+- `nvim-telescope/telescope.nvim` (for `:Jf` picker; built-in fuzzy fallback)
+- `nvim-treesitter` `python` parser (code block syntax highlighting)
+- `fontconfig` `fc-list` on Linux/BSD (fast font enumeration for `:Jf`)
+
+==============================================================================
+3. INSTALLATION                                                  *pyo-install*
+
+Using `lazy.nvim`: >lua
+  {
+    "your-user/pyo.nvim",
+    lazy = false,
+    build = ":Jinstall",
+    opts = {
+      keymaps = {
+        toggle_view = "<leader>mr",
+      },
+    },
+  }
+<
+
+Run `:Jinstall` at any time to create/update `stdpath("data")/pyo-venv` using
+`uv` (if installed) or `python3 -m venv` + `pip`. Run `:Jinstall!` to
+recreate the virtualenv from scratch.
+
+==============================================================================
+4. COMMANDS                                                     *pyo-commands*
+
+                                                                     *:Jstart*
+:Jstart                 Start the session-bound Jupyter server daemon.
+
+                                                                      *:Jstop*
+:Jstop                  Stop the session Jupyter server, all kernels, and remove
+                        all ephemeral session virtualenvs.
+
+                                                                         *:Jr*
+:Jr {range}             Execute code cell or range in the current `.ipynb`
+                        notebook (e.g. `:Jr 1`, `:Jr 1-3`, `:Jr 3-1`).
+                        Resolves and runs unexecuted/edited prerequisite cells
+                        automatically for forward/single selections.
+
+:Jr! {range}            Execute cell/range without prerequisite resolution.
+
+                                                                         *:Ja*
+:Ja                     Execute all code cells in the current `.ipynb` file.
+
+                                                                      *:Jview*
+:Jview                  Toggle the current window between the raw editable source
+                        buffer and its dedicated live-synced preview buffer.
+
+                                                                        *:Jsl*
+:Jsl {size}             Set session-wide LaTeX render scale (default bounds
+                        0.5..3.0; 1.0 is baseline).
+:Jsl {idx} {size}       Override scale for numbered LaTeX block {idx} only.
+
+                                                                         *:Jf*
+:Jf [query|reset]       Open Telescope (or built-in) font picker, select by
+                        name, or reset to the configured default font.
+
+                                                                   *:Jinstall*
+:Jinstall[!]            Install or recreate Python dependencies in
+                        `stdpath("data")/pyo-venv`.
+
+==============================================================================
+5. PREVIEW KEYMAPS & HOT LINKS                                     *pyo-links*
+
+Source buffers and preview buffers define a buffer-local mapping:
+  `<Plug>(PyoToggleView)`
+
+Inside view-only rendered preview buffers (`filetype=pyo_preview`):
+- `<CR>`                On a widget line: toggle widget. On a link: follow link.
+- `gx` / `gf`           Follow link on the current line / under cursor.
+- `<LeftMouse>`         Click widget controls or directly click a link span.
+- `<C-o>` / `<C-i>`     Standard Neovim jumplist back/forward navigation with
+                        automatic Kitty graphics restoration.
+- `h`/`l`, `<Left>`/`<Right>`, `-`/`+`, `H`/`L`, `<Space>`
+                        Interact with slider/checkbox/dropdown widgets when on
+                        a widget line; otherwise perform standard cursor motion.
+
+Supported link targets:
+- Relative / `file://` `.ipynb`, `.md`, `.markdown` paths (plus `#anchor`)
+  open directly in their rendered preview buffer in the current window.
+- Same-document `#heading-slug` and `<a id="...">` anchors jump directly to the
+  target line.
+- `https://` / `http://` / `mailto:` / media URLs open via `vim.ui.open`.
+- Local code/text files open in Neovim.
+
+==============================================================================
+6. CONFIGURATION                                                  *pyo-config*
+
+Defaults passed to `require("pyo").setup(opts)`: >lua
+  {
+    python_path = nil,            -- explicit Python executable override
+    uv_path = nil,                -- explicit uv binary override
+    cell_width = nil,             -- legacy alias for max_width
+    max_width = nil,              -- nil = fit full window width
+    max_image_rows = 22,          -- max terminal rows per figure
+    graphics = "auto",            -- "auto" | "kitty" | "off"
+    tmux_auto_passthrough = true, -- run `tmux set -p allow-passthrough on`
+    latex = {
+      default_scale = 1.0,
+      min_scale = 0.5,
+      max_scale = 3.0,
+      base_factor = 1.46,
+      mathtext_fontset = "cm",    -- cm | stix | stixsans | dejavusans | dejavuserif
+    },
+    driver = {
+      enabled = true,
+      headings = "auto",          -- "auto" | "graphics" | "text"
+      math = true,
+      font_family = "Computer Modern",
+      font = nil,                 -- regular .ttf/.otf/.ttc override
+      font_bold = nil,            -- bold .ttf/.otf/.ttc override
+    },
+    keymaps = {
+      toggle_view = false,        -- set e.g. "<leader>mr" to bind automatically
+    },
+  }
+<
+
+==============================================================================
+7. GRAPHICS, SSH, AND TMUX                                      *pyo-graphics*
+
+- Local sessions write temporary PNGs under `vim.uv.os_tmpdir()` using `t=f`.
+- SSH sessions (`SSH_CONNECTION`/`SSH_TTY`/`SSH_CLIENT`) automatically switch
+  to chunked direct base64 transmission (`t=d`, `<=4096B` chunks).
+- Inside `tmux`, `pyo.nvim` checks outer terminal capability (`KITTY_*`,
+  `GHOSTTY_*`, `WEZTERM_*`, `#{client_termname}`) and enables pane passthrough
+  when `tmux_auto_passthrough = true`.
+- Real cell pixel dimensions are queried via `TIOCGWINSZ` `ioctl` with `tmux`
+  `#{client_cell_width}` fallback.
+
+==============================================================================
+8. HEALTH CHECK & KNOWN LIMITATIONS                               *pyo-health*
+
+Run `:checkhealth pyo` to inspect Neovim/Python versions, packages, `uv`,
+`telescope.nvim`, active font, Kitty graphics capability, cell geometry,
+transport mode (`t=f` vs `t=d`), tmux passthrough, and Treesitter parsers.
+
+Known limitations:
+- Viewing the exact same preview buffer in two differently sized splits uses
+  the narrowest visible window width to avoid reflow oscillation.
+- Inline `$...$` expressions embedded mid-sentence stay literal text; standalone
+  `$...$`, `$$...$$`, and `\begin{...}` display math render as numbered blocks.
+- Windows support is experimental (kernel execution and text preview work;
+  Kitty raw `/dev/tty` passthrough and POSIX process groups are disabled).
+
+==============================================================================
+vim:tw=78:ts=8:ft=help:norl:

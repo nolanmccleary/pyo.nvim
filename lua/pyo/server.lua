@@ -27,16 +27,54 @@ function M.set_event_handler(fn)
   event_handler = fn
 end
 
+local function first_executable(candidates)
+  for _, cand in ipairs(candidates) do
+    if cand and cand ~= "" and vim.fn.executable(cand) == 1 then
+      return cand
+    end
+  end
+  return nil
+end
+
 function M.resolve_python(opts)
   opts = opts or {}
-  if opts.python_path and vim.fn.executable(opts.python_path) == 1 then
+  if opts.python_path and opts.python_path ~= "" and vim.fn.executable(opts.python_path) == 1 then
     return opts.python_path
   end
-  local venv_py = vim.fn.stdpath("data") .. "/pyo-venv/bin/python"
-  if vim.fn.executable(venv_py) == 1 then
-    return venv_py
+
+  local data_venv = vim.fn.stdpath("data") .. "/pyo-venv"
+  local candidates = {
+    data_venv .. "/bin/python",
+    data_venv .. "/Scripts/python.exe",
+  }
+
+  local venv_env = vim.env.VIRTUAL_ENV
+  if venv_env and venv_env ~= "" then
+    table.insert(candidates, venv_env .. "/bin/python")
+    table.insert(candidates, venv_env .. "/Scripts/python.exe")
   end
-  return vim.fn.exepath("python3")
+
+  local conda_env = vim.env.CONDA_PREFIX
+  if conda_env and conda_env ~= "" then
+    table.insert(candidates, conda_env .. "/bin/python")
+    table.insert(candidates, conda_env .. "/python.exe")
+    table.insert(candidates, conda_env .. "/Scripts/python.exe")
+  end
+
+  local found = first_executable(candidates)
+  if found then
+    return found
+  end
+
+  local p3 = vim.fn.exepath("python3")
+  if p3 and p3 ~= "" then
+    return p3
+  end
+  local p = vim.fn.exepath("python")
+  if p and p ~= "" then
+    return p
+  end
+  return ""
 end
 
 local function send_json(tbl)
@@ -148,7 +186,7 @@ function M.start(opts)
 
   stdout_buf = ""
   M.python_path = py
-  local job = vim.fn.jobstart({ py, server_py }, {
+  local job_opts = {
     detach = true,
     stdout_buffered = false,
     stderr_buffered = false,
@@ -198,7 +236,11 @@ function M.start(opts)
         end
       end)
     end,
-  })
+  }
+  if opts and opts.uv_path and opts.uv_path ~= "" then
+    job_opts.env = { PYO_UV_PATH = opts.uv_path }
+  end
+  local job = vim.fn.jobstart({ py, server_py }, job_opts)
 
   if job <= 0 then
     vim.notify("pyo: failed to start Jupyter server", vim.log.levels.ERROR)

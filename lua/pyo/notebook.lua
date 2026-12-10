@@ -12,32 +12,6 @@ local function normalize_source(src)
   return ""
 end
 
-local function split_lines_keep(s)
-  if s == "" then
-    return {}
-  end
-  local out = {}
-  local idx = 1
-  local len = #s
-  while idx <= len do
-    local nl = s:find("\n", idx, true)
-    if nl then
-      table.insert(out, s:sub(idx, nl - 1))
-      idx = nl + 1
-      if idx > len then
-        -- trailing newline: represent final empty line only if needed?
-        -- Actually in source lines, ["a\n", "b"] -> "a\nb" (2 lines).
-        -- ["a\n"] -> "a\n" -> in buffer we keep trailing "" if raw ended with \n?
-        -- Better: strip single trailing \n on display and restore or keep clean lines.
-      end
-    else
-      table.insert(out, s:sub(idx))
-      break
-    end
-  end
-  return out
-end
-
 local function detect_indent(raw_text)
   for line in raw_text:gmatch("[^\r\n]+") do
     local ws = line:match("^( +)\"")
@@ -160,7 +134,7 @@ end
 function M.parse_range(arg, max_code_cells)
   local s = vim.trim(arg or "")
   if s == "" then
-    return nil, "pyo: :jr requires a cell number or range (e.g. :jr 1, :jr 1-3, :jr 3-1)"
+    return nil, "pyo: :Jr requires a cell number or range (e.g. :Jr 1, :Jr 1-3, :Jr 3-1)"
   end
   if max_code_cells <= 0 then
     return nil, "pyo: notebook has no code cells"
@@ -642,8 +616,6 @@ function M.serialize_ipynb(nb)
   table.insert(root_parts, pad1 .. '"nbformat": ' .. tostring(nb.nbformat or 4))
   table.insert(root_parts, pad1 .. '"nbformat_minor": ' .. tostring(nb.nbformat_minor or 5))
 
-  -- Include any extra root keys if present
-  local _ = ROOT_KEY_ORDER
   return "{\n" .. table.concat(root_parts, ",\n") .. "\n}\n"
 end
 
