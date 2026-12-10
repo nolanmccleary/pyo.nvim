@@ -1,16 +1,10 @@
 -- Bootstrap / repair stdpath("data")/pyo-venv with python/requirements.txt.
 
 local driver = require("pyo.driver")
+local server = require("pyo.server")
 
 local M = {}
-
-local function plugin_root()
-  local src = debug.getinfo(1, "S").source
-  if src:sub(1, 1) == "@" then
-    src = src:sub(2)
-  end
-  return vim.fn.fnamemodify(src, ":h:h:h")
-end
+local installing = false
 
 local function venv_python(venv_dir)
   if vim.fn.has("win32") == 1 then
@@ -65,7 +59,7 @@ end
 ---@return table[]|nil, string|nil, string|nil
 function M.build_plan(opts)
   opts = opts or {}
-  local req_file = opts.requirements_file or (plugin_root() .. "/python/requirements.txt")
+  local req_file = opts.requirements_file or (server.plugin_root() .. "/python/requirements.txt")
   if vim.fn.filereadable(req_file) ~= 1 then
     return nil, nil, "pyo: missing requirements file at " .. req_file
   end
@@ -114,6 +108,7 @@ end
 
 local function run_steps_async(steps, idx, venv_dir, on_done)
   if idx > #steps then
+    installing = false
     driver.reset()
     local ok_msg = "pyo: installed Python dependencies in " .. venv_dir
     vim.notify(ok_msg, vim.log.levels.INFO)
@@ -123,23 +118,28 @@ local function run_steps_async(steps, idx, venv_dir, on_done)
     return
   end
 
-  local err_lines = {}
-  local jid = vim.fn.jobstart(steps[idx], {
-    stderr_buffered = false,
-    on_stderr = function(_, data)
-      if data then
-        for _, line in ipairs(data) do
-          if line ~= "" then
-            table.insert(err_lines, line)
-          end
+  local out_lines = {}
+  local function append_lines(_, data)
+    if data then
+      for _, line in ipairs(data) do
+        if line ~= "" then
+          table.insert(out_lines, line)
         end
       end
-    end,
+    end
+  end
+
+  local jid = vim.fn.jobstart(steps[idx], {
+    stdout_buffered = false,
+    stderr_buffered = false,
+    on_stdout = append_lines,
+    on_stderr = append_lines,
     on_exit = function(_, code)
       vim.schedule(function()
         if code ~= 0 then
+          installing = false
           local msg = "pyo: :Jinstall failed (" .. table.concat(steps[idx], " ") .. "): "
-            .. table.concat(err_lines, "\n")
+            .. table.concat(out_lines, "\n")
           vim.notify(msg, vim.log.levels.ERROR)
           if on_done then
             on_done(false, msg)
@@ -151,6 +151,7 @@ local function run_steps_async(steps, idx, venv_dir, on_done)
     end,
   })
   if jid <= 0 then
+    installing = false
     local msg = "pyo: failed to spawn installer step: " .. table.concat(steps[idx], " ")
     vim.notify(msg, vim.log.levels.ERROR)
     if on_done then
@@ -164,9 +165,10 @@ end
 ---@return boolean, string|nil
 function M.install(opts)
   opts = opts or {}
-  local venv_dir = opts.venv_dir or (vim.fn.stdpath("data") .. "/pyo-venv")
-  if opts.force and vim.fn.isdirectory(venv_dir) == 1 then
-    vim.fn.delete(venv_dir, "rf")
+  if installing then
+    local msg = "pyo: :Jinstall is already in progress"
+    vim.notify(msg, vim.log.levels.WARN)
+    return false, msg
   end
 
   local steps, resolved_dir, err = M.build_plan(opts)
@@ -178,12 +180,18 @@ function M.install(opts)
     return false, err
   end
 
+  if opts.force and vim.fn.isdirectory(resolved_dir) == 1 then
+    driver.stop()
+    vim.fn.delete(resolved_dir, "rf")
+  end
+
   local headless = (#vim.api.nvim_list_uis() == 0)
   vim.notify("pyo: installing Python dependencies into " .. resolved_dir .. "...", vim.log.levels.INFO)
   if opts.sync or headless then
     return run_steps_sync(steps, resolved_dir, opts.on_done)
   end
 
+  installing = true
   run_steps_async(steps, 1, resolved_dir, opts.on_done)
   return true, nil
 end

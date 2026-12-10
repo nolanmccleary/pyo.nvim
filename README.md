@@ -2,9 +2,8 @@
   <img src="assets/pyo.png" alt="pyo.nvim" width="500" />
 </p>
 
-# pyo.nvim
 
-Pyo is a tool for `ipynb` files that lets you easily run code, display figures, and render LaTex directly inside your Neovim session. By binding the Jupyter runtime to the session, Pyo also ensures that no waste is left over when the session is terminated. It also works great for `.md` files.
+Pyo is a tool for `ipynb` files that lets you easily run code, display figures, and render LaTeX directly inside your Neovim session. By binding the Jupyter runtime to the session, Pyo also ensures that no waste is left over when the session is terminated. It also works great for `.md` files.
 
 
 ## Showcase
@@ -55,7 +54,7 @@ Here is an example:
 
 ```lua
 {
-  "your-user/pyo.nvim",
+  "nolanmccleary/pyo.nvim",
   lazy = false,
   build = ":Jinstall",
   opts = {
@@ -64,6 +63,30 @@ Here is an example:
     },
   },
 }
+```
+
+### `vim.pack` (Neovim 0.12+)
+
+```lua
+vim.pack.add({ "https://github.com/nolanmccleary/pyo.nvim" })
+require("pyo").setup({ keymaps = { toggle_view = "<leader>mr" } })
+```
+
+### `mini.deps`
+
+```lua
+MiniDeps.add({ source = "nolanmccleary/pyo.nvim" })
+require("pyo").setup()
+```
+
+### `packer.nvim` / `vim-plug`
+
+```lua
+-- packer.nvim
+use({ "nolanmccleary/pyo.nvim", run = ":Jinstall", config = function() require("pyo").setup() end })
+
+-- vim-plug
+Plug "nolanmccleary/pyo.nvim", { ["do"] = ":Jinstall" }
 ```
 
 ### Bootstrapping Python Dependencies

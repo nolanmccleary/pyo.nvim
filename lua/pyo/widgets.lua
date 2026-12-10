@@ -17,6 +17,10 @@ function M.clear_notebook(notebook_path)
   stores[vim.fs.normalize(notebook_path)] = nil
 end
 
+function M.clear_all()
+  stores = {}
+end
+
 function M.get_model(notebook_path, comm_id)
   local store = get_store(notebook_path)
   return store[comm_id]
@@ -107,10 +111,11 @@ function M.summarize(notebook_path, comm_id, seen)
 
   local model = M.get_model(notebook_path, comm_id)
   if not model then
-    return "widget(" .. comm_id:sub(1, 8) .. ")"
+    return "widget(" .. tostring(comm_id):sub(1, 8) .. ")"
   end
   local mn = model.model_name
   local st = model.state or {}
+  local desc_s = type(st.description) == "string" and st.description or ""
 
   if mn == "VBoxModel" or mn == "HBoxModel" then
     local parts = {}
@@ -125,16 +130,16 @@ function M.summarize(notebook_path, comm_id, seen)
     end
     return table.concat(parts, ", ")
   elseif mn == "IntSliderModel" or mn == "FloatSliderModel" then
-    local desc = (st.description and st.description ~= "") and (st.description .. "=") or ""
+    local desc = (desc_s ~= "") and (desc_s .. "=") or ""
     return string.format("%s(%s%s)", mn:gsub("Model$", ""), desc, format_num(st.value, mn == "FloatSliderModel"))
   elseif mn == "CheckboxModel" then
-    return string.format("Checkbox(%s=%s)", st.description or "", tostring(st.value == true))
+    return string.format("Checkbox(%s=%s)", desc_s, tostring(st.value == true))
   elseif mn == "DropdownModel" or mn == "ToggleButtonsModel" then
-    local labels = st._options_labels or {}
-    local idx = (st.index or 0) + 1
+    local labels = type(st._options_labels) == "table" and st._options_labels or {}
+    local idx = (tonumber(st.index) or 0) + 1
     return string.format("%s(%s)", mn:gsub("Model$", ""), tostring(labels[idx] or ""))
   elseif mn == "ButtonModel" then
-    return string.format("Button(%s)", st.description or "Click")
+    return string.format("Button(%s)", desc_s ~= "" and desc_s or "Click")
   elseif mn == "OutputModel" then
     local n = #(st.outputs or {})
     return n > 0 and string.format("Output(%d)", n) or ""
@@ -192,9 +197,9 @@ function M.render_widget(notebook_path, comm_id, ctx, seen)
     end
     local step = tonumber(st.step) or (is_float and 0.1 or 1)
     local val = tonumber(st.value) or min_v
-    local desc = (st.description and st.description ~= "") and st.description or "value"
+    local desc = (type(st.description) == "string" and st.description ~= "") and st.description or "value"
 
-    local track_cells = math.max(16, math.min(28, (ctx.max_width or 72) - #desc - 20))
+    local track_cells = math.max(16, math.min(28, (ctx.max_width or 72) - vim.fn.strdisplaywidth(desc) - 20))
     local ratio = math.max(0, math.min(1, (val - min_v) / (max_v - min_v)))
     local thumb_pos = math.floor(ratio * (track_cells - 1) + 0.5)
 
@@ -243,7 +248,7 @@ function M.render_widget(notebook_path, comm_id, ctx, seen)
 
   if mn == "CheckboxModel" then
     local checked = (st.value == true)
-    local desc = st.description or "checkbox"
+    local desc = (type(st.description) == "string" and st.description ~= "") and st.description or "checkbox"
     local box = checked and "[x]" or "[ ]"
     local full_line = string.format("  %s %s  (<CR>/<Space> toggle)", box, desc)
     local line_idx = #ctx.lines + 1
@@ -256,10 +261,10 @@ function M.render_widget(notebook_path, comm_id, ctx, seen)
   end
 
   if mn == "DropdownModel" or mn == "ToggleButtonsModel" then
-    local labels = st._options_labels or {}
+    local labels = type(st._options_labels) == "table" and st._options_labels or {}
     local idx0 = tonumber(st.index) or 0
     local cur_label = tostring(labels[idx0 + 1] or "")
-    local desc = (st.description and st.description ~= "") and (st.description .. "  ") or ""
+    local desc = (type(st.description) == "string" and st.description ~= "") and (st.description .. "  ") or ""
     local full_line = string.format("  %s◂ %s ▸  (h/l cycle)", desc, cur_label)
     local line_idx = #ctx.lines + 1
     table.insert(ctx.lines, full_line)
@@ -276,7 +281,7 @@ function M.render_widget(notebook_path, comm_id, ctx, seen)
   end
 
   if mn == "ButtonModel" then
-    local desc = st.description or "Button"
+    local desc = (type(st.description) == "string" and st.description ~= "") and st.description or "Button"
     local full_line = string.format("  [ %s ]  (<CR>/<Space> click)", desc)
     local line_idx = #ctx.lines + 1
     table.insert(ctx.lines, full_line)
@@ -287,7 +292,7 @@ function M.render_widget(notebook_path, comm_id, ctx, seen)
   end
 
   if mn == "LabelModel" or mn == "HTMLModel" or mn == "HTMLMathModel" then
-    local text = strip_html(st.value or "")
+    local text = strip_html(type(st.value) == "string" and st.value or "")
     for _, l in ipairs(vim.split(text, "\n", { plain = true })) do
       local line_idx = #ctx.lines + 1
       local fl = "  " .. l

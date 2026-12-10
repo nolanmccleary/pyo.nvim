@@ -280,7 +280,7 @@ function M.select_font(args_str, on_done)
   return true, nil
 end
 
-function M.register(opts)
+function M.register()
   vim.api.nvim_create_user_command("Jstart", function()
     M.start(buffer.opts)
   end, { desc = "Start session-bound Jupyter server" })

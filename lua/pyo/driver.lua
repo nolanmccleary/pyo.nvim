@@ -23,7 +23,6 @@ local unavailable = false
 local crash_count = 0
 local MAX_CRASHES = 3
 local resolved_python = nil
-local stdout_buf = ""
 local next_req_id = 0
 
 local MAX_CACHE = 2048
@@ -34,14 +33,6 @@ local pending_reqs = {} -- req_id -> { keys = {...}, callbacks = { fn... } }
 local key_waiters = {} -- key -> { fn... }
 local cached_fonts = nil
 local fonts_waiters = {} -- req_id -> { fn... }
-
-local function plugin_root()
-  local src = debug.getinfo(1, "S").source
-  if src:sub(1, 1) == "@" then
-    src = src:sub(2)
-  end
-  return vim.fn.fnamemodify(src, ":h:h:h")
-end
 
 --- Configure render driver options.
 ---@param opts? table
@@ -92,6 +83,11 @@ function M.should_use_images(opts)
 end
 
 function M.reset()
+  M.stop()
+  cache = {}
+  cache_order = {}
+  cached_fonts = nil
+  resolved_python = nil
   unavailable = false
   crash_count = 0
 end
@@ -104,6 +100,8 @@ function M.make_key(block, cell_w, cell_h)
     tostring(block.kind or ""),
     tostring(block.level or ""),
     tostring(block.text or block.tex or block.path or ""),
+    tostring(block.mtime or ""),
+    tostring(block.size or ""),
     tostring(block.max_cols or ""),
     tostring(block.max_rows or ""),
     string.format("%.3f", tonumber(block.scale) or 1.0),
@@ -146,15 +144,15 @@ local function send_json(tbl)
   if not ok then
     return false
   end
-  vim.fn.chansend(job_id, line .. "\n")
-  return true
+  local sent_ok, sent = pcall(vim.fn.chansend, job_id, line .. "\n")
+  return sent_ok and (sent or 0) > 0
 end
 
 local function handle_line(line)
   if not line or line == "" then
     return
   end
-  local ok, ev = pcall(vim.json.decode, line)
+  local ok, ev = pcall(vim.json.decode, line, { luanil = { object = true } })
   if not ok or type(ev) ~= "table" then
     return
   end
@@ -243,38 +241,43 @@ local function ensure_started()
     return false
   end
 
-  local driver_py = plugin_root() .. "/python/pyo_driver.py"
+  local driver_py = server.plugin_root() .. "/python/pyo_driver.py"
   if vim.fn.filereadable(driver_py) ~= 1 then
     unavailable = true
     return false
   end
 
-  stdout_buf = ""
   resolved_python = py
+  local job_stdout = ""
   local jid = vim.fn.jobstart({ py, driver_py }, {
     detach = true,
     stdout_buffered = false,
     stderr_buffered = false,
-    on_stdout = function(_, data, _)
-      if not data then
+    on_stdout = function(cb_jid, data, _)
+      if not data or (job_id ~= nil and cb_jid ~= job_id) then
         return
       end
       for i, chunk in ipairs(data) do
         if i == 1 then
-          stdout_buf = stdout_buf .. chunk
+          job_stdout = job_stdout .. chunk
         else
-          local completed = stdout_buf
-          stdout_buf = chunk
+          local completed = job_stdout
+          job_stdout = chunk
           if completed ~= "" then
             vim.schedule(function()
-              handle_line(completed)
+              if job_id == cb_jid or not running then
+                handle_line(completed)
+              end
             end)
           end
         end
       end
     end,
-    on_exit = function(_, code, _)
+    on_exit = function(cb_jid, code, _)
       vim.schedule(function()
+        if job_id ~= cb_jid then
+          return
+        end
         local was_running = running
         running = false
         job_id = nil
@@ -435,7 +438,13 @@ function M.stop()
   in_flight = {}
   pending_reqs = {}
   key_waiters = {}
+  local pending_fonts = fonts_waiters
   fonts_waiters = {}
+  for _, waiters in pairs(pending_fonts) do
+    for _, fn in ipairs(waiters) do
+      pcall(fn, {})
+    end
+  end
   return true
 end
 

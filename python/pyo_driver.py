@@ -50,14 +50,23 @@ _MPL_TTF_SEARCHED = False
 _SYSTEM_FONTS_CACHE: list[dict[str, t.Any]] | None = None
 
 _VALID_MATH_FONTSETS = frozenset({"cm", "stix", "stixsans", "dejavusans", "dejavuserif"})
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+_LANCZOS = (
+    getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+    if _HAS_PIL
+    else None
+)
 
 
 def emit(payload: dict[str, t.Any]) -> None:
     """Write a single JSON line to stdout thread-safely."""
     line = json.dumps(payload, separators=(",", ":"))
     with _STDOUT_LOCK:
-        sys.stdout.write(line + "\n")
-        sys.stdout.flush()
+        try:
+            sys.stdout.write(line + "\n")
+            sys.stdout.flush()
+        except (BrokenPipeError, OSError):
+            pass
 
 
 def _find_mpl_ttf_dir() -> str | None:
@@ -116,6 +125,13 @@ def _parse_hex_rgb(hex_color: str | None, fallback: tuple[int, int, int]) -> tup
         return fallback
 
 
+def _valid_hex_color(color: t.Any, default: str = "#e6e6e6") -> str:
+    s = str(color or "").strip()
+    if _HEX_COLOR_RE.fullmatch(s):
+        return s
+    return default
+
+
 def _fallback_candidates(bold: bool) -> list[str]:
     candidates: list[str] = []
     mpl_ttf = _find_mpl_ttf_dir()
@@ -131,6 +147,21 @@ def _fallback_candidates(bold: bool) -> list[str]:
             candidates.extend([
                 os.path.join(mpl_ttf, "DejaVuSerif.ttf"),
                 os.path.join(mpl_ttf, "DejaVuSans.ttf"),
+            ])
+
+    if sys.platform.startswith("win"):
+        wfonts = os.path.join(os.environ.get("WINDIR") or r"C:\Windows", "Fonts")
+        if bold:
+            candidates.extend([
+                os.path.join(wfonts, "timesbd.ttf"),
+                os.path.join(wfonts, "arialbd.ttf"),
+                os.path.join(wfonts, "segoeui.ttf"),
+            ])
+        else:
+            candidates.extend([
+                os.path.join(wfonts, "times.ttf"),
+                os.path.join(wfonts, "arial.ttf"),
+                os.path.join(wfonts, "segoeui.ttf"),
             ])
 
     # Cross-platform system fallbacks (Linux & macOS) — never OS-locked
@@ -682,21 +713,44 @@ _FONT_OR_ACCENT_CMDS = (
     "mathbf", "mathbb", "mathsf", "mathrm", "mathit", "mathcal", "mathtt", "mathfrak",
     "dot", "ddot", "hat", "bar", "tilde", "vec", "overline", "underline", "sqrt",
 )
+_FONT_OR_ACCENT_SET = frozenset(_FONT_OR_ACCENT_CMDS)
 _FONT_ACCENT_GROUP_RE = re.compile(
-    r"(?<!\\)\\(" + "|".join(_FONT_OR_ACCENT_CMDS) + r")\s*\{"
+    r"(?<!\\)((?:\\\\)*)\\(" + "|".join(_FONT_OR_ACCENT_CMDS) + r")\s*\{"
 )
-_FONT_ACCENT_UNBRACED_RE = re.compile(
-    r"(?<!\\)\\(" + "|".join(_FONT_OR_ACCENT_CMDS) + r")(?![A-Za-z])\s*(\\[A-Za-z]+|[A-Za-z0-9])"
+_FONT_ACCENT_START_RE = re.compile(
+    r"(?<!\\)((?:\\\\)*)\\(" + "|".join(_FONT_OR_ACCENT_CMDS) + r")(?![A-Za-z])"
 )
 _STRIP_MODIFIER_CMDS_RE = re.compile(
-    r"(?<!\\)\\(?:limits|nolimits|displaystyle|textstyle|scriptstyle|scriptscriptstyle|nonumber|notag)(?![A-Za-z])"
+    r"(?<!\\)((?:\\\\)*)\\(?:limits|nolimits|displaystyle|textstyle|scriptstyle|scriptscriptstyle|nonumber|notag)(?![A-Za-z])"
 )
 _STRIP_DELIM_SIZE_RE = re.compile(
-    r"(?<!\\)\\(?:big|Big|bigg|Bigg)[lrm]?(?![A-Za-z])"
+    r"(?<!\\)((?:\\\\)*)\\(?:big|Big|bigg|Bigg)[lrm]?(?![A-Za-z])"
 )
 _SUP_SUB_CMD_RE = re.compile(r"([_^])\s*(\\[A-Za-z]+)")
 _ENV_TAG_RE = re.compile(r"\\(begin|end)\{([A-Za-z0-9*]+)\}")
-_BOXED_RE = re.compile(r"(?<!\\)\\boxed\s*\{")
+_BOXED_RE = re.compile(r"(?<!\\)((?:\\\\)*)\\boxed\s*\{")
+_FRAC_CMD_RE = re.compile(r"(?<!\\)((?:\\\\)*)\\frac(?![A-Za-z])")
+_COMMENT_RE = re.compile(r"(?<!\\)((?:\\\\)*)%[^\r\n]*")
+_ROW_OPT_ARG_RE = re.compile(r"^\s*\[[^\]]*\]\s*")
+_TEX_ALIASES = {
+    "qquad": r"\quad\quad",
+    "boldsymbol": r"\mathbf",
+    "bm": r"\mathbf",
+    "stackrel": r"\overset",
+    "square": r"\blacksquare",
+    "Box": r"\blacksquare",
+    "qed": r"\blacksquare",
+    "implies": r"\Rightarrow",
+    "iff": r"\Leftrightarrow",
+    "to": r"\rightarrow",
+    "dots": r"\ldots",
+    "le": r"\leq",
+    "ge": r"\geq",
+    "ne": r"\neq",
+}
+_TEX_ALIAS_RE = re.compile(
+    r"(?<!\\)((?:\\\\)*)\\(" + "|".join(_TEX_ALIASES.keys()) + r")(?![A-Za-z])"
+)
 
 
 def _extract_braced(s: str, open_idx: int) -> tuple[str, int] | None:
@@ -727,8 +781,8 @@ def _replace_cmd_with_text_arg(
     target_cmd: str = "mathrm",
     strip_cmd: bool = False,
 ) -> str:
-    """Replace \\cmd{...} handling nested braces; converts spaces to \\, inside target_cmd."""
-    pat = re.compile(r"(?<!\\)\\" + re.escape(cmd) + r"\s*\{")
+    """Replace \\cmd{...} handling nested braces; preserves boundary & internal spaces cleanly."""
+    pat = re.compile(r"(?<!\\)((?:\\\\)*)\\" + re.escape(cmd) + r"\s*\{")
     out: list[str] = []
     pos = 0
     while True:
@@ -736,22 +790,29 @@ def _replace_cmd_with_text_arg(
         if not m:
             out.append(s[pos:])
             break
-        out.append(s[pos:m.start()])
+        out.append(s[pos:m.start()] + m.group(1))
         ext = _extract_braced(s, m.end() - 1)
         if not ext:
-            out.append(s[m.start():m.end()])
+            out.append(s[m.start() + len(m.group(1)):m.end()])
             pos = m.end()
             continue
         inner, end_idx = ext
         if not strip_cmd:
-            spaced = re.sub(r"\s+", r"\\,", inner.strip())
-            out.append(f"\\{target_cmd}{{{spaced}}}")
+            trimmed = inner.strip()
+            if not trimmed:
+                if inner:
+                    out.append(r"\ ")
+            else:
+                lead = r"\ " if inner[0].isspace() else ""
+                trail = r"\ " if inner[-1].isspace() else ""
+                spaced = re.sub(r"\s+", r"\\ ", trimmed)
+                out.append(f"{lead}\\{target_cmd}{{{spaced}}}{trail}")
         pos = end_idx
     return "".join(out)
 
 
 def _read_tex_arg(s: str, pos: int) -> tuple[str, int] | None:
-    """Read one TeX argument (balanced {...}, \\cmd, or single char) starting near pos."""
+    """Read one normalized TeX argument (balanced {...}, \\frac, \\font/accent arg, \\cmd, or char)."""
     n = len(s)
     while pos < n and s[pos].isspace():
         pos += 1
@@ -760,22 +821,60 @@ def _read_tex_arg(s: str, pos: int) -> tuple[str, int] | None:
     if s[pos] == "{":
         ext = _extract_braced(s, pos)
         if ext:
-            return ext
+            return _normalize_frac(ext[0]), ext[1]
         return None
     if s[pos] == "\\":
-        m = re.match(r"\\[A-Za-z]+|\\.", s[pos:])
+        m = re.match(r"\\([A-Za-z]+)|\\.", s[pos:])
         if m:
-            return m.group(0), pos + m.end()
+            cmd = m.group(1)
+            end = pos + m.end()
+            if cmd == "frac":
+                a1 = _read_tex_arg(s, end)
+                if a1:
+                    a2 = _read_tex_arg(s, a1[1])
+                    if a2:
+                        return f"\\frac{{{a1[0]}}}{{{a2[0]}}}", a2[1]
+            elif cmd in _FONT_OR_ACCENT_SET:
+                sub = _read_tex_arg(s, end)
+                if sub:
+                    return f"\\{cmd}{{{sub[0]}}}", sub[1]
+            return m.group(0), end
     return s[pos], pos + 1
 
 
-def _normalize_frac(s: str) -> str:
-    """Normalize \\frac a b -> \\frac{a}{b} for matplotlib.mathtext."""
-    pat = re.compile(r"(?<!\\)\\frac(?![A-Za-z])")
+def _brace_font_accents(s: str) -> str:
+    """Brace unbraced font/accent/sqrt args (e.g. \\hat \\mathbf{x} -> \\hat{\\mathbf{x}})."""
+    s = _FONT_ACCENT_GROUP_RE.sub(r"\1\\\2{", s)
     out: list[str] = []
     pos = 0
     while True:
-        m = pat.search(s, pos)
+        m = _FONT_ACCENT_START_RE.search(s, pos)
+        if not m:
+            out.append(s[pos:])
+            break
+        out.append(s[pos:m.start()] + m.group(1))
+        cmd = m.group(2)
+        after = m.end()
+        if after < len(s) and s[after] == "{":
+            out.append(f"\\{cmd}{{")
+            pos = after + 1
+            continue
+        arg = _read_tex_arg(s, after)
+        if not arg:
+            out.append(f"\\{cmd}")
+            pos = after
+            continue
+        out.append(f"\\{cmd}{{{arg[0]}}}")
+        pos = arg[1]
+    return "".join(out)
+
+
+def _normalize_frac(s: str) -> str:
+    """Normalize \\frac a b -> \\frac{a}{b} (recursively) for matplotlib.mathtext."""
+    out: list[str] = []
+    pos = 0
+    while True:
+        m = _FRAC_CMD_RE.search(s, pos)
         if not m:
             out.append(s[pos:])
             break
@@ -789,7 +888,7 @@ def _normalize_frac(s: str) -> str:
             out.append(s[pos:m.end()])
             pos = m.end()
             continue
-        out.append(s[pos:m.start()])
+        out.append(s[pos:m.start()] + m.group(1))
         out.append(f"\\frac{{{a1[0]}}}{{{a2[0]}}}")
         pos = a2[1]
     return "".join(out)
@@ -846,6 +945,9 @@ def _normalize_tex(tex: str) -> str:
     elif s.startswith("$") and s.endswith("$") and len(s) >= 2:
         s = s[1:-1].strip()
 
+    # Strip unescaped LaTeX % comments before collapsing newlines
+    s = _COMMENT_RE.sub(r"\1", s)
+
     # Text-mode wrappers & label/tag removal
     for strip_cmd in ("label", "tag"):
         s = _replace_cmd_with_text_arg(s, strip_cmd, strip_cmd=True)
@@ -862,32 +964,11 @@ def _normalize_tex(tex: str) -> str:
     ):
         s = _replace_cmd_with_text_arg(s, txt_cmd, target_cmd=target_cmd, strip_cmd=False)
 
-    # Alias replacements
-    aliases = [
-        (r"(?<!\\)\\qquad(?![A-Za-z])", r"\\quad\\quad"),
-        (r"(?<!\\)\\boldsymbol(?![A-Za-z])", r"\\mathbf"),
-        (r"(?<!\\)\\bm(?![A-Za-z])", r"\\mathbf"),
-        (r"(?<!\\)\\stackrel(?![A-Za-z])", r"\\overset"),
-        (r"(?<!\\)\\(?:square|Box|qed)(?![A-Za-z])", r"\\blacksquare"),
-        (r"(?<!\\)\\implies(?![A-Za-z])", r"\\Rightarrow"),
-        (r"(?<!\\)\\iff(?![A-Za-z])", r"\\Leftrightarrow"),
-        (r"(?<!\\)\\to(?![A-Za-z])", r"\\rightarrow"),
-        (r"(?<!\\)\\dots(?![A-Za-z])", r"\\ldots"),
-        (r"(?<!\\)\\le(?![A-Za-z])", r"\\leq"),
-        (r"(?<!\\)\\ge(?![A-Za-z])", r"\\geq"),
-        (r"(?<!\\)\\ne(?![A-Za-z])", r"\\neq"),
-    ]
-    for pat, rep in aliases:
-        s = re.sub(pat, rep, s)
+    s = _TEX_ALIAS_RE.sub(lambda m: m.group(1) + _TEX_ALIASES[m.group(2)], s)
+    s = _STRIP_MODIFIER_CMDS_RE.sub(r"\1", s)
+    s = _STRIP_DELIM_SIZE_RE.sub(r"\1", s)
 
-    s = _STRIP_MODIFIER_CMDS_RE.sub("", s)
-    s = _STRIP_DELIM_SIZE_RE.sub("", s)
-
-    # Close space between font/accent command and brace, and brace unbraced args (e.g. \mathbf x -> \mathbf{x})
-    for _ in range(3):
-        s = _FONT_ACCENT_GROUP_RE.sub(r"\\\1{", s)
-        s = _FONT_ACCENT_UNBRACED_RE.sub(r"\\\1{\2}", s)
-
+    s = _brace_font_accents(s)
     s = _normalize_frac(s)
 
     # Brace font/accent/\frac commands in ^ and _ scripts (loop for nested cases)
@@ -1050,8 +1131,7 @@ def _draw_bracket(style: str, side: str, height_px: int, fg_rgb: tuple[int, int,
             pts_top.append((px, py))
         draw.line(pts_top, fill=col, width=t_px, joint="curve")
 
-    resample = Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS
-    return canvas.resize((w, h), resample)
+    return canvas.resize((w, h), _LANCZOS)
 
 
 def _hstack_images(imgs: list[t.Any], gap: int) -> t.Any:
@@ -1113,9 +1193,7 @@ def _render_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[
         mathtext_fontset = "cm"
 
     max_cols = max(8, min(512, int(block.get("max_cols", 80))))
-    fg_hex = str(block.get("fg") or "#e6e6e6")
-    if not fg_hex.startswith("#") or len(fg_hex) != 7:
-        fg_hex = "#e6e6e6"
+    fg_hex = _valid_hex_color(block.get("fg"), "#e6e6e6")
     fg_rgb = _parse_hex_rgb(fg_hex, (230, 230, 230))
 
     scale = _supersample_scale(cell_h)
@@ -1199,10 +1277,14 @@ def _render_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[
             if stripped.startswith("{"):
                 ext = _extract_braced(stripped, 0)
                 if ext:
-                    mat_body = ext[0] and stripped[ext[1]:] or stripped[ext[1]:]
-            mat_body = re.sub(r"(?<!\\)\\hline(?![A-Za-z])", "", mat_body)
+                    mat_body = stripped[ext[1]:]
+            mat_body = re.sub(r"(?<!\\)((?:\\\\)*)\\hline(?![A-Za-z])", r"\1", mat_body)
 
-        raw_rows = [r for r in _split_top_level(mat_body, r"\\") if r.strip() != ""]
+        raw_rows = [
+            _ROW_OPT_ARG_RE.sub("", r)
+            for r in _split_top_level(mat_body, r"\\")
+            if _ROW_OPT_ARG_RE.sub("", r).strip() != ""
+        ]
         if not raw_rows:
             return None
         grid: list[list[t.Any]] = []
@@ -1299,7 +1381,6 @@ def _render_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[
                 next_pos = end_bounds[1]
                 override_bracket = None
                 wrapper_accent = None
-                had_group_brace = False
 
                 # Check \left[ ... \right] wrapping the matrix/array
                 for lpat, rpat, bstyle in _LEFT_WRAP_PATS:
@@ -1324,7 +1405,6 @@ def _render_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[
                         if gm and rm_brace:
                             pre_slice = pre_slice[:gm.start()]
                             next_pos += rm_brace.end()
-                            had_group_brace = True
 
                 # Parse trailing ^sup or _sub attached directly to the matrix / grouped matrix
                 sup_tex = None
@@ -1392,7 +1472,11 @@ def _render_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[
                 outer_aligned = m.group(2) in _OUTER_ALIGN_ENVS
                 cur = cur[m.end():end_bounds[0]].strip()
 
-        raw_rows = [r for r in _split_top_level(cur, r"\\") if r.strip() != ""]
+        raw_rows = [
+            _ROW_OPT_ARG_RE.sub("", r)
+            for r in _split_top_level(cur, r"\\")
+            if _ROW_OPT_ARG_RE.sub("", r).strip() != ""
+        ]
         if not raw_rows:
             return None
 
@@ -1454,8 +1538,7 @@ def _render_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[
         fit_ratio = max_content_w / float(content.width)
         new_w = max(1, int(round(content.width * fit_ratio)))
         new_h = max(1, int(round(content.height * fit_ratio)))
-        resample = Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS
-        content = content.resize((new_w, new_h), resample)
+        content = content.resize((new_w, new_h), _LANCZOS)
 
     pad_v = max(int(round(4 * scale)), int(round(sch * 0.16)))
     cols = min(512, min(max_cols, max(1, int(math.ceil((content.width + 4.0 * scale) / scw)))))
@@ -1507,9 +1590,7 @@ def _render_inline_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -
         mathtext_fontset = "cm"
 
     max_cols = max(4, min(256, int(block.get("max_cols", 60))))
-    fg_hex = str(block.get("fg") or "#e6e6e6")
-    if not fg_hex.startswith("#") or len(fg_hex) != 7:
-        fg_hex = "#e6e6e6"
+    fg_hex = _valid_hex_color(block.get("fg"), "#e6e6e6")
     fg_rgb = _parse_hex_rgb(fg_hex, (230, 230, 230))
 
     scale = _supersample_scale(cell_h)
@@ -1521,7 +1602,13 @@ def _render_inline_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -
 
     buf = io.BytesIO()
     try:
-        with matplotlib.rc_context({"mathtext.fontset": mathtext_fontset}):
+        with matplotlib.rc_context({
+            "mathtext.fontset": mathtext_fontset,
+            "text.color": "black",
+            "figure.facecolor": "white",
+            "savefig.facecolor": "white",
+            "savefig.transparent": False,
+        }):
             math_to_image(
                 f"${norm_tex}$",
                 buf,
@@ -1553,8 +1640,7 @@ def _render_inline_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -
     if fit_ratio < 1.0:
         new_w = max(1, int(round(content.width * fit_ratio)))
         new_h = max(1, int(round(content.height * fit_ratio)))
-        resample = Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS
-        content = content.resize((new_w, new_h), resample)
+        content = content.resize((new_w, new_h), _LANCZOS)
 
     cols = min(max_cols, max(1, int(math.ceil((content.width + 2.0 * scale) / scw))))
     px_w = max(1, int(round(cols * scw)))
@@ -1591,7 +1677,8 @@ def _render_image(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict
 
     try:
         with Image.open(path) as im:
-            img = im.convert("RGBA") if im.mode not in ("RGB", "RGBA") else im.copy()
+            im_t = ImageOps.exif_transpose(im)
+            img = im_t.convert("RGBA") if im_t.mode not in ("RGB", "RGBA") else im_t.copy()
     except Exception as exc:
         return {"key": key, "ok": False, "error": f"failed to decode image: {exc}"}
 
@@ -1603,8 +1690,7 @@ def _render_image(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict
         scale = min(max_w_px / float(w_px), max_h_px / float(h_px))
         new_w = max(1, int(round(w_px * scale)))
         new_h = max(1, int(round(h_px * scale)))
-        resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
-        img = img.resize((new_w, new_h), resample)
+        img = img.resize((new_w, new_h), _LANCZOS)
         w_px, h_px = img.size
 
     cols = max(1, min(max_cols, math.ceil(w_px / max(1.0, cell_w))))
@@ -1641,8 +1727,14 @@ def _cache_put(key: str, val: dict[str, t.Any]) -> None:
 
 def _handle_render_blocks(req: dict[str, t.Any]) -> dict[str, t.Any]:
     req_id = req.get("id")
-    cell_w = float(req.get("cell_w") or 10.0)
-    cell_h = float(req.get("cell_h") or 20.0)
+    try:
+        cell_w = float(req.get("cell_w") or 10.0)
+    except (TypeError, ValueError):
+        cell_w = 10.0
+    try:
+        cell_h = float(req.get("cell_h") or 20.0)
+    except (TypeError, ValueError):
+        cell_h = 20.0
     if cell_w <= 0:
         cell_w = 10.0
     if cell_h <= 0:
@@ -1659,18 +1751,22 @@ def _handle_render_blocks(req: dict[str, t.Any]) -> dict[str, t.Any]:
             continue
 
         kind = block.get("kind")
-        if kind == "heading":
-            res = _render_heading(block, cell_w, cell_h)
-        elif kind == "math":
-            res = _render_math(block, cell_w, cell_h)
-        elif kind == "inline_math":
-            res = _render_inline_math(block, cell_w, cell_h)
-        elif kind == "image":
-            res = _render_image(block, cell_w, cell_h)
-        else:
-            res = {"key": key, "ok": False, "error": f"unknown block kind: {kind}"}
+        try:
+            if kind == "heading":
+                res = _render_heading(block, cell_w, cell_h)
+            elif kind == "math":
+                res = _render_math(block, cell_w, cell_h)
+            elif kind == "inline_math":
+                res = _render_inline_math(block, cell_w, cell_h)
+            elif kind == "image":
+                res = _render_image(block, cell_w, cell_h)
+            else:
+                res = {"key": key, "ok": False, "error": f"unknown block kind: {kind}"}
+        except Exception as exc:
+            res = {"key": key, "ok": False, "error": str(exc)}
 
-        _cache_put(key, res)
+        if res.get("ok") or kind != "image":
+            _cache_put(key, res)
         results.append(res)
 
     return {"id": req_id, "event": "rendered_blocks", "results": results}
@@ -1716,6 +1812,10 @@ def main() -> int:
             emit({"event": "driver_error", "error": f"invalid json: {exc}"})
             continue
 
+        if not isinstance(req, dict):
+            emit({"event": "driver_error", "error": "request must be a JSON object"})
+            continue
+
         cmd = req.get("cmd")
         if cmd == "shutdown":
             emit({"id": req.get("id"), "event": "shutdown_ok"})
@@ -1730,6 +1830,9 @@ def main() -> int:
             })
         elif cmd == "clear_cache":
             _CACHE.clear()
+            _FONT_CACHE.clear()
+            _NOTDEF_CACHE.clear()
+            _GLYPH_CACHE.clear()
             emit({"id": req.get("id"), "event": "cache_cleared"})
         elif cmd == "list_fonts":
             emit({"id": req.get("id"), "event": "fonts_list", "fonts": _list_fonts()})

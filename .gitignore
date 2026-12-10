@@ -1,4 +1,11 @@
 .DS_Store
 *.pyc
+*.pyo
 __pycache__/
+.venv/
+venv/
+.pytest_cache/
+.nvimlog
+*.swp
+*.swo
 doc/tags

@@ -355,6 +355,149 @@ for _, op in ipairs(im_ctx.hl_ops) do
 end
 assert_true(has_math_hl, "Expected PyoMdMath highlight on inline math spans")
 
+-- 2d. # %% inside markdown triple-quoted block does not split the cell
+local nb3 = assert(notebook.parse_ipynb(""))
+local ranges3 = notebook.from_plaintext(nb3, {
+  "# %% [markdown]",
+  '"""',
+  "Example percent cell:",
+  "# %%",
+  "x = 1",
+  '"""',
+  "",
+  "# %% [1]",
+  "y = 2",
+})
+assert_eq(#nb3.cells, 2, "# %% inside markdown triple-quotes must not split cell")
+assert_eq(nb3.cells[1].cell_type, "markdown")
+assert_eq(nb3.cells[2].cell_type, "code")
+assert_eq(#ranges3, 2)
+
+-- 2e. Sparse array vs numeric dict keys in notebook JSON serializer
+local sparse_tbl = { [1] = "a", [3] = "c" }
+local encoded_sparse = notebook.serialize_ipynb({
+  nbformat = 4,
+  nbformat_minor = 5,
+  indent = " ",
+  metadata = { [1] = "numkey", tag = "mix" },
+  cells = {
+    {
+      cell_type = "code",
+      code_num = 1,
+      id = "cell1",
+      metadata = vim.empty_dict(),
+      source = "x = 1",
+      execution_count = 1,
+      outputs = {},
+      extra = { sparse = sparse_tbl },
+    },
+  },
+})
+assert_true(encoded_sparse:find('"1": "numkey"', 1, true) ~= nil, "Numeric dict key serialized cleanly")
+assert_true(encoded_sparse:find('"tag": "mix"', 1, true) ~= nil, "Mixed dict string key preserved")
+assert_true(encoded_sparse:find('"3": "c"', 1, true) ~= nil, "Sparse table must encode as object preserving key 3")
+
+-- 2f. Dot-in-path image extension + title + cache invalidation via mtime/size
+local dot_dir = tmp_dir .. "/dir.with.dots"
+vim.fn.mkdir(dot_dir, "p")
+local fake_jpg = dot_dir .. "/sample.jpg"
+write_text(fake_jpg, "not-a-png-bytes")
+local img_ctx = {
+  base_dir = dot_dir,
+  width = 80,
+  lines = {},
+  hl_ops = {},
+  link_lines = {},
+  link_spans = {},
+  anchors = {},
+  use_driver_images = true,
+  pending_driver_blocks = {},
+}
+markdown.render({ '![photo](sample.jpg?v=2 "Photo Title")' }, img_ctx)
+assert_eq(#img_ctx.pending_driver_blocks, 1, "Dot-in-path .jpg with query & title must queue driver conversion")
+assert_eq(img_ctx.pending_driver_blocks[1].kind, "image")
+assert_true(img_ctx.pending_driver_blocks[1].path:match("sample%.jpg$") ~= nil)
+
+-- 2g. Narrow table alignment + multiple $$...$$ on one line + nested bold link/math
+local adv_ctx = {
+  width = 24,
+  lines = {},
+  hl_ops = {},
+  link_lines = {},
+  link_spans = {},
+  anchors = {},
+}
+markdown.render({
+  "| A | B | C | D |",
+  "|---|---|---|---|",
+  "| a│b | w2 | w3 | w4 |",
+  "",
+  "Both $$a + b$$ and $$c + d$$ inline, plus **[BoldLink](https://x.test)** and **$x^2$**.",
+}, adv_ctx)
+local adv_joined = table.concat(adv_ctx.lines, "\n")
+assert_true(adv_joined:find("[1] ∑ a + b", 1, true) ~= nil, "First inline $$ block missing: " .. adv_joined)
+assert_true(adv_joined:find("[2] ∑ c + d", 1, true) ~= nil, "Second inline $$ block missing: " .. adv_joined)
+assert_true(adv_joined:find("BoldLink", 1, true) ~= nil and adv_joined:find("x²", 1, true) ~= nil, "Nested bold link/math failed: " .. adv_joined)
+
+-- 2h. vim.NIL defensive guards in render + widgets & :enew / :saveas support
+local nil_buf = vim.api.nvim_create_buf(false, true)
+local nil_state = {
+  kind = "ipynb",
+  bufnr = nil_buf,
+  filepath = dot_dir .. "/nil_test.ipynb",
+  latex_sizes = {},
+  nb = {
+    nbformat = 4,
+    nbformat_minor = 5,
+    cells = {
+      {
+        cell_type = "code",
+        code_num = 1,
+        source = "1/0",
+        status = "error",
+        execution_count = vim.NIL,
+        elapsed_ms = vim.NIL,
+        outputs = {
+          {
+            output_type = "execute_result",
+            data = {
+              ["image/png"] = vim.NIL,
+              ["text/plain"] = vim.NIL,
+            },
+          },
+        },
+      },
+    },
+  },
+}
+local ok_nil, err_nil = pcall(require("pyo.render").render_buffer, nil_buf, nil_state, pyo.config, nil, 1.0)
+assert_true(ok_nil, "vim.NIL in cell status/outputs must not crash render_buffer: " .. tostring(err_nil))
+vim.api.nvim_buf_delete(nil_buf, { force = true })
+
+local w_mod = require("pyo.widgets")
+w_mod.handle_comm_open(dot_dir .. "/nil_test.ipynb", "w1", "jupyter.widget", {
+  _model_name = "DropdownModel",
+  description = vim.NIL,
+  index = vim.NIL,
+  _options_labels = { "opt1", "opt2" },
+})
+local w_sum = w_mod.summarize(dot_dir .. "/nil_test.ipynb", "w1")
+assert_true(w_sum:find("Dropdown", 1, true) ~= nil, "widgets.summarize failed with vim.NIL: " .. w_sum)
+w_mod.clear_all()
+
+-- :enew -> :w foo.ipynb -> :saveas bar.ipynb
+vim.cmd("enew!")
+vim.api.nvim_buf_set_lines(0, 0, -1, false, { "# %% [1]", "z = 123" })
+local save1 = dot_dir .. "/created.ipynb"
+local save2 = dot_dir .. "/renamed.ipynb"
+vim.cmd("write " .. vim.fn.fnameescape(save1))
+assert_eq(vim.fn.filereadable(save1), 1, ":w on unnamed .ipynb buffer must write valid nbformat file")
+local s1_nb = assert(notebook.parse_ipynb(table.concat(vim.fn.readfile(save1, "b"), "\n")))
+assert_eq(s1_nb.cells[1].source, "z = 123")
+vim.cmd("saveas " .. vim.fn.fnameescape(save2))
+local st_after_saveas = require("pyo.buffer").get_state(vim.api.nvim_get_current_buf())
+assert_true(st_after_saveas ~= nil and st_after_saveas.filepath:find("renamed.ipynb", 1, true) ~= nil, "saveas must update state.filepath")
+
 driver.stop()
 vim.fn.delete(tmp_dir, "rf")
 print("ALL_PYO_NVIM_HEADLESS_TESTS_OK")

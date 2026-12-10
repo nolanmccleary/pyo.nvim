@@ -7,14 +7,11 @@ M.running = false
 M.python_path = nil
 
 local next_req_id = 0
-local stdout_buf = ""
-local queues = {} -- norm_path -> list of { bufnr, cell_num, get_code, kernelspec }
-local active = {} -- norm_path -> current item
 local batch_queues = {} -- norm_path -> list of batch payloads
-local batch_active = {} -- norm_path -> boolean
+local batch_active = {} -- norm_path -> req_id
 local event_handler = nil
 
-local function plugin_root()
+function M.plugin_root()
   local src = debug.getinfo(1, "S").source
   if src:sub(1, 1) == "@" then
     src = src:sub(2)
@@ -85,37 +82,12 @@ local function send_json(tbl)
   if not ok then
     return false
   end
-  vim.fn.chansend(M.job_id, line .. "\n")
-  return true
-end
-
-local function pump_queue(norm_path)
-  if not M.running then
-    return
-  end
-  if active[norm_path] ~= nil then
-    return
-  end
-  local q = queues[norm_path]
-  if not q or #q == 0 then
-    return
-  end
-  local item = table.remove(q, 1)
-  active[norm_path] = item
-  next_req_id = next_req_id + 1
-  local code = item.get_code(item.cell_num) or ""
-  send_json({
-    id = next_req_id,
-    cmd = "execute",
-    notebook = norm_path,
-    cell_num = item.cell_num,
-    code = code,
-    kernelspec = item.kernelspec,
-  })
+  local sent_ok, sent = pcall(vim.fn.chansend, M.job_id, line .. "\n")
+  return sent_ok and (sent or 0) > 0
 end
 
 local function pump_batch(norm_path)
-  if not M.running or batch_active[norm_path] then
+  if not M.running or batch_active[norm_path] ~= nil then
     return
   end
   local bq = batch_queues[norm_path]
@@ -123,17 +95,19 @@ local function pump_batch(norm_path)
     return
   end
   local payload = table.remove(bq, 1)
-  batch_active[norm_path] = true
   next_req_id = next_req_id + 1
   payload.id = next_req_id
-  send_json(payload)
+  batch_active[norm_path] = payload.id
+  if not send_json(payload) then
+    batch_active[norm_path] = nil
+  end
 end
 
 local function handle_line(line)
   if not line or line == "" then
     return
   end
-  local ok, ev = pcall(vim.json.decode, line)
+  local ok, ev = pcall(vim.json.decode, line, { luanil = { object = true } })
   if not ok or type(ev) ~= "table" then
     return
   end
@@ -157,12 +131,10 @@ local function handle_line(line)
 
   if ev.event == "batch_done" and ev.notebook then
     local norm = vim.fs.normalize(ev.notebook)
-    batch_active[norm] = nil
-    pump_batch(norm)
-  elseif ev.event == "cell_status" and (ev.status == "ok" or ev.status == "error") and ev.notebook then
-    local norm = vim.fs.normalize(ev.notebook)
-    active[norm] = nil
-    pump_queue(norm)
+    if batch_active[norm] == nil or ev.id == nil or batch_active[norm] == ev.id then
+      batch_active[norm] = nil
+      pump_batch(norm)
+    end
   end
 end
 
@@ -178,38 +150,41 @@ function M.start(opts)
     return false
   end
 
-  local server_py = plugin_root() .. "/python/pyo_server.py"
+  local server_py = M.plugin_root() .. "/python/pyo_server.py"
   if vim.fn.filereadable(server_py) ~= 1 then
     vim.notify("pyo: missing server script at " .. server_py, vim.log.levels.ERROR)
     return false
   end
 
-  stdout_buf = ""
   M.python_path = py
+  local job_stdout = ""
+  local spawned_job = nil
   local job_opts = {
     detach = true,
     stdout_buffered = false,
     stderr_buffered = false,
-    on_stdout = function(_, data, _)
-      if not data then
+    on_stdout = function(jid, data, _)
+      if not data or (spawned_job and M.job_id ~= spawned_job and jid ~= M.job_id) then
         return
       end
       for i, chunk in ipairs(data) do
         if i == 1 then
-          stdout_buf = stdout_buf .. chunk
+          job_stdout = job_stdout .. chunk
         else
-          local completed = stdout_buf
-          stdout_buf = chunk
+          local completed = job_stdout
+          job_stdout = chunk
           if completed ~= "" then
             vim.schedule(function()
-              handle_line(completed)
+              if M.job_id == spawned_job or M.running == false then
+                handle_line(completed)
+              end
             end)
           end
         end
       end
     end,
-    on_stderr = function(_, data, _)
-      if not data then
+    on_stderr = function(jid, data, _)
+      if not data or (spawned_job and jid ~= M.job_id) then
         return
       end
       local msg = vim.trim(table.concat(data, "\n"))
@@ -219,13 +194,14 @@ function M.start(opts)
         end)
       end
     end,
-    on_exit = function(_, code, _)
+    on_exit = function(jid, code, _)
       vim.schedule(function()
+        if M.job_id ~= jid then
+          return
+        end
         local was_running = M.running
         M.running = false
         M.job_id = nil
-        queues = {}
-        active = {}
         batch_queues = {}
         batch_active = {}
         if event_handler then
@@ -240,14 +216,14 @@ function M.start(opts)
   if opts and opts.uv_path and opts.uv_path ~= "" then
     job_opts.env = { PYO_UV_PATH = opts.uv_path }
   end
-  local job = vim.fn.jobstart({ py, server_py }, job_opts)
+  spawned_job = vim.fn.jobstart({ py, server_py }, job_opts)
 
-  if job <= 0 then
+  if spawned_job <= 0 then
     vim.notify("pyo: failed to start Jupyter server", vim.log.levels.ERROR)
     return false
   end
 
-  M.job_id = job
+  M.job_id = spawned_job
   M.running = true
   vim.notify("pyo: Jupyter server started", vim.log.levels.INFO)
   return true
@@ -280,8 +256,6 @@ function M.stop(opts)
 
   M.running = false
   M.job_id = nil
-  queues = {}
-  active = {}
   batch_queues = {}
   batch_active = {}
   if event_handler then
@@ -291,24 +265,6 @@ function M.stop(opts)
     vim.notify("pyo: Jupyter server stopped", vim.log.levels.INFO)
   end
   return true
-end
-
-function M.enqueue_cells(bufnr, filepath, cell_nums, get_code_fn, kernelspec)
-  if not M.running then
-    return false, "pyo: Jupyter server not started — run :Jstart first"
-  end
-  local norm = vim.fs.normalize(filepath)
-  queues[norm] = queues[norm] or {}
-  for _, n in ipairs(cell_nums) do
-    table.insert(queues[norm], {
-      bufnr = bufnr,
-      cell_num = n,
-      get_code = get_code_fn,
-      kernelspec = kernelspec,
-    })
-  end
-  pump_queue(norm)
-  return true, nil
 end
 
 function M.execute_batch(_bufnr, filepath, targets, all_cells, opts)
@@ -336,7 +292,6 @@ function M.interrupt(filepath)
     return false, "pyo: Jupyter server not started — run :Jstart first"
   end
   local norm = vim.fs.normalize(filepath)
-  queues[norm] = {}
   batch_queues[norm] = {}
   local ok = send_json({
     cmd = "interrupt",
@@ -354,9 +309,7 @@ function M.restart(filepath, opts)
   end
   opts = opts or {}
   local norm = vim.fs.normalize(filepath)
-  queues[norm] = {}
   batch_queues[norm] = {}
-  active[norm] = nil
   batch_active[norm] = nil
   local ok = send_json({
     cmd = "restart",

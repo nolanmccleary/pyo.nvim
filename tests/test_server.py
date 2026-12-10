@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import shutil
 import stat
 import sys
 import tempfile
@@ -152,6 +151,50 @@ class ServerUnitTests(unittest.TestCase):
                 self.assertEqual(st_after, "error")
             finally:
                 server.shutdown_all()
+
+    def test_ast_edge_cases(self) -> None:
+        # 1. del statement mutation + uses
+        d_cells = {1: "d = {'a': 1}\n", 2: "del d['a']\n", 3: "print(d)\n"}
+        deps, plan = srv.resolve_execution_plan(d_cells, [3], {1: srv._code_hash(d_cells[1]), 2: srv._code_hash(d_cells[2])})
+        self.assertEqual((deps, plan), ([], [3]))
+        deps_unrun, plan_unrun = srv.resolve_execution_plan(d_cells, [3], {1: srv._code_hash(d_cells[1])})
+        self.assertEqual((deps_unrun, plan_unrun), ([1, 2], [1, 2, 3]))
+
+        # 2. Mixed tuple unpacking with Subscript mutation
+        u_cells = {1: "d = {}\n", 2: "a, d['k'] = 1, 2\n", 3: "print(d)\n"}
+        deps_u, _ = srv.resolve_execution_plan(u_cells, [3], {})
+        self.assertEqual(deps_u, [1, 2])
+
+        # 3. Walrus inside comprehension binds to module defs (PEP 572)
+        w_cells = {1: "vals = [y := x * 2 for x in [1, 2]]\n", 2: "print(y)\n"}
+        deps_w, _ = srv.resolve_execution_plan(w_cells, [2], {})
+        self.assertEqual(deps_w, [1])
+
+        # 4. Forward reference inside function body does not create false dependency on earlier cell
+        fwd_cells = {
+            1: "def helper(): return 0\n",
+            2: "def f(): return helper()\ndef helper(): return 1\nprint(f())\n",
+        }
+        deps_fwd, _ = srv.resolve_execution_plan(fwd_cells, [2], {})
+        self.assertEqual(deps_fwd, [])
+
+        # 5. Editing a mutator cell invalidates its defining cell so containers reset cleanly
+        m_cells = {1: "xs = []\n", 2: "xs.append(2)\n", 3: "print(xs)\n"}
+        m_exec = {1: srv._code_hash("xs = []\n"), 2: srv._code_hash("xs.append(1)\n")}
+        deps_m, plan_m = srv.resolve_execution_plan(m_cells, [3], m_exec)
+        self.assertEqual(deps_m, [1, 2])
+        self.assertEqual(plan_m, [1, 2, 3])
+
+        # 6. Non-contiguous ascending targets preserve topological dependency order
+        nc_cells = {1: "a = 1\n", 2: "b = a + 1\n", 3: "c = b + 1\n", 4: "print(c)\n"}
+        nc_deps, nc_plan = srv.resolve_execution_plan(nc_cells, [2, 4], {})
+        self.assertEqual(nc_deps, [1, 3])
+        self.assertEqual(nc_plan, [1, 2, 3, 4])
+
+        # 7. Triple-quoted multiline string with '%' line parses without SyntaxError
+        raw_ml = 's = """hello\n%not_a_magic\n"""\nx = 1\n'
+        defs, _, _, _ = srv.analyze_cell_ast(raw_ml)
+        self.assertEqual(defs, {"s", "x"})
 
 
 if __name__ == "__main__":

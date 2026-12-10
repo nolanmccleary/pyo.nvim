@@ -39,12 +39,13 @@ function M.reset()
 end
 
 function M.apply_entry(entry)
+  local math_fs = type(entry.mathtext_fontset) == "string" and entry.mathtext_fontset or default_cfg.mathtext_fontset or "cm"
   active = {
-    name = entry.name,
-    regular = entry.regular,
-    bold = entry.bold,
-    mathtext_fontset = entry.mathtext_fontset or default_cfg.mathtext_fontset or "cm",
-    source = entry.source or "system",
+    name = type(entry.name) == "string" and entry.name or "Computer Modern",
+    regular = type(entry.regular) == "string" and entry.regular or nil,
+    bold = type(entry.bold) == "string" and entry.bold or nil,
+    mathtext_fontset = math_fs,
+    source = type(entry.source) == "string" and entry.source or "system",
   }
   return active
 end
@@ -96,8 +97,9 @@ local function format_display(entry)
   local is_act = (entry.name == active.name)
   local mark = is_act and "* " or "  "
   local src = entry.source == "bundled" and "[bundled]" or "[system]"
-  local scope = entry.mathtext_fontset and "(headings + math)" or "(headings)"
-  return string.format("%s%-28s %-10s %s", mark, entry.name, src, scope)
+  local has_math = type(entry.mathtext_fontset) == "string" and entry.mathtext_fontset ~= ""
+  local scope = has_math and "(headings + math)" or "(headings)"
+  return string.format("%s%-28s %-10s %s", mark, tostring(entry.name or ""), src, scope)
 end
 
 local function open_telescope_picker(fonts, on_selected)
@@ -123,16 +125,19 @@ local function open_telescope_picker(fonts, on_selected)
         return
       end
       local status = (e.name == active.name) and "Active" or "Available"
-      local math_fs = e.mathtext_fontset
-        and string.format("%s (updates headings + LaTeX math)", e.mathtext_fontset)
+      local math_fs_str = type(e.mathtext_fontset) == "string" and e.mathtext_fontset ~= "" and e.mathtext_fontset or nil
+      local math_fs = math_fs_str
+        and string.format("%s (updates headings + LaTeX math)", math_fs_str)
         or string.format("keeps '%s' for math; updates headings", default_cfg.mathtext_fontset or "cm")
+      local reg_str = type(e.regular) == "string" and e.regular ~= "" and e.regular or "(fallback)"
+      local bold_str = type(e.bold) == "string" and e.bold ~= "" and e.bold or "(fallback)"
       local lines = {
-        "Family:   " .. (e.name or ""),
+        "Family:   " .. tostring(e.name or ""),
         "Status:   " .. status,
-        "Source:   " .. (e.source or "system"),
+        "Source:   " .. (type(e.source) == "string" and e.source or "system"),
         "Math:     " .. math_fs,
-        "Regular:  " .. (e.regular or "(fallback)"),
-        "Bold:     " .. (e.bold or "(fallback)"),
+        "Regular:  " .. reg_str,
+        "Bold:     " .. bold_str,
       }
       vim.api.nvim_buf_set_lines(self.state.bufnr, 0, -1, false, lines)
     end,
@@ -182,12 +187,14 @@ local function open_telescope_picker(fonts, on_selected)
 end
 
 local function open_builtin_fuzzy_picker(fonts, on_selected)
-  local ui_w = vim.o.columns
-  local ui_h = vim.o.lines
-  local win_w = math.max(46, math.min(76, math.floor(ui_w * 0.6)))
-  local list_h = math.max(6, math.min(18, math.floor(ui_h * 0.45)))
+  local ui_w = math.max(20, vim.o.columns)
+  local ui_h = math.max(10, vim.o.lines)
+  local max_w = math.max(16, ui_w - 4)
+  local win_w = math.min(max_w, math.max(math.min(46, max_w), math.floor(ui_w * 0.6)))
+  local max_h = math.max(3, ui_h - 6)
+  local list_h = math.min(max_h, math.max(math.min(6, max_h), math.floor(ui_h * 0.45)))
   local total_h = list_h + 3
-  local start_row = math.max(1, math.floor((ui_h - total_h) / 2))
+  local start_row = math.max(0, math.floor((ui_h - total_h) / 2))
   local start_col = math.max(0, math.floor((ui_w - win_w) / 2))
 
   local pbuf = vim.api.nvim_create_buf(false, true)

@@ -76,6 +76,7 @@ end
 function M.reset_detection_cache()
   tmux_passthrough_checked = false
   tmux_passthrough_ok = false
+  warned_passthrough = false
   tmux_outer_checked = false
   tmux_outer_ok = false
   cached_cell_size = nil
@@ -156,22 +157,22 @@ local function tmux_outer_kitty_capable()
   return false
 end
 
-local function ensure_tmux_passthrough()
+local function ensure_tmux_passthrough(readonly)
   if not in_tmux() then
     return true
   end
   if tmux_passthrough_checked then
     return tmux_passthrough_ok
   end
-  tmux_passthrough_checked = true
 
   local pane = vim.env.TMUX_PANE
-  if tmux_auto_passthrough then
+  if not readonly and tmux_auto_passthrough then
     local cmd = (pane and pane ~= "")
       and { "tmux", "set", "-p", "-t", pane, "allow-passthrough", "on" }
       or { "tmux", "set", "-p", "allow-passthrough", "on" }
     vim.fn.system(cmd)
     if vim.v.shell_error == 0 then
+      tmux_passthrough_checked = true
       tmux_passthrough_ok = true
       return true
     end
@@ -182,22 +183,35 @@ local function ensure_tmux_passthrough()
     or { "tmux", "show-options", "-pv", "allow-passthrough" }
   local val = vim.trim(vim.fn.system(check_cmd) or "")
   if val == "on" or val == "all" then
+    tmux_passthrough_checked = true
     tmux_passthrough_ok = true
     return true
   end
   local gval = vim.trim(vim.fn.system({ "tmux", "show-options", "-gv", "allow-passthrough" }) or "")
   if gval == "on" or gval == "all" then
+    tmux_passthrough_checked = true
     tmux_passthrough_ok = true
     return true
   end
 
-  tmux_passthrough_ok = false
-  if not warned_passthrough then
-    warned_passthrough = true
-    vim.notify(
-      "pyo: tmux allow-passthrough is off and could not be enabled; figures will render as stubs",
-      vim.log.levels.WARN
-    )
+  if not readonly then
+    tmux_passthrough_checked = true
+    tmux_passthrough_ok = false
+    if not warned_passthrough then
+      warned_passthrough = true
+      vim.notify(
+        "pyo: tmux allow-passthrough is off and could not be enabled; figures will render as stubs",
+        vim.log.levels.WARN
+      )
+    end
+  end
+  return false
+end
+
+local function stderr_is_tty()
+  if vim.v.stderr and vim.v.stderr > 0 and vim.uv and vim.uv.guess_handle then
+    local ok, h = pcall(vim.uv.guess_handle, 2)
+    return ok and h == "tty"
   end
   return false
 end
@@ -206,11 +220,8 @@ local function can_write_tty()
   if vim.fn.has("win32") == 1 then
     return false
   end
-  if vim.v.stderr and vim.v.stderr > 0 then
-    local ok, h = pcall(vim.uv.guess_handle, 2)
-    if ok and (h == "tty" or h == "pipe") then
-      return true
-    end
+  if stderr_is_tty() then
+    return true
   end
   local f = io.open("/dev/tty", "wb")
   if f then
@@ -220,7 +231,7 @@ local function can_write_tty()
   return false
 end
 
-local function has_tty_and_kitty()
+local function has_tty_and_kitty(opts)
   if graphics_mode == "off" then
     return false
   end
@@ -239,14 +250,14 @@ local function has_tty_and_kitty()
   if not can_write_tty() then
     return false
   end
-  if in_tmux() and not ensure_tmux_passthrough() then
+  if in_tmux() and not ensure_tmux_passthrough(opts and opts.readonly) then
     return false
   end
   return true
 end
 
-function M.is_supported()
-  return has_tty_and_kitty()
+function M.is_supported(opts)
+  return has_tty_and_kitty(opts)
 end
 
 function M.tmux_passthrough_status()
@@ -341,8 +352,7 @@ function M.png_dimensions(b64_data)
   if type(b64_data) ~= "string" or b64_data == "" then
     return nil, nil
   end
-  local clean = b64_data:gsub("%s+", "")
-  local prefix = clean:sub(1, 48)
+  local prefix = b64_data:sub(1, 128):gsub("%s+", ""):sub(1, 48)
   local rem = #prefix % 4
   if rem ~= 0 then
     prefix = prefix:sub(1, #prefix - rem)
@@ -404,7 +414,7 @@ local function write_tty(seq)
   if in_tmux() then
     payload = "\027Ptmux;" .. seq:gsub("\027", "\027\027") .. "\027\\"
   end
-  if vim.v.stderr and vim.v.stderr > 0 then
+  if stderr_is_tty() then
     local ok = pcall(vim.api.nvim_chan_send, vim.v.stderr, payload)
     if ok then
       return true
@@ -433,7 +443,7 @@ local function ensure_session_tmp_dir()
   local base = (vim.uv and vim.uv.os_tmpdir and vim.uv.os_tmpdir())
     or vim.fn.fnamemodify(vim.fn.tempname(), ":h")
   session_tmp_dir = string.format("%s/pyo.nvim-img-%d", base:gsub("/+$", ""), vim.fn.getpid())
-  vim.fn.mkdir(session_tmp_dir, "p")
+  vim.fn.mkdir(session_tmp_dir, "p", 448) -- 0700 owner-only permissions
   return session_tmp_dir
 end
 
@@ -623,6 +633,13 @@ local function id_used_by_other_buf(img_id, exclude_bufnr)
   return false
 end
 
+local function evict_unused_ids(evict)
+  if not evict or next(evict) == nil then
+    return
+  end
+  evict_unused_ids(evict)
+end
+
 --- Begin tracking image IDs used during the current render pass for flicker-free pruning.
 function M.begin_render(bufnr)
   active_render_ids[bufnr] = {}
@@ -655,20 +672,7 @@ function M.end_render(bufnr)
     end
   end
 
-  if has_tty_and_kitty() then
-    for img_id, _ in pairs(evict) do
-      write_tty(string.format("\027_Ga=d,d=I,i=%d,q=2\027\\", img_id))
-    end
-  end
-  for k, v in pairs(hash_cache) do
-    if evict[v.id] then
-      if v.tmp_path then
-        pcall(os.remove, v.tmp_path)
-        temp_files[v.tmp_path] = nil
-      end
-      hash_cache[k] = nil
-    end
-  end
+  evict_unused_ids(evict)
 end
 
 --- Build placeholder lines for a transmitted image (row/col diacritics).
@@ -712,20 +716,7 @@ function M.clear_buffer(bufnr)
     end
   end
 
-  if has_tty_and_kitty() then
-    for img_id, _ in pairs(evict) do
-      write_tty(string.format("\027_Ga=d,d=I,i=%d,q=2\027\\", img_id))
-    end
-  end
-  for k, v in pairs(hash_cache) do
-    if evict[v.id] then
-      if v.tmp_path then
-        pcall(os.remove, v.tmp_path)
-        temp_files[v.tmp_path] = nil
-      end
-      hash_cache[k] = nil
-    end
-  end
+  evict_unused_ids(evict)
 end
 
 --- Remove all temp PNG files and session temp directory created during this Neovim session.

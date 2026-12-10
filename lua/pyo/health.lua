@@ -19,7 +19,8 @@ function M.check()
     health.error("Neovim >= 0.10 is required")
   end
 
-  local py = server.resolve_python()
+  local cfg = (package.loaded["pyo"] and package.loaded["pyo"].config) or {}
+  local py = server.resolve_python(cfg)
   if py and py ~= "" and vim.fn.executable(py) == 1 then
     local ver_out = vim.trim(vim.fn.system({
       py,
@@ -57,7 +58,7 @@ function M.check()
     health.error("No Python runtime found for pyo.nvim — install Python >= 3.10 and run :Jinstall")
   end
 
-  local uv = install.find_uv()
+  local uv = install.find_uv(cfg)
   if uv then
     health.ok("uv available for fast ephemeral venvs: " .. uv)
   else
@@ -96,7 +97,7 @@ function M.check()
   end
 
   health.start("pyo.nvim graphics, tmux & treesitter")
-  if graphics.is_supported() then
+  if graphics.is_supported({ readonly = true }) then
     health.ok("Kitty / terminal graphics available")
   else
     health.info("Kitty graphics inactive (headless or unsupported terminal; figures will render as stubs)")

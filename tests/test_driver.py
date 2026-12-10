@@ -20,6 +20,9 @@ import pyo_driver as drv  # noqa: E402
 
 
 class DriverUnitTests(unittest.TestCase):
+    def setUp(self) -> None:
+        drv._CACHE.clear()
+
     def test_heading_render(self) -> None:
         res = drv._handle_render_blocks({
             "id": 1,
@@ -108,6 +111,56 @@ class DriverUnitTests(unittest.TestCase):
             self.assertEqual(im.size, (item["px_w"], item["px_h"]))
             # Corner pixel must stay transparent
             self.assertEqual(im.getpixel((0, 0))[3], 0)
+
+    def test_latex_normalizer_and_dark_matplotlibrc(self) -> None:
+        from PIL import Image
+        import matplotlib
+
+        # Nested commands, nested fracs, backslash parity after \\, and boundary spaces in \text
+        self.assertIn(r"\hat{\mathbf{x}}", drv._normalize_tex(r"\hat \mathbf{x}"))
+        self.assertIn(r"\sqrt{\frac{1}{2}}", drv._normalize_tex(r"\sqrt \frac{1}{2}"))
+        self.assertEqual(drv._normalize_tex(r"\frac{\frac a b}{c}"), r"\frac{\frac{a}{b}}{c}")
+        self.assertEqual(drv._normalize_tex(r"\frac 1 \frac 2 3"), r"\frac{1}{\frac{2}{3}}")
+        self.assertIn(r"\\\Rightarrow", drv._normalize_tex(r"a = b \\\implies c = d"))
+        self.assertIn(r"\ \mathrm{if}\ ", drv._normalize_tex(r"x \text{ if } y"))
+
+        # Simulate dark user matplotlibrc settings and invalid fg hex: must still produce transparent RGBA
+        with matplotlib.rc_context({"text.color": "white", "savefig.facecolor": "#111111"}):
+            res = drv._handle_render_blocks({
+                "id": 10,
+                "cell_w": 10.0,
+                "cell_h": 22.0,
+                "blocks": [{
+                    "key": "dark-rc-test",
+                    "kind": "inline_math",
+                    "tex": r"x_k + \alpha",
+                    "max_cols": 30,
+                    "fg": "not-a-hex",
+                }],
+            })
+        item = res["results"][0]
+        self.assertTrue(item["ok"], item)
+        im = Image.open(io.BytesIO(base64.b64decode(item["png_b64"])))
+        self.assertEqual(im.getpixel((0, 0))[3], 0)
+
+        # Missing images must NOT stay permanently cached when the file appears later
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "late.jpg")
+            r1 = drv._handle_render_blocks({
+                "id": 11,
+                "cell_w": 10.0,
+                "cell_h": 20.0,
+                "blocks": [{"key": "transient-img", "kind": "image", "path": p}],
+            })
+            self.assertFalse(r1["results"][0]["ok"])
+            Image.new("RGB", (32, 32), (255, 0, 0)).save(p, format="JPEG")
+            r2 = drv._handle_render_blocks({
+                "id": 12,
+                "cell_w": 10.0,
+                "cell_h": 20.0,
+                "blocks": [{"key": "transient-img", "kind": "image", "path": p}],
+            })
+            self.assertTrue(r2["results"][0]["ok"], r2)
 
     def test_non_png_image_conversion(self) -> None:
         from PIL import Image

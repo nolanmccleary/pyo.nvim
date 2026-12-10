@@ -77,7 +77,7 @@ function M.setup(opts)
     end,
   })
 
-  vim.api.nvim_create_autocmd("BufReadCmd", {
+  vim.api.nvim_create_autocmd({ "BufReadCmd", "BufNewFile" }, {
     group = aug,
     pattern = "*.ipynb",
     callback = function(args)
@@ -104,9 +104,17 @@ function M.setup(opts)
     end,
   })
 
-  vim.api.nvim_create_autocmd("BufUnload", {
+  vim.api.nvim_create_autocmd("BufFilePost", {
     group = aug,
     pattern = { "*.ipynb", "*.md", "*.markdown" },
+    callback = function(args)
+      local filepath = vim.fn.fnamemodify(args.match, ":p")
+      buffer.on_buf_rename(args.buf, filepath)
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("BufUnload", {
+    group = aug,
     callback = function(args)
       buffer.on_buf_unload(args.buf)
     end,
@@ -121,15 +129,16 @@ function M.setup(opts)
         resize_timer:close()
         resize_timer = nil
       end
-      resize_timer = vim.uv.new_timer()
-      if resize_timer then
-        resize_timer:start(50, 0, vim.schedule_wrap(function()
-          if resize_timer then
+      local timer = vim.uv.new_timer()
+      if timer then
+        resize_timer = timer
+        timer:start(50, 0, vim.schedule_wrap(function()
+          if resize_timer == timer then
             resize_timer:stop()
             resize_timer:close()
             resize_timer = nil
+            buffer.reflow_visible()
           end
-          buffer.reflow_visible()
         end))
       end
     end,

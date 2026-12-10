@@ -113,7 +113,7 @@ function M.render_plaintext_stubs(bufnr, state)
           local txt = sanitize_line(text_from_field(out.text)):gsub("\n+$", "")
           local lines = txt == "" and {} or vim.split(txt, "\n", { plain = true })
           if #lines > 0 then
-            local preview = lines[1]:sub(1, 60)
+            local preview = vim.fn.strcharpart(lines[1], 0, 60)
             local suffix = (#lines > 1) and string.format(" (+%d lines)", #lines - 1) or ""
             table.insert(vlines, { { string.format("  ▸ [%s] %s%s", out.name or "out", preview, suffix), "PyoStub" } })
           end
@@ -122,21 +122,21 @@ function M.render_plaintext_stubs(bufnr, state)
             { string.format("  ▸ [error] %s: %s", out.ename or "Error", out.evalue or ""), "PyoOutputError" },
           })
         elseif ot == "display_data" or ot == "execute_result" then
-          local data = out.data or {}
+          local data = type(out.data) == "table" and out.data or {}
           local wview = data["application/vnd.jupyter.widget-view+json"]
-          if type(wview) == "table" and wview.model_id then
+          if type(wview) == "table" and type(wview.model_id) == "string" then
             local summary = widgets.summarize(state.filepath, wview.model_id)
             if summary == "" then
               summary = "widget"
             end
             table.insert(vlines, { { "  ▸ [widget] " .. summary, "PyoWidgetLabel" } })
-          elseif data["image/png"] then
+          elseif type(data["image/png"]) == "string" or type(data["image/png"]) == "table" then
             local w, h = graphics.png_dimensions(text_from_field(data["image/png"]))
             local dims = (w and h) and string.format(" %dx%d", w, h) or ""
             table.insert(vlines, { { "  ▸ [figure] image/png" .. dims, "PyoStub" } })
-          elseif data["text/plain"] then
+          elseif type(data["text/plain"]) == "string" or type(data["text/plain"]) == "table" then
             local txt = sanitize_line(text_from_field(data["text/plain"])):gsub("\n+$", "")
-            local first = (txt:match("^[^\n]*") or ""):sub(1, 60)
+            local first = vim.fn.strcharpart(txt:match("^[^\n]*") or "", 0, 60)
             local nlines = select(2, txt:gsub("\n", "")) + 1
             local suffix = (nlines > 1) and string.format(" (%d lines)", nlines) or ""
             table.insert(vlines, { { "  ▸ [result] " .. first .. suffix, "PyoStub" } })
@@ -394,9 +394,9 @@ function M.render_buffer(bufnr, state, opts, target_win, latex_default_scale)
           emit_prefixed_text(string.format("%s: %s", out.ename or "Error", out.evalue or ""), "PyoOutputError")
         end
       elseif ot == "display_data" or ot == "execute_result" then
-        local data = out.data or {}
+        local data = type(out.data) == "table" and out.data or {}
         local wview = data["application/vnd.jupyter.widget-view+json"]
-        if type(wview) == "table" and wview.model_id then
+        if type(wview) == "table" and type(wview.model_id) == "string" then
           widgets.render_widget(state.filepath, wview.model_id, {
             lines = lines,
             hl_ops = hl_ops,
@@ -404,7 +404,7 @@ function M.render_buffer(bufnr, state, opts, target_win, latex_default_scale)
             max_width = box_width,
             render_outputs = emit_outputs,
           })
-        elseif data["image/png"] then
+        elseif type(data["image/png"]) == "string" or type(data["image/png"]) == "table" then
           local img = graphics.transmit_png(bufnr, text_from_field(data["image/png"]), max_img_cols, max_img_rows)
           if img.supported then
             local plines = graphics.placeholder_lines(img)
@@ -421,7 +421,7 @@ function M.render_buffer(bufnr, state, opts, target_win, latex_default_scale)
             table.insert(lines, stub)
             table.insert(hl_ops, { line = idx - 1, col = 2, end_col = #stub, hl = "PyoStub", priority = 200 })
           end
-        elseif data["text/plain"] then
+        elseif type(data["text/plain"]) == "string" or type(data["text/plain"]) == "table" then
           emit_prefixed_text(text_from_field(data["text/plain"]), "PyoOutputText")
         end
       end
@@ -433,14 +433,16 @@ function M.render_buffer(bufnr, state, opts, target_win, latex_default_scale)
     local start_line = #lines + 1
 
     if cell.cell_type == "code" then
-      local exec_tag = cell.execution_count and string.format("In [%d]", cell.execution_count) or "In [ ]"
+      local exec_tag = (type(cell.execution_count) == "number")
+        and string.format("In [%d]", cell.execution_count)
+        or "In [ ]"
       local status_str = ""
       local status_hl = "PyoStub"
       if cell.status == "running" then
         status_str = " ⠋ running"
         status_hl = "PyoStatusRunning"
       elseif cell.status == "ok" then
-        local ms = cell.elapsed_ms and string.format(" (%dms)", cell.elapsed_ms) or ""
+        local ms = (type(cell.elapsed_ms) == "number") and string.format(" (%dms)", cell.elapsed_ms) or ""
         status_str = " ✓" .. ms
         status_hl = "PyoStatusOk"
       elseif cell.status == "error" then
@@ -455,7 +457,7 @@ function M.render_buffer(bufnr, state, opts, target_win, latex_default_scale)
         exec_tag .. status_str,
         status_hl,
         box_width,
-        { lines = lines, hl_ops = hl_ops, link_lines = link_lines }
+        { lines = lines, hl_ops = hl_ops }
       )
 
       if #(cell.outputs or {}) > 0 then
@@ -504,7 +506,7 @@ function M.render_buffer(bufnr, state, opts, target_win, latex_default_scale)
         nil,
         nil,
         box_width,
-        { lines = lines, hl_ops = hl_ops, link_lines = link_lines, link_spans = link_spans }
+        { lines = lines, hl_ops = hl_ops }
       )
     end
 

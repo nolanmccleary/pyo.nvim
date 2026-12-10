@@ -54,7 +54,7 @@ Optional Tools & Plugins:
 
 Using `lazy.nvim`: >lua
   {
-    "your-user/pyo.nvim",
+    "nolanmccleary/pyo.nvim",
     lazy = false,
     build = ":Jinstall",
     opts = {

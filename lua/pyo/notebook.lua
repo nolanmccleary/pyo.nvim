@@ -74,7 +74,6 @@ function M.parse_ipynb(raw_text)
       outputs = type(rc.outputs) == "table" and rc.outputs or {},
       status = "idle",
       elapsed_ms = nil,
-      widgets = {},
       extra = (function()
         local ex = {}
         for k, v in pairs(rc) do
@@ -348,6 +347,13 @@ function M.from_plaintext(nb, lines)
       return
     end
     local src
+    local last_nonblank = current.start_line
+    for idx_r = #current.raw_lines, 1, -1 do
+      if not current.raw_lines[idx_r]:match("^%s*$") then
+        last_nonblank = current.body_start_offset + idx_r
+        break
+      end
+    end
     if current.cell_type == "code" then
       src = trim_trailing_blank_lines(current.raw_lines)
     else
@@ -357,11 +363,14 @@ function M.from_plaintext(nb, lines)
       cell_type = current.cell_type,
       hint_num = current.hint_num,
       source = src,
+      start_line = current.start_line,
+      end_line = math.max(current.start_line, last_nonblank),
     })
   end
 
-  for _, line in ipairs(lines) do
-    local rest = line:match("^# %%%%%s*(.*)$")
+  for lnum, line in ipairs(lines) do
+    local inside_triple = current and current.cell_type ~= "code" and current.in_triple
+    local rest = (not inside_triple) and line:match("^# %%%%%s*(.*)$") or nil
     if rest ~= nil then
       flush_current()
       local lower = rest:lower()
@@ -381,13 +390,43 @@ function M.from_plaintext(nb, lines)
         cell_type = ctype,
         hint_num = hint_num,
         raw_lines = {},
+        start_line = lnum,
+        body_start_offset = lnum,
+        in_triple = false,
       }
     else
       if not current then
         if not line:match("^%s*$") then
-          current = { cell_type = "code", hint_num = nil, raw_lines = { line } }
+          current = {
+            cell_type = "code",
+            hint_num = nil,
+            raw_lines = { line },
+            start_line = lnum,
+            body_start_offset = lnum - 1,
+            in_triple = false,
+          }
         end
       else
+        if current.cell_type ~= "code" then
+          local trimmed_line = line:match('^%s*"""%s*$')
+          if trimmed_line then
+            if current.in_triple then
+              current.in_triple = false
+            else
+              -- Only open triple-quote block before non-blank content starts
+              local only_blank = true
+              for _, prev_l in ipairs(current.raw_lines) do
+                if not prev_l:match("^%s*$") then
+                  only_blank = false
+                  break
+                end
+              end
+              if only_blank then
+                current.in_triple = true
+              end
+            end
+          end
+        end
         table.insert(current.raw_lines, line)
       end
     end
@@ -481,14 +520,15 @@ function M.from_plaintext(nb, lines)
   end
 
   local new_cells = {}
+  local ranges = {}
   local code_seq = 0
   local need_cell_id = (nb.nbformat or 4) > 4 or ((nb.nbformat or 4) == 4 and (nb.nbformat_minor or 5) >= 5)
 
   for i, item in ipairs(parsed) do
     local prev = matched[i]
+    local cell
     if item.cell_type == "code" then
       code_seq = code_seq + 1
-      local cell
       if prev then
         cell = prev
         cell.source = item.source
@@ -502,14 +542,11 @@ function M.from_plaintext(nb, lines)
           outputs = {},
           status = "idle",
           elapsed_ms = nil,
-          widgets = {},
           extra = {},
         }
       end
       cell.code_num = code_seq
-      table.insert(new_cells, cell)
     else
-      local cell
       if prev and prev.cell_type == item.cell_type then
         cell = prev
         cell.source = item.source
@@ -522,17 +559,22 @@ function M.from_plaintext(nb, lines)
           source = item.source,
           outputs = {},
           status = "idle",
-          widgets = {},
           extra = {},
         }
       end
       cell.code_num = nil
-      table.insert(new_cells, cell)
     end
+    table.insert(new_cells, cell)
+    ranges[i] = {
+      start_line = item.start_line,
+      end_line = item.end_line,
+      cell_idx = i,
+      code_num = cell.code_num,
+    }
   end
 
   nb.cells = new_cells
-  M.renumber(nb)
+  return ranges
 end
 
 -- ── Deterministic pretty JSON serializer ─────────────────────────────────────
@@ -555,16 +597,20 @@ end
 
 local function is_array(t)
   local count = 0
+  local max_k = 0
   for k, _ in pairs(t) do
     if type(k) ~= "number" or k < 1 or math.floor(k) ~= k then
       return false
+    end
+    if k > max_k then
+      max_k = k
     end
     count = count + 1
   end
   if count == 0 then
     return nil -- ambiguous empty table
   end
-  return count == #t
+  return max_k == count
 end
 
 local EMPTY_DICT_MT = getmetatable(vim.empty_dict())
@@ -642,10 +688,12 @@ local function encode_value(val, indent_unit, level, key_hint, ordered_keys)
   local rest = {}
   for k, _ in pairs(val) do
     if not seen[k] then
-      table.insert(rest, tostring(k))
+      table.insert(rest, k)
     end
   end
-  table.sort(rest)
+  table.sort(rest, function(a, b)
+    return tostring(a) < tostring(b)
+  end)
   for _, k in ipairs(rest) do
     table.insert(keys, k)
   end
@@ -653,13 +701,10 @@ local function encode_value(val, indent_unit, level, key_hint, ordered_keys)
   local parts = {}
   for _, k in ipairs(keys) do
     local v = val[k]
-    local child_order = nil
-    if k == "cells" and type(v) == "table" then
-      -- handled inside array items
-    end
+    local k_str = tostring(k)
     table.insert(
       parts,
-      pad_in .. encode_string(k) .. ": " .. encode_value(v, indent_unit, level + 1, k, child_order)
+      pad_in .. encode_string(k_str) .. ": " .. encode_value(v, indent_unit, level + 1, k_str, nil)
     )
   end
   return "{\n" .. table.concat(parts, ",\n") .. "\n" .. pad_out .. "}"
@@ -682,7 +727,6 @@ local function source_to_json_lines(src)
 end
 
 local CELL_KEY_ORDER = { "cell_type", "execution_count", "id", "metadata", "outputs", "source" }
-local ROOT_KEY_ORDER = { "cells", "metadata", "nbformat", "nbformat_minor" }
 
 --- Serialize in-memory notebook back to nbformat v4 JSON string.
 ---@param nb table
