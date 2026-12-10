@@ -265,7 +265,7 @@ local function ensure_started()
           job_stdout = chunk
           if completed ~= "" then
             vim.schedule(function()
-              if job_id == cb_jid or not running then
+              if running and job_id == cb_jid then
                 handle_line(completed)
               end
             end)

@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import importlib.util
+import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -195,6 +198,63 @@ class ServerUnitTests(unittest.TestCase):
         raw_ml = 's = """hello\n%not_a_magic\n"""\nx = 1\n'
         defs, _, _, _ = srv.analyze_cell_ast(raw_ml)
         self.assertEqual(defs, {"s", "x"})
+
+    def test_server_daemon_ndjson_protocol(self) -> None:
+        server_py = os.path.join(PY_DIR, "pyo_server.py")
+        proc = subprocess.Popen(
+            [sys.executable, server_py],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        session_dir = None
+        try:
+            assert proc.stdin and proc.stdout
+            ready = json.loads(proc.stdout.readline())
+            self.assertEqual(ready["event"], "ready")
+            session_dir = ready["session_dir"]
+            self.assertTrue(os.path.isdir(session_dir))
+
+            def send_recv(payload: str | dict[str, object]) -> dict[str, object]:
+                assert proc.stdin and proc.stdout
+                line = payload if isinstance(payload, str) else json.dumps(payload)
+                proc.stdin.write(line + "\n")
+                proc.stdin.flush()
+                return json.loads(proc.stdout.readline())
+
+            pong = send_recv({"id": 1, "cmd": "ping"})
+            self.assertEqual(pong, {"id": 1, "event": "pong"})
+
+            bad_json = send_recv("{not valid json")
+            self.assertEqual(bad_json["event"], "server_error")
+
+            bad_obj = send_recv("[1, 2]")
+            self.assertEqual(bad_obj["event"], "server_error")
+
+            unknown = send_recv({"id": 2, "cmd": "no_such_cmd"})
+            self.assertEqual(unknown["event"], "server_error")
+            self.assertEqual(unknown["id"], 2)
+
+            no_kernel = send_recv({"id": 3, "cmd": "interrupt", "notebook": "/tmp/missing.ipynb"})
+            self.assertEqual(no_kernel["event"], "status_info")
+            self.assertEqual(no_kernel["id"], 3)
+
+            bye = send_recv({"id": 4, "cmd": "shutdown"})
+            self.assertEqual(bye, {"id": 4, "event": "shutdown_ok"})
+            rc = proc.wait(timeout=5)
+            self.assertEqual(rc, 0)
+            self.assertFalse(os.path.exists(session_dir), "shutdown must remove session_dir")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            if session_dir and os.path.exists(session_dir):
+                import shutil
+                shutil.rmtree(session_dir, ignore_errors=True)
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    pipe.close()
 
 
 if __name__ == "__main__":

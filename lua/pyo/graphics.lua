@@ -36,6 +36,11 @@ end
 local graphics_mode = "auto" -- "auto" | "kitty" | "off"
 local force_direct = false
 local tmux_auto_passthrough = true
+local test_transport = nil
+
+function M._set_test_transport(fn)
+  test_transport = fn
+end
 local next_img_id = 0x010101
 local hash_cache = {} -- key -> entry
 local buf_images = {} -- bufnr -> { img_id = true }
@@ -235,6 +240,9 @@ local function has_tty_and_kitty(opts)
   if graphics_mode == "off" then
     return false
   end
+  if test_transport ~= nil then
+    return true
+  end
   if #vim.api.nvim_list_uis() == 0 then
     return false
   end
@@ -407,6 +415,10 @@ function M.compute_grid(width, height, max_cols, max_rows)
 end
 
 local function write_tty(seq)
+  if test_transport ~= nil then
+    local ok = test_transport(seq)
+    return ok ~= false
+  end
   if vim.fn.has("win32") == 1 then
     return false
   end
@@ -637,8 +649,22 @@ local function evict_unused_ids(evict)
   if not evict or next(evict) == nil then
     return
   end
-  evict_unused_ids(evict)
+  if has_tty_and_kitty() then
+    for img_id, _ in pairs(evict) do
+      write_tty(string.format("\027_Ga=d,d=I,i=%d,q=2\027\\", img_id))
+    end
+  end
+  for k, v in pairs(hash_cache) do
+    if evict[v.id] then
+      if v.tmp_path then
+        pcall(os.remove, v.tmp_path)
+        temp_files[v.tmp_path] = nil
+      end
+      hash_cache[k] = nil
+    end
+  end
 end
+M._evict_unused_ids = evict_unused_ids
 
 --- Begin tracking image IDs used during the current render pass for flicker-free pruning.
 function M.begin_render(bufnr)

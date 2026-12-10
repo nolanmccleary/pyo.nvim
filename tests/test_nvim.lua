@@ -208,36 +208,149 @@ local heading_text = vim.api.nvim_buf_get_lines(pbuf_a, jumped_line - 1, jumped_
 assert_true(heading_text:find("Target Heading", 1, true) ~= nil,
   "Expected #target-heading jump to land on Target Heading line, landed on: " .. heading_text)
 
--- 5. Graphics portability & cross-buffer refcounting
-graphics.setup({ graphics = "off", tmux_auto_passthrough = false })
+-- 5. Graphics portability, refcounting, pruning, SSH chunking, and toggle_view eviction
 local dummy_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
-local b1 = vim.api.nvim_create_buf(false, true)
-local b2 = vim.api.nvim_create_buf(false, true)
-local g1 = graphics.transmit_png(b1, dummy_png_b64, 10, 5)
-local g2 = graphics.transmit_png(b2, dummy_png_b64, 10, 5)
-assert_eq(g1.id, g2.id, "Identical PNGs share img_id")
--- clear_buffer(b1) must keep g2 alive if b2 still references it
-graphics.clear_buffer(b1)
-local g2_again = graphics.transmit_png(b2, dummy_png_b64, 10, 5)
-assert_eq(g2_again.id, g2.id, "Refcounting must preserve shared hash_cache entry while b2 holds it")
-graphics.clear_buffer(b2)
-graphics.cleanup_all()
-
--- SSH detection switches transport to remote (t=d)
 local prev_ssh = vim.env.SSH_CONNECTION
-vim.env.SSH_CONNECTION = "127.0.0.1 1234 127.0.0.1 22"
-assert_true(graphics.is_remote(), "Expected is_remote() true under SSH_CONNECTION")
+local emitted = {}
+graphics._set_test_transport(function(seq)
+  table.insert(emitted, seq)
+  return true
+end)
+local ok_gfx, gfx_err = pcall(function()
+  vim.env.SSH_CONNECTION = nil
+  graphics.setup({ graphics = "kitty", tmux_auto_passthrough = false })
+  assert_true(graphics.is_supported(), "Test transport should enable graphics.is_supported()")
+  assert_eq(graphics.is_remote(), false, "Expected local mode when SSH_CONNECTION is unset")
+
+  local b1 = vim.api.nvim_create_buf(false, true)
+  local b2 = vim.api.nvim_create_buf(false, true)
+  local g1 = graphics.transmit_png(b1, dummy_png_b64, 10, 5)
+  local g2 = graphics.transmit_png(b2, dummy_png_b64, 10, 5)
+  assert_true(g1.supported and type(g1.id) == "number", "transmit_png must succeed under kitty test transport")
+  assert_eq(g1.id, g2.id, "Identical PNGs share img_id")
+  assert_true(g1.tmp_path ~= nil and vim.fn.filereadable(g1.tmp_path) == 1, "Local mode must write temp PNG file")
+  local all_seq1 = table.concat(emitted, "\n")
+  assert_true(all_seq1:find("a=t,t=f", 1, true) ~= nil, "Expected local a=t,t=f transmit escape")
+  assert_true(all_seq1:find("a=p,U=1", 1, true) ~= nil, "Expected a=p,U=1 placement escape")
+  local plines = graphics.placeholder_lines(g1)
+  assert_true(#plines >= 1 and plines[1]:find(vim.fn.nr2char(0x10EEEE), 1, true) ~= nil,
+    "Expected U+10EEEE Unicode placeholder text")
+
+  -- clear_buffer(b1) must keep g2 alive if b2 still references it
+  emitted = {}
+  graphics.clear_buffer(b1)
+  assert_eq(#emitted, 0, "clear_buffer(b1) must not delete shared img_id while b2 holds it")
+  assert_eq(vim.fn.filereadable(g1.tmp_path), 1, "Shared temp PNG must remain on disk while b2 holds it")
+
+  -- clear_buffer(b2) must emit Kitty delete escape and unlink temp PNG
+  graphics.clear_buffer(b2)
+  assert_true(table.concat(emitted, "\n"):find(string.format("a=d,d=I,i=%d", g1.id), 1, true) ~= nil,
+    "Last buffer clear_buffer must emit Kitty delete escape")
+  assert_eq(vim.fn.filereadable(g1.tmp_path), 0, "Last buffer clear_buffer must delete temp PNG file")
+  local g_new = graphics.transmit_png(b1, dummy_png_b64, 10, 5)
+  assert_true(g_new.id ~= g1.id, "Evicted PNG should allocate a fresh img_id on re-transmit")
+  graphics.clear_buffer(b1)
+
+  -- begin_render / end_render pruning removes stale image IDs once > 512 IDs accumulate
+  emitted = {}
+  graphics.begin_render(b1)
+  local gA = graphics.transmit_png_exact(b1, dummy_png_b64, 8, 4)
+  local gB = graphics.transmit_png_exact(b1, dummy_png_b64, 14, 7)
+  assert_true(gA.id ~= gB.id, "Distinct grid sizes must produce distinct cached image IDs")
+  for k = 1, 511 do
+    graphics.transmit_png_exact(b1, dummy_png_b64, k, 2)
+  end
+  graphics.end_render(b1)
+
+  emitted = {}
+  graphics.begin_render(b1)
+  graphics.transmit_png_exact(b1, dummy_png_b64, 8, 4)
+  graphics.end_render(b1)
+  local prune_seq = table.concat(emitted, "\n")
+  assert_true(prune_seq:find(string.format("a=d,d=I,i=%d", gB.id), 1, true) ~= nil,
+    "end_render pruning must delete unused gB.id when >512 IDs accumulated")
+  assert_true(prune_seq:find(string.format("a=d,d=I,i=%d", gA.id), 1, true) == nil,
+    "end_render pruning must preserve active gA.id")
+  graphics.clear_buffer(b1)
+
+  -- SSH detection switches transport to remote (t=d) & chunks >4096B payloads
+  vim.env.SSH_CONNECTION = "127.0.0.1 1234 127.0.0.1 22"
+  assert_true(graphics.is_remote(), "Expected is_remote() true under SSH_CONNECTION")
+  emitted = {}
+  local g_rem = graphics.transmit_png(b1, dummy_png_b64, 10, 5)
+  assert_true(g_rem.supported and g_rem.tmp_path == nil, "Remote t=d transmit must not create local temp PNG")
+  assert_true(table.concat(emitted, "\n"):find("a=t,t=d", 1, true) ~= nil, "Expected remote a=t,t=d transmit escape")
+  local chunks = graphics.build_direct_chunks(0x010101, string.rep("A", 9000))
+  assert_eq(#chunks, 3, "9000B payload must split into 3 chunks")
+  assert_true(chunks[1]:find("t=d,f=100,i=65793,q=2,m=1;", 1, true) ~= nil, "1st chunk header mismatch")
+  assert_true(chunks[2]:find("Gm=1;", 1, true) ~= nil, "2nd chunk m=1 mismatch")
+  assert_true(chunks[3]:find("Gm=0;", 1, true) ~= nil, "Final chunk m=0 mismatch")
+  graphics.clear_buffer(b1)
+  vim.env.SSH_CONNECTION = nil
+
+  -- End-to-end toggle_view on a notebook with image/png (exercises clear_buffer -> evict_unused_ids)
+  local img_nb = tmp_dir .. "/img_test.ipynb"
+  write_text(img_nb, string.format([[{
+   "cells": [
+    {"cell_type": "code", "execution_count": 1, "id": "img1", "metadata": {}, "outputs": [
+     {"output_type": "execute_result", "execution_count": 1, "metadata": {}, "data": {"image/png": "%s"}}
+    ], "source": ["plot()"]}
+   ],
+   "metadata": {}, "nbformat": 4, "nbformat_minor": 5
+  }]], dummy_png_b64))
+  vim.cmd("edit " .. vim.fn.fnameescape(img_nb))
+  local img_src = vim.api.nvim_get_current_buf()
+  pyo.toggle_view(img_src)
+  local img_pbuf = vim.api.nvim_get_current_buf()
+  assert_true(vim.api.nvim_buf_get_name(img_pbuf):find("pyo://preview/", 1, true) ~= nil, "Expected preview for img_test.ipynb")
+  local plines_buf = table.concat(vim.api.nvim_buf_get_lines(img_pbuf, 0, -1, false), "\n")
+  assert_true(plines_buf:find(vim.fn.nr2char(0x10EEEE), 1, true) ~= nil, "Rendered image notebook must contain Kitty placeholder")
+  emitted = {}
+  pyo.toggle_view(img_pbuf) -- preview -> source triggers clear_buffer -> evict_unused_ids
+  assert_true(table.concat(emitted, "\n"):find("a=d,d=I,i=", 1, true) ~= nil,
+    "toggle_view back to source must evict rendered Kitty image")
+  pyo.toggle_view(img_src) -- source -> preview re-transmits cleanly
+  pyo.toggle_view(img_pbuf)
+  vim.api.nvim_buf_delete(img_src, { force = true })
+  vim.api.nvim_buf_delete(b1, { force = true })
+  vim.api.nvim_buf_delete(b2, { force = true })
+end)
 vim.env.SSH_CONNECTION = prev_ssh
+graphics._set_test_transport(nil)
+graphics.cleanup_all()
+graphics.setup({ graphics = "off", tmux_auto_passthrough = false })
+if not ok_gfx then
+  error(gfx_err)
+end
 
 -- 6. :Jsl scale bounds & opts overrides
 local min_s, max_s = require("pyo.buffer").get_latex_bounds()
 assert_eq(min_s, 0.5, "Default min latex scale")
 assert_eq(max_s, 3.0, "Default max latex scale")
 
--- 7. Installer build_plan (pure computation against temp dir)
+-- 7. Installer build_plan (pure computation against temp dir) & lazy.lua spec
 local steps, vdir, ierr = install.build_plan({ venv_dir = tmp_dir .. "/test-pyo-venv" })
 assert_true(steps ~= nil and #steps >= 2 and ierr == nil, "install.build_plan failed: " .. tostring(ierr))
 assert_eq(vdir, tmp_dir .. "/test-pyo-venv", "build_plan venv_dir mismatch")
+
+local fake_venv = tmp_dir .. "/existing-venv"
+local fake_py = (vim.fn.has("win32") == 1) and (fake_venv .. "/Scripts/python.exe") or (fake_venv .. "/bin/python")
+write_text(fake_py, "#!/bin/sh\nexit 0\n")
+if vim.fn.has("win32") ~= 1 then
+  vim.fn.setfperm(fake_py, "rwxr-xr-x")
+end
+local orig_find_uv = install.find_uv
+install.find_uv = function() return nil end
+local fsteps, _, ferr = install.build_plan({ venv_dir = fake_venv, force = true })
+install.find_uv = orig_find_uv
+assert_true(fsteps ~= nil and ferr == nil, "force build_plan without uv failed: " .. tostring(ferr))
+assert_true(table.concat(fsteps[1], " "):find("-m venv", 1, true) ~= nil,
+  "Expected :Jinstall! without uv to recreate existing venv on step 1")
+
+local plugin_root = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":h:h")
+local lazy_spec = dofile(plugin_root .. "/lazy.lua")
+assert_eq(lazy_spec[1], "nolanmccleary/pyo.nvim", "lazy.lua repo spec mismatch")
+assert_eq(lazy_spec.build, ":Jinstall", "lazy.lua build command mismatch")
 
 -- 8. :Jf font picker selection & :checkhealth pyo
 local picked = nil
@@ -433,10 +546,14 @@ markdown.render({
   "| a│b | w2 | w3 | w4 |",
   "",
   "Both $$a + b$$ and $$c + d$$ inline, plus **[BoldLink](https://x.test)** and **$x^2$**.",
+  "",
+  "$$x = 1$$.",
 }, adv_ctx)
 local adv_joined = table.concat(adv_ctx.lines, "\n")
 assert_true(adv_joined:find("[1] ∑ a + b", 1, true) ~= nil, "First inline $$ block missing: " .. adv_joined)
 assert_true(adv_joined:find("[2] ∑ c + d", 1, true) ~= nil, "Second inline $$ block missing: " .. adv_joined)
+assert_true(adv_joined:find("[3] ∑ x = 1", 1, true) ~= nil, "Punctuated $$x = 1$$. math block missing: " .. adv_joined)
+assert_true(not adv_joined:match("\n%.%s*\n") and not adv_joined:match("\n%.%s*$"), "Punctuated $$x = 1$$. must not emit stray '.' line: " .. adv_joined)
 assert_true(adv_joined:find("BoldLink", 1, true) ~= nil and adv_joined:find("x²", 1, true) ~= nil, "Nested bold link/math failed: " .. adv_joined)
 
 -- 2h. vim.NIL defensive guards in render + widgets & :enew / :saveas support

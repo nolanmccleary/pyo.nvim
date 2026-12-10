@@ -213,6 +213,45 @@ class DriverUnitTests(unittest.TestCase):
             self.assertEqual(pong["event"], "pong")
             self.assertTrue(pong["pil"])
 
+            def send_recv(payload: str | dict[str, object]) -> dict[str, object]:
+                assert proc.stdin and proc.stdout
+                line = payload if isinstance(payload, str) else json.dumps(payload)
+                proc.stdin.write(line + "\n")
+                proc.stdin.flush()
+                return json.loads(proc.stdout.readline())
+
+            fonts_ev = send_recv({"id": 10, "cmd": "list_fonts"})
+            self.assertEqual(fonts_ev["event"], "fonts_list")
+            self.assertGreaterEqual(len(fonts_ev["fonts"]), 1)
+
+            bad_json = send_recv("{bad")
+            self.assertEqual(bad_json["event"], "driver_error")
+
+            bad_obj = send_recv("[]")
+            self.assertEqual(bad_obj["event"], "driver_error")
+
+            unknown_cmd = send_recv({"id": 11, "cmd": "nope"})
+            self.assertEqual(unknown_cmd["event"], "driver_error")
+            self.assertEqual(unknown_cmd["id"], 11)
+
+            rendered = send_recv({
+                "id": 12,
+                "cmd": "render_blocks",
+                "cell_w": 10.0,
+                "cell_h": 22.0,
+                "blocks": [
+                    {"key": "pipe-h1", "kind": "heading", "level": 1, "text": "Pipe", "max_cols": 40, "fg": "#e6e6e6"},
+                    {"key": "pipe-im", "kind": "inline_math", "tex": "x_k", "max_cols": 30, "fg": "#e6e6e6"},
+                ],
+            })
+            self.assertEqual(rendered["event"], "rendered_blocks")
+            self.assertEqual(rendered["id"], 12)
+            self.assertEqual(len(rendered["results"]), 2)
+            self.assertTrue(all(r["ok"] for r in rendered["results"]), rendered)
+
+            cleared = send_recv({"id": 13, "cmd": "clear_cache"})
+            self.assertEqual(cleared, {"id": 13, "event": "cache_cleared"})
+
             proc.stdin.write(json.dumps({"id": 2, "cmd": "shutdown"}) + "\n")
             proc.stdin.flush()
             bye = json.loads(proc.stdout.readline())

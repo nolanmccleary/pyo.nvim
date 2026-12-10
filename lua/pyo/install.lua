@@ -76,7 +76,7 @@ function M.build_plan(opts)
     table.insert(steps, { uv, "venv", "--python", base_py, "--allow-existing", venv_dir })
     table.insert(steps, { uv, "pip", "install", "--python", venv_py, "-r", req_file })
   else
-    if vim.fn.executable(venv_py) ~= 1 then
+    if opts.force or vim.fn.executable(venv_py) ~= 1 then
       table.insert(steps, { base_py, "-m", "venv", venv_dir })
     end
     table.insert(steps, { venv_py, "-m", "pip", "install", "--upgrade", "pip" })

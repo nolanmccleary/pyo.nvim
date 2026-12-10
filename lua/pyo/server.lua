@@ -164,7 +164,7 @@ function M.start(opts)
     stdout_buffered = false,
     stderr_buffered = false,
     on_stdout = function(jid, data, _)
-      if not data or (spawned_job and M.job_id ~= spawned_job and jid ~= M.job_id) then
+      if not data or (M.job_id ~= nil and jid ~= M.job_id) then
         return
       end
       for i, chunk in ipairs(data) do
@@ -175,7 +175,7 @@ function M.start(opts)
           job_stdout = chunk
           if completed ~= "" then
             vim.schedule(function()
-              if M.job_id == spawned_job or M.running == false then
+              if M.running and M.job_id == jid then
                 handle_line(completed)
               end
             end)

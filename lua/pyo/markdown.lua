@@ -2070,7 +2070,7 @@ function M.render(raw_lines, ctx)
       M.render_code_box(table.concat(block, "\n"), lang, label, nil, nil, width, ctx)
 
     -- Display math $$...$$ (single or multi-line), standalone \begin{...}, or $...$
-    elseif (line:match("^%s*%$%$") and not (line:match("^%s*%$%$(.-)%$%$") and select(3, split_inline_dd(line)) ~= ""))
+    elseif (line:match("^%s*%$%$") and not (line:match("^%s*%$%$(.-)%$%$") and not (select(3, split_inline_dd(line)) or ""):match("^[%.,;:%?!%s]*$")))
       or match_standalone_math_env(line) ~= nil
       or match_single_dollar_math(line) then
       local tex_body, next_i = consume_math_block(raw_lines, i)

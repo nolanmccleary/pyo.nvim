@@ -329,10 +329,12 @@ function M.register()
 
   vim.api.nvim_create_user_command("Jinstall", function(cmd_opts)
     local install = require("pyo.install")
-    install.install(vim.tbl_extend("force", buffer.opts or {}, { force = cmd_opts.bang }))
+    local sync = vim.trim(cmd_opts.args or "") == "--sync"
+    install.install(vim.tbl_extend("force", buffer.opts or {}, { force = cmd_opts.bang, sync = sync }))
   end, {
     bang = true,
-    desc = "Install or update pyo-venv Python dependencies (:Jinstall! recreates venv)",
+    nargs = "?",
+    desc = "Install or update pyo-venv Python dependencies (:Jinstall! recreates venv; optional --sync)",
   })
 end
 
