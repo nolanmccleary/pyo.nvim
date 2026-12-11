@@ -103,15 +103,26 @@ local function format_num(val, is_float)
   if not is_float then
     return string.format("%d", math.floor(n + 0.5))
   end
+  if math.abs(n) >= 1e5 or (n ~= 0 and math.abs(n) < 1e-3) then
+    return string.format("%.4g", n)
+  end
   local s = string.format("%.4f", n)
   s = s:gsub("0+$", ""):gsub("%.$", ".0")
   return s
 end
 
 local function round_step(val, min_v, max_v, step, is_float)
+  min_v = finite_num(min_v, 0)
+  max_v = finite_num(max_v, min_v + 1)
+  if max_v <= min_v then
+    max_v = min_v + 1
+  end
+  val = finite_num(val, min_v)
   val = math.max(min_v, math.min(max_v, val))
+  step = finite_num(step, nil)
   if step and step > 0 then
     val = min_v + math.floor((val - min_v) / step + 0.5) * step
+    val = finite_num(val, min_v)
     val = math.max(min_v, math.min(max_v, val))
   end
   if not is_float then
@@ -363,7 +374,7 @@ function M.interact(notebook_path, widget_info, action, vcol)
     local max_v = widget_info.max
     local step = widget_info.step
     local is_float = widget_info.is_float
-    local cur = tonumber(st.value) or min_v
+    local cur = finite_num(st.value, min_v)
     local next_val = cur
 
     if action == "inc" then
@@ -386,7 +397,7 @@ function M.interact(notebook_path, widget_info, action, vcol)
       return nil, nil
     end
 
-    next_val = round_step(next_val, min_v, max_v, step, is_float)
+    next_val = finite_num(round_step(next_val, min_v, max_v, step, is_float), cur)
     if next_val == cur then
       return nil, nil
     end

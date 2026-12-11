@@ -68,6 +68,23 @@ function M.restart()
   return true, nil
 end
 
+local function ensure_server_running()
+  if server.running then
+    return true, nil
+  end
+  local opts = buffer.opts or {}
+  if opts.auto_start == "on_command" then
+    local started = server.start(opts)
+    if started then
+      return true, nil
+    end
+    return false, "pyo: failed to auto-start Jupyter server"
+  end
+  local msg = "pyo: Jupyter server not started — run :Jstart first"
+  vim.notify(msg, vim.log.levels.ERROR)
+  return false, msg
+end
+
 --- Run a single code cell or range (e.g. "1", "1-3", "3-1") on target .ipynb.
 --- Resolves unexecuted/edited prerequisite cells unless opts.bang or explicit reverse range.
 ---@param arg string
@@ -82,10 +99,9 @@ function M.run_range(arg, opts)
   end
   local state = state_or_err
 
-  if not server.running then
-    local msg = "pyo: Jupyter server not started — run :Jstart first"
-    vim.notify(msg, vim.log.levels.ERROR)
-    return false, msg
+  local srv_ok, srv_err = ensure_server_running()
+  if not srv_ok then
+    return false, srv_err
   end
 
   buffer.sync_from_plaintext(bufnr)
@@ -128,10 +144,9 @@ function M.run_all()
   end
   local state = state_or_err
 
-  if not server.running then
-    local msg = "pyo: Jupyter server not started — run :Jstart first"
-    vim.notify(msg, vim.log.levels.ERROR)
-    return false, msg
+  local srv_ok, srv_err = ensure_server_running()
+  if not srv_ok then
+    return false, srv_err
   end
 
   buffer.sync_from_plaintext(bufnr)
@@ -280,6 +295,98 @@ function M.select_font(args_str, on_done)
   return true, nil
 end
 
+--- Handle :Jinstall [packages... | -<requirements.txt>] or bare :Jinstall[!].
+---@param fargs_or_str string[]|string|nil
+---@param opts? table { bang?: boolean }
+---@return boolean, string|nil
+function M.install_args(fargs_or_str, opts)
+  opts = opts or {}
+  local args
+  if type(fargs_or_str) == "table" then
+    args = fargs_or_str
+  elseif type(fargs_or_str) == "string" then
+    args = vim.split(vim.trim(fargs_or_str), "%s+", { trimempty = true })
+  else
+    args = {}
+  end
+
+  if #args == 0 or (#args == 1 and args[1] == "--sync") then
+    local install = require("pyo.install")
+    return install.install(vim.tbl_extend("force", buffer.opts or {}, {
+      force = opts.bang == true,
+      sync = (args[1] == "--sync"),
+    }))
+  end
+
+  local ok_nb, nb_state = buffer.get_target_notebook()
+  local target_nb = (ok_nb and type(nb_state) == "table") and nb_state or nil
+  local base_dir = (target_nb and target_nb.filepath)
+    and vim.fn.fnamemodify(target_nb.filepath, ":p:h")
+    or vim.fn.getcwd()
+  local uv = vim.uv or vim.loop
+
+  local function resolve_req_file(raw_req)
+    local expanded = vim.fn.expand(raw_req)
+    local is_abs = expanded:sub(1, 1) == "/" or expanded:match("^%a:[/\\]") ~= nil
+    local abs_req = vim.fn.fnamemodify(is_abs and expanded or (base_dir .. "/" .. expanded), ":p")
+    local st_fs = (uv and uv.fs_stat) and uv.fs_stat(abs_req) or nil
+    if not st_fs or st_fs.type == "directory" then
+      local msg = "pyo: requirements file not found: " .. abs_req
+      vim.notify(msg, vim.log.levels.ERROR)
+      return nil, msg
+    end
+    return abs_req, nil
+  end
+
+  local packages = {}
+  local req_files = {}
+  local i = 1
+  while i <= #args do
+    local tok = tostring(args[i] or "")
+    if tok == "--sync" or tok:sub(1, 2) == "--" then
+      local msg = "pyo: unknown :Jinstall option: " .. tok
+      vim.notify(msg, vim.log.levels.ERROR)
+      return false, msg
+    elseif tok == "-" or tok == "-r" then
+      local raw_req = (tok == "-r") and args[i + 1] or nil
+      if tok == "-r" and raw_req and raw_req ~= "" then
+        i = i + 1
+      else
+        local msg = "pyo: :Jinstall expected a requirements file path after '" .. tok .. "'"
+        vim.notify(msg, vim.log.levels.ERROR)
+        return false, msg
+      end
+      local abs_req, rerr = resolve_req_file(raw_req)
+      if not abs_req then
+        return false, rerr
+      end
+      table.insert(req_files, abs_req)
+    elseif tok:sub(1, 1) == "-" then
+      local abs_req, rerr = resolve_req_file(tok:sub(2))
+      if not abs_req then
+        return false, rerr
+      end
+      table.insert(req_files, abs_req)
+    elseif tok ~= "" then
+      table.insert(packages, tok)
+    end
+    i = i + 1
+  end
+
+  local srv_ok, srv_err = ensure_server_running()
+  if not srv_ok then
+    return false, srv_err
+  end
+
+  local target_path = (target_nb and target_nb.filepath) or vim.fn.getcwd()
+  local ok, err = server.install_packages(target_path, packages, req_files)
+  if not ok then
+    vim.notify(err, vim.log.levels.ERROR)
+    return false, err
+  end
+  return true, nil
+end
+
 function M.register()
   vim.api.nvim_create_user_command("Jstart", function()
     M.start(buffer.opts)
@@ -328,13 +435,11 @@ function M.register()
   })
 
   vim.api.nvim_create_user_command("Jinstall", function(cmd_opts)
-    local install = require("pyo.install")
-    local sync = vim.trim(cmd_opts.args or "") == "--sync"
-    install.install(vim.tbl_extend("force", buffer.opts or {}, { force = cmd_opts.bang, sync = sync }))
+    M.install_args(cmd_opts.fargs, { bang = cmd_opts.bang })
   end, {
     bang = true,
-    nargs = "?",
-    desc = "Install or update pyo-venv Python dependencies (:Jinstall! recreates venv; optional --sync)",
+    nargs = "*",
+    desc = "Bootstrap pyo-venv (:Jinstall[!]) or install packages/files into session venv (:Jinstall scipy -pyoreqs.txt)",
   })
 end
 

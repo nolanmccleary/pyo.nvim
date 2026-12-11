@@ -1293,6 +1293,7 @@ assert_true(not ok_nan, ":Jsl nan must be rejected")
 assert_eq(require("pyo.buffer").get_latex_scale(), cur_scale_before, ":Jsl nan must not poison default scale")
 
 -- 13. Fuzz-discovered defensive regressions:
+;(function()
 -- 13a. serialize_ipynb accepts cell.source passed as string[] table
 local list_src_raw = notebook.serialize_ipynb({
   nbformat = 4,
@@ -1328,13 +1329,111 @@ w_nl.handle_comm_open(tmp_dir .. "/w2.ipynb", "wlbl", "jupyter.widget", {
 w_nl.handle_comm_open(tmp_dir .. "/w2.ipynb", "wnan", "jupyter.widget", {
   _model_name = "FloatSliderModel", description = "bad\0\r", min = 0 / 0, max = 1 / 0, step = 0 / 0, value = 0 / 0,
 })
+w_nl.handle_comm_open(tmp_dir .. "/w2.ipynb", "wsci_lo", "jupyter.widget", {
+  _model_name = "FloatSliderModel", description = "Cavity", min = 1e-7, max = 1e-5, step = 1e-7, value = 1e-6,
+})
+w_nl.handle_comm_open(tmp_dir .. "/w2.ipynb", "wsci_hi", "jupyter.widget", {
+  _model_name = "FloatSliderModel", description = "Carrier", min = 1e13, max = 1e15, step = 1e12, value = 1e14,
+})
 local w2ctx = { lines = {}, hl_ops = {}, widget_lines = {}, max_width = 70 }
 w_nl.render_widget(tmp_dir .. "/w2.ipynb", "wlbl", w2ctx)
 w_nl.render_widget(tmp_dir .. "/w2.ipynb", "wnan", w2ctx)
+w_nl.render_widget(tmp_dir .. "/w2.ipynb", "wsci_lo", w2ctx)
+w_nl.render_widget(tmp_dir .. "/w2.ipynb", "wsci_hi", w2ctx)
 for _, l in ipairs(w2ctx.lines) do
   assert_true(l:find("[\r\n%z]") == nil, "Widget lines must not contain CR, LF, or NUL")
 end
+for _, op in ipairs(w2ctx.hl_ops) do
+  assert_true(op.line >= 0 and op.line < #w2ctx.lines, "Widget hl_op line in bounds")
+  assert_true(op.col >= 0 and op.end_col >= op.col and op.end_col <= #w2ctx.lines[op.line + 1], "Widget hl_op cols in bounds")
+end
+assert_true(w2ctx.lines[4]:find("1e%-06", 1) ~= nil, "1e-6 float slider must format in scientific notation, not 0.0")
+assert_true(w2ctx.lines[5]:find("1e%+14", 1) ~= nil, "1e14 float slider must format in compact scientific notation")
+for _, info in pairs(w2ctx.widget_lines) do
+  local _, payload = w_nl.interact(tmp_dir .. "/w2.ipynb", info, "inc")
+  if type(payload) == "table" and type(payload.value) == "number" then
+    assert_true(payload.value == payload.value and math.abs(payload.value) ~= math.huge, "interact value must stay finite")
+  end
+end
 w_nl.clear_all()
+
+-- 13e. Malformed code fence lang in markdown must not trigger E79 wildcard errors
+local wild_ctx = { lines = {}, hl_ops = {}, link_lines = {}, link_spans = {}, anchors = {}, width = 60 }
+markdown.render({ "```*{[bad", "x = 1", "```" }, wild_ctx)
+assert_true(#wild_ctx.lines > 0)
+end)()
+
+-- 14. Hermetic :Jinstall args parsing & auto_start ("manual" | "on_command" | "on_open")
+;(function()
+  local cmd_mod = require("pyo.commands")
+  local srv_mod = require("pyo.server")
+  local buf_mod = require("pyo.buffer")
+
+  local orig_opts = vim.deepcopy(buf_mod.opts)
+  local orig_start = srv_mod.start
+  local orig_install = srv_mod.install_packages
+  local start_calls = 0
+  local install_calls = {}
+
+  srv_mod.start = function()
+    start_calls = start_calls + 1
+    srv_mod.running = true
+    return true
+  end
+  srv_mod.install_packages = function(target_path, pkgs, rfiles)
+    table.insert(install_calls, { target = target_path, pkgs = pkgs, rfiles = rfiles })
+    return true, nil
+  end
+  srv_mod.running = false
+
+  -- manual mode: :Jinstall scipy fails
+  buf_mod.opts = vim.tbl_deep_extend("force", vim.deepcopy(orig_opts), { auto_start = "manual" })
+  local ok_man, err_man = cmd_mod.install_args({ "scipy" })
+  assert_true(not ok_man and err_man:find("not started", 1, true) ~= nil, ":Jinstall pkg must fail when stopped in manual mode")
+
+  -- invalid '-' flags fail loudly even before checking server state
+  local ok_dash, _ = cmd_mod.install_args({ "-" })
+  assert_true(not ok_dash, "Bare '-' must fail")
+  local ok_flag, _ = cmd_mod.install_args({ "--unknown" })
+  assert_true(not ok_flag, "Unknown '--flag' must fail")
+  local ok_miss, _ = cmd_mod.install_args({ "-" .. tmp_dir .. "/no_such_reqs.txt" })
+  assert_true(not ok_miss, "Missing -<file.txt> must fail")
+
+  -- on_command auto-start + mixed -<file> + package args
+  local req_txt = tmp_dir .. "/my_reqs.txt"
+  write_text(req_txt, "numpy\n")
+  local auto_nb = tmp_dir .. "/auto_test.ipynb"
+  write_text(auto_nb, '{"cells":[{"cell_type":"code","id":"a1","metadata":{},"execution_count":null,"outputs":[],"source":["x = 1"]}],"metadata":{},"nbformat":4,"nbformat_minor":5}\n')
+  vim.cmd("edit " .. vim.fn.fnameescape(auto_nb))
+  local auto_buf = vim.api.nvim_get_current_buf()
+
+  buf_mod.opts = vim.tbl_deep_extend("force", vim.deepcopy(orig_opts), { auto_start = "on_command" })
+  srv_mod.running = false
+  local ok_ac, err_ac = cmd_mod.install_args({ "-my_reqs.txt", "scipy", "matplotlib" })
+  assert_true(ok_ac, "Expected on_command auto-start + install_packages to succeed: " .. tostring(err_ac))
+  assert_eq(start_calls, 1, "on_command must auto-start stopped server")
+  assert_eq(#install_calls, 1)
+  assert_eq(#install_calls[1].rfiles, 1)
+  local uv_rt = vim.uv or vim.loop
+  assert_eq(uv_rt.fs_realpath(install_calls[1].rfiles[1]), uv_rt.fs_realpath(req_txt))
+  assert_eq(#install_calls[1].pkgs, 2)
+  assert_eq(install_calls[1].pkgs[1], "scipy")
+
+  -- on_open auto-start triggers when reading an .ipynb file
+  vim.api.nvim_buf_delete(auto_buf, { force = true })
+  srv_mod.running = false
+  buf_mod.opts = vim.tbl_deep_extend("force", vim.deepcopy(orig_opts), { auto_start = "on_open" })
+  vim.cmd("edit " .. vim.fn.fnameescape(auto_nb))
+  local auto_buf2 = vim.api.nvim_get_current_buf()
+  assert_eq(start_calls, 2, "on_open must auto-start server when opening .ipynb")
+  vim.api.nvim_buf_delete(auto_buf2, { force = true })
+
+  -- Restore originals cleanly
+  srv_mod.running = false
+  srv_mod.start = orig_start
+  srv_mod.install_packages = orig_install
+  buf_mod.opts = orig_opts
+end)()
 
 driver.stop()
 vim.fn.delete(tmp_dir, "rf")

@@ -5,7 +5,8 @@ Speaks newline-delimited JSON (NDJSON) over stdin/stdout so its lifetime is
 bound 1:1 to the parent Neovim process. Manages one Jupyter kernel per .ipynb
 file path via jupyter_client.MultiKernelManager, with:
   - automatic repo-root (+ src/) PYTHONPATH injection
-  - strictly ephemeral per-session requirements.txt virtualenvs
+  - hermetically sealed ephemeral per-session virtualenvs
+  - configurable repo requirements file (default: pyoreqs.txt) & live :Jinstall
   - Python AST dependency analysis across cells
 """
 
@@ -32,7 +33,6 @@ import uuid
 import warnings
 
 from jupyter_client import KernelManager, MultiKernelManager
-from jupyter_client.kernelspec import KernelSpecManager
 
 
 _STDOUT_LOCK = threading.Lock()
@@ -168,23 +168,6 @@ def build_kernel_env(notebook_path: str, repo_root: str) -> dict[str, str]:
     return env
 
 
-def _has_ipykernel(python_bin: str) -> bool:
-    """Return True if python_bin exists and can import ipykernel."""
-    if not (os.path.isfile(python_bin) and os.access(python_bin, os.X_OK)):
-        return False
-    try:
-        res = subprocess.run(
-            [python_bin, "-c", "import ipykernel"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=5,
-            check=False,
-        )
-        return res.returncode == 0
-    except Exception:
-        return False
-
-
 def _venv_python(venv_dir: str) -> str:
     """Return the Python interpreter path inside a virtualenv directory (POSIX or Windows)."""
     if os.name == "nt":
@@ -214,41 +197,6 @@ def _find_uv(uv_override: str | None = None) -> str | None:
         if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
             return cand
     return None
-
-
-def resolve_kernel_python(
-    notebook_path: str, kernelspec_name: str | None
-) -> tuple[str | None, str | None, str]:
-    """Resolve fallback kernel Python when no ephemeral requirements.txt venv is used.
-
-    Priority:
-      1. Nearest ancestor .venv or venv Python with ipykernel.
-      2. Installed Jupyter kernelspec matching kernelspec_name.
-      3. Fallback to sys.executable (pyo-venv's Python).
-    """
-    cur = os.path.dirname(os.path.abspath(notebook_path))
-    for _ in range(64):
-        for env_name in (".venv", "venv"):
-            candidate = _venv_python(os.path.join(cur, env_name))
-            if _has_ipykernel(candidate):
-                return (None, candidate, candidate)
-        if os.path.exists(os.path.join(cur, ".git")):
-            break
-        parent = os.path.dirname(cur)
-        if parent == cur:
-            break
-        cur = parent
-
-    if kernelspec_name:
-        try:
-            ksm = KernelSpecManager()
-            specs = ksm.find_kernel_specs()
-            if kernelspec_name in specs:
-                return (kernelspec_name, None, f"kernelspec:{kernelspec_name}")
-        except Exception:
-            pass
-
-    return (None, sys.executable, sys.executable)
 
 
 # ── Python AST cell dependency analyzer ──────────────────────────────────────
@@ -831,8 +779,10 @@ class NotebookKernelSession:
         kernel_id: str,
         km: PyoKernelManager,
         client: t.Any,
+        repo_root: str = "",
     ) -> None:
         self.notebook_path = notebook_path
+        self.repo_root = repo_root
         self.kernel_id = kernel_id
         self.km = km
         self.client = client
@@ -858,6 +808,49 @@ class NotebookKernelSession:
             daemon=True,
         )
         self.iopub_thread.start()
+
+    def invalidate_import_caches(self) -> None:
+        """Refresh Python's import caches in the live kernel after installing packages."""
+        with self.batch_lock:
+            with self.exec_lock:
+                if (
+                    self.stop_event.is_set()
+                    or self.restarting_event.is_set()
+                    or _SHUTTING_DOWN.is_set()
+                    or not self.km.is_alive()
+                ):
+                    return
+                with self.shell_lock:
+                    if self.stop_event.is_set() or self.restarting_event.is_set():
+                        return
+                    try:
+                        msg_id = self.client.execute(
+                            "import importlib; importlib.invalidate_caches()",
+                            silent=True,
+                            store_history=False,
+                        )
+                    except Exception:
+                        return
+                deadline = time.monotonic() + 3.0
+                while (
+                    time.monotonic() < deadline
+                    and not _SHUTTING_DOWN.is_set()
+                    and not self.restarting_event.is_set()
+                    and not self.stop_event.is_set()
+                ):
+                    with self.shell_lock:
+                        try:
+                            reply = self.client.get_shell_msg(timeout=0.05)
+                        except queue.Empty:
+                            reply = None
+                        except Exception:
+                            break
+                    if reply is None:
+                        if not self.km.is_alive():
+                            break
+                        continue
+                    if (reply.get("parent_header") or {}).get("msg_id") == msg_id:
+                        break
 
     def _emit_output_comm_update(self, ocid: str) -> None:
         emit(
@@ -1272,9 +1265,16 @@ def reap_stale_sessions(tmp_root: str) -> None:
 class PyoServer:
     """Multi-notebook kernel manager controlled via JSON requests."""
 
-    def __init__(self) -> None:
+    def __init__(self, requirements_file: str | None = None) -> None:
+        _SHUTTING_DOWN.clear()
         os.makedirs(PYO_TMP_ROOT, exist_ok=True)
         reap_stale_sessions(PYO_TMP_ROOT)
+
+        if requirements_file is None:
+            env_req = os.environ.get("PYO_REQUIREMENTS_FILE")
+            self._requirements_file = "pyoreqs.txt" if env_req is None else env_req.strip()
+        else:
+            self._requirements_file = str(requirements_file).strip()
 
         self._session_dir = os.path.join(
             PYO_TMP_ROOT, f"session-{os.getpid()}-{uuid.uuid4().hex[:8]}"
@@ -1380,26 +1380,27 @@ class PyoServer:
         self,
         venv_dir: str,
         venv_py: str,
-        req_file: str,
+        req_file: str | None,
         repo_root: str,
         uv_bin: str | None,
     ) -> None:
         if uv_bin:
             rc1, out1, err1 = self._run_tracked(
-                [uv_bin, "venv", "--python", sys.executable, venv_dir],
+                [uv_bin, "venv", "--seed", "--python", sys.executable, venv_dir],
                 timeout=60,
                 cwd=repo_root,
             )
             if rc1 != 0:
                 raise RuntimeError(err1.strip() or out1.strip())
-            # Install -r requirements.txt alone first so --require-hashes files work cleanly.
-            rc2, out2, err2 = self._run_tracked(
-                [uv_bin, "pip", "install", "--python", venv_py, "-r", req_file],
-                timeout=600,
-                cwd=repo_root,
-            )
-            if rc2 != 0:
-                raise RuntimeError(err2.strip() or out2.strip())
+            if req_file:
+                # Install -r req_file alone first so --require-hashes files work cleanly.
+                rc2, out2, err2 = self._run_tracked(
+                    [uv_bin, "pip", "install", "--python", venv_py, "-r", req_file],
+                    timeout=600,
+                    cwd=repo_root,
+                )
+                if rc2 != 0:
+                    raise RuntimeError(err2.strip() or out2.strip())
             rc_chk, _, _ = self._run_tracked(
                 [venv_py, "-c", "import ipykernel"],
                 timeout=30,
@@ -1422,13 +1423,14 @@ class PyoServer:
         )
         if rc1 != 0:
             raise RuntimeError(err1.strip() or out1.strip())
-        rc2, out2, err2 = self._run_tracked(
-            [venv_py, "-m", "pip", "install", "-r", req_file],
-            timeout=600,
-            cwd=repo_root,
-        )
-        if rc2 != 0:
-            raise RuntimeError(err2.strip() or out2.strip())
+        if req_file:
+            rc2, out2, err2 = self._run_tracked(
+                [venv_py, "-m", "pip", "install", "-r", req_file],
+                timeout=600,
+                cwd=repo_root,
+            )
+            if rc2 != 0:
+                raise RuntimeError(err2.strip() or out2.strip())
         rc_chk, _, _ = self._run_tracked(
             [venv_py, "-c", "import ipykernel"],
             timeout=30,
@@ -1443,9 +1445,15 @@ class PyoServer:
             if rc3 != 0:
                 raise RuntimeError(err3.strip() or out3.strip())
 
-    def _ensure_ephemeral_venv(
-        self, repo_root: str, req_file: str, norm_nb: str
-    ) -> str | None:
+    def _ensure_session_venv(self, repo_root: str, norm_nb: str) -> str | None:
+        req_file = (
+            os.path.join(repo_root, self._requirements_file)
+            if self._requirements_file
+            else ""
+        )
+        has_req = bool(req_file and os.path.isfile(req_file))
+        req_arg = req_file if has_req else None
+
         with self._get_repo_lock(repo_root):
             with self._venv_lock:
                 cached = self._repo_venvs.get(repo_root)
@@ -1456,16 +1464,17 @@ class PyoServer:
                 return None
 
             venv_dir = tempfile.mkdtemp(prefix="venv-", dir=self._ephemeral_root)
-            emit(
-                {
-                    "event": "status_info",
-                    "notebook": norm_nb,
-                    "message": (
-                        f"pyo: installing {os.path.basename(req_file)} into "
-                        "ephemeral session venv..."
-                    ),
-                }
-            )
+            if has_req:
+                emit(
+                    {
+                        "event": "status_info",
+                        "notebook": norm_nb,
+                        "message": (
+                            f"pyo: installing {os.path.basename(req_file)} into "
+                            "ephemeral session venv..."
+                        ),
+                    }
+                )
 
             uv_bin = _find_uv()
             venv_py = _venv_python(venv_dir)
@@ -1473,15 +1482,15 @@ class PyoServer:
             try:
                 if uv_bin:
                     try:
-                        self._install_venv_deps(venv_dir, venv_py, req_file, repo_root, uv_bin)
+                        self._install_venv_deps(venv_dir, venv_py, req_arg, repo_root, uv_bin)
                     except Exception:
                         if _SHUTTING_DOWN.is_set() or self._in_shutdown:
                             raise
                         shutil.rmtree(venv_dir, ignore_errors=True)
                         os.makedirs(venv_dir, exist_ok=True)
-                        self._install_venv_deps(venv_dir, venv_py, req_file, repo_root, None)
+                        self._install_venv_deps(venv_dir, venv_py, req_arg, repo_root, None)
                 else:
-                    self._install_venv_deps(venv_dir, venv_py, req_file, repo_root, None)
+                    self._install_venv_deps(venv_dir, venv_py, req_arg, repo_root, None)
 
                 if _SHUTTING_DOWN.is_set():
                     shutil.rmtree(venv_dir, ignore_errors=True)
@@ -1503,18 +1512,109 @@ class PyoServer:
                 if not _SHUTTING_DOWN.is_set():
                     lines = [l for l in str(exc).splitlines() if l.strip()]
                     snippet = "; ".join(lines[-3:])[:240]
+                    label = (
+                        f"installing {os.path.basename(req_file)}"
+                        if has_req
+                        else "creating ephemeral session venv"
+                    )
                     emit(
                         {
                             "event": "server_warn",
                             "notebook": norm_nb,
                             "message": (
-                                f"pyo: failed installing requirements.txt ({snippet}); "
-                                "falling back to default kernel"
+                                f"pyo: failed {label} ({snippet}); "
+                                "falling back to pyo runtime kernel"
                             ),
                         }
                     )
                 shutil.rmtree(venv_dir, ignore_errors=True)
                 return None
+
+    def install_packages(
+        self,
+        target_path: str,
+        packages: list[str],
+        req_files: list[str],
+    ) -> tuple[bool, str]:
+        """Install pip packages and/or -r files into the active ephemeral session venv."""
+        clean_pkgs = [p.strip() for p in packages if isinstance(p, str) and p.strip()]
+        clean_reqs = [os.path.abspath(r.strip()) for r in req_files if isinstance(r, str) and r.strip()]
+        if not clean_pkgs and not clean_reqs:
+            return False, "pyo: no packages or requirements files specified for :Jinstall"
+
+        for rf in clean_reqs:
+            if not os.path.isfile(rf):
+                return False, f"pyo: requirements file not found: {rf}"
+
+        norm = os.path.abspath(target_path) if target_path else os.getcwd()
+        if os.path.isdir(norm):
+            repo_root = norm
+        else:
+            repo_root = find_repo_root(norm)
+
+        venv_py = self._ensure_session_venv(repo_root, norm)
+        if not venv_py:
+            return False, "pyo: failed to create hermetic ephemeral session venv"
+
+        desc_parts = [f"-r {os.path.basename(rf)}" for rf in clean_reqs] + clean_pkgs
+        emit(
+            {
+                "event": "status_info",
+                "notebook": norm,
+                "message": "pyo: installing " + " ".join(desc_parts) + " into session venv...",
+            }
+        )
+
+        uv_bin = _find_uv()
+        with self._get_repo_lock(repo_root):
+            cmds: list[list[str]] = []
+            for rf in clean_reqs:
+                cmds.append(["-r", rf])
+            if clean_pkgs:
+                cmds.append(list(clean_pkgs))
+
+            for args in cmds:
+                if _SHUTTING_DOWN.is_set() or self._in_shutdown:
+                    return False, "pyo: server is shutting down"
+                ok_uv = False
+                if uv_bin:
+                    rc_u, _o_u, err_u = self._run_tracked(
+                        [uv_bin, "pip", "install", "--python", venv_py, *args],
+                        timeout=600,
+                        cwd=repo_root,
+                    )
+                    if rc_u == 0:
+                        ok_uv = True
+                    else:
+                        # Fall back to pip only if pip exists in venv, otherwise report uv error
+                        rc_pip_chk, _, _ = self._run_tracked(
+                            [venv_py, "-m", "pip", "--version"],
+                            timeout=15,
+                            cwd=repo_root,
+                        )
+                        if rc_pip_chk != 0:
+                            tail = (err_u.strip().splitlines() or ["uv pip install failed"])[-1]
+                            return False, f"pyo: :Jinstall failed ({tail})"
+                if not ok_uv:
+                    rc_p, out_p, err_p = self._run_tracked(
+                        [venv_py, "-m", "pip", "install", *args],
+                        timeout=600,
+                        cwd=repo_root,
+                    )
+                    if rc_p != 0:
+                        lines = [l for l in (err_p or out_p).splitlines() if l.strip()]
+                        tail = lines[-1] if lines else "pip install failed"
+                        return False, f"pyo: :Jinstall failed ({tail})"
+
+        with self.session_lock:
+            live_sessions = [
+                s for s in self.sessions.values()
+                if s.repo_root == repo_root and s.km.is_alive()
+            ]
+        for s in live_sessions:
+            s.invalidate_import_caches()
+
+        return True, "pyo: installed " + " ".join(desc_parts) + " into ephemeral session venv"
 
     def ensure_session(
         self, notebook_path: str, kernelspec: str | None = None
@@ -1533,19 +1633,13 @@ class PyoServer:
                     self._safe_shutdown_kernel(existing.kernel_id)
 
             repo_root = find_repo_root(norm)
-            req_file = os.path.join(repo_root, "requirements.txt")
-            spec_name: str | None = None
-            py_override: str | None = None
-            desc: str = ""
-
-            if os.path.isfile(req_file):
-                eph_py = self._ensure_ephemeral_venv(repo_root, req_file, norm)
-                if eph_py:
-                    py_override = eph_py
-                    desc = f"ephemeral:{os.path.basename(repo_root) or 'repo'}"
-
-            if not py_override and not spec_name:
-                spec_name, py_override, desc = resolve_kernel_python(norm, kernelspec)
+            eph_py = self._ensure_session_venv(repo_root, norm)
+            if eph_py:
+                py_override = eph_py
+                desc = f"ephemeral:{os.path.basename(repo_root) or 'session'}"
+            else:
+                py_override = sys.executable
+                desc = sys.executable
 
             nb_dir = os.path.dirname(norm) or os.getcwd()
             env = build_kernel_env(norm, repo_root)
@@ -1556,12 +1650,7 @@ class PyoServer:
             with self._make_km_lock:
                 self._pending_python = py_override
                 try:
-                    if spec_name:
-                        kid = self.mkm.start_kernel(
-                            kernel_name=spec_name, cwd=nb_dir, env=env
-                        )
-                    else:
-                        kid = self.mkm.start_kernel(cwd=nb_dir, env=env)
+                    kid = self.mkm.start_kernel(cwd=nb_dir, env=env)
                 finally:
                     self._pending_python = None
 
@@ -1586,7 +1675,7 @@ class PyoServer:
                 self._safe_shutdown_kernel(kid)
                 raise RuntimeError("pyo server is shutting down")
 
-            sess = NotebookKernelSession(norm, kid, km, client)
+            sess = NotebookKernelSession(norm, kid, km, client, repo_root=repo_root)
             with self.session_lock:
                 if _SHUTTING_DOWN.is_set():
                     self.session_lock.release()
@@ -1639,7 +1728,9 @@ class PyoServer:
                         client.wait_for_ready(timeout=30)
                         if _SHUTTING_DOWN.is_set():
                             raise RuntimeError("pyo server is shutting down")
-                        new_sess = NotebookKernelSession(norm, sess.kernel_id, sess.km, client)
+                        new_sess = NotebookKernelSession(
+                            norm, sess.kernel_id, sess.km, client, repo_root=sess.repo_root
+                        )
                         with self.session_lock:
                             if _SHUTTING_DOWN.is_set():
                                 raise RuntimeError("pyo server is shutting down")
@@ -2058,6 +2149,70 @@ def main() -> int:
                         )
 
                 threading.Thread(target=_do_restart, daemon=True).start()
+            elif cmd == "install_packages":
+                nb = str(req.get("notebook") or "")
+                raw_pkgs = req.get("packages")
+                raw_reqs = req.get("req_files")
+                if raw_pkgs is None:
+                    raw_pkgs = []
+                if raw_reqs is None:
+                    raw_reqs = []
+                if not isinstance(raw_pkgs, list) or not isinstance(raw_reqs, list):
+                    emit(
+                        {
+                            "id": req_id,
+                            "event": "install_done",
+                            "notebook": os.path.abspath(nb) if nb else "",
+                            "ok": False,
+                            "error": "Invalid install payload: 'packages' and 'req_files' must be lists",
+                        }
+                    )
+                    continue
+                if any(not isinstance(p, str) for p in raw_pkgs) or any(
+                    not isinstance(r, str) for r in raw_reqs
+                ):
+                    emit(
+                        {
+                            "id": req_id,
+                            "event": "install_done",
+                            "notebook": os.path.abspath(nb) if nb else "",
+                            "ok": False,
+                            "error": "Invalid install payload: package entries must be strings",
+                        }
+                    )
+                    continue
+
+                def _do_install(
+                    target_path: str = nb,
+                    pkgs: list[str] = list(raw_pkgs),
+                    rfiles: list[str] = list(raw_reqs),
+                    rid: t.Any = req_id,
+                ) -> None:
+                    norm_target = os.path.abspath(target_path) if target_path else os.getcwd()
+                    try:
+                        ok, msg = _SERVER.install_packages(target_path, pkgs, rfiles)
+                        payload: dict[str, t.Any] = {
+                            "id": rid,
+                            "event": "install_done",
+                            "notebook": norm_target,
+                            "ok": ok,
+                            "message": msg,
+                        }
+                        if not ok:
+                            payload["error"] = msg
+                        emit(payload)
+                    except Exception as exc:
+                        emit(
+                            {
+                                "id": rid,
+                                "event": "install_done",
+                                "notebook": norm_target,
+                                "ok": False,
+                                "error": str(exc),
+                            }
+                        )
+
+                threading.Thread(target=_do_install, daemon=True).start()
             elif cmd == "comm_update":
                 sess = _SERVER.get_session(str(req.get("notebook") or ""))
                 if sess is not None:

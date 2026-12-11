@@ -968,6 +968,9 @@ function M.on_buf_read(bufnr, filepath)
     render_preview(bufnr, state, nil)
   end
   vim.api.nvim_exec_autocmds("BufReadPost", { buffer = bufnr, modeline = false })
+  if (M.opts or {}).auto_start == "on_open" and not server.running then
+    server.start(M.opts)
+  end
 end
 
 function M.on_buf_rename(bufnr, new_path)
@@ -1478,7 +1481,7 @@ function M.on_server_event(ev)
       vim.log.levels.INFO
     )
     return
-  elseif kind == "batch_done" or kind == "status_info" or kind == "server_warn" then
+  elseif kind == "batch_done" or kind == "status_info" or kind == "server_warn" or kind == "install_done" then
     return
   end
 

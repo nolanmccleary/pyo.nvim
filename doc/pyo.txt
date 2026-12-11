@@ -116,8 +116,12 @@ recreate the virtualenv from scratch.
                         name, or reset to the configured default font.
 
                                                                    *:Jinstall*
-:Jinstall[!]            Install or recreate Python dependencies in
+:Jinstall[!]            Install or recreate `pyo.nvim`'s plugin runtime in
                         `stdpath("data")/pyo-venv`.
+:Jinstall {pkg}...      Install pip packages into the active hermetic session
+                        virtualenv (`:Jstart` or `auto_start = "on_command"`).
+:Jinstall -{file.txt}   Install requirements from `<file.txt>` (`pip -r`) into
+                        the active hermetic session virtualenv.
 
 ==============================================================================
 5. PREVIEW KEYMAPS & HOT LINKS                                     *pyo-links*
@@ -150,6 +154,8 @@ Defaults passed to `require("pyo").setup(opts)`: >lua
   {
     python_path = nil,            -- explicit Python executable override
     uv_path = nil,                -- explicit uv binary override
+    auto_start = "manual",        -- "manual" | "on_open" | "on_command"
+    requirements_file = "pyoreqs.txt", -- repo-root auto-install (or false)
     cell_width = nil,             -- legacy alias for max_width
     max_width = nil,              -- nil = fit full window width
     max_image_rows = 22,          -- max terminal rows per figure
@@ -214,9 +220,14 @@ It expects the following standard interfaces:
   Multi-language clients stay directly on `.ipynb`. Multiple Python servers
   are ranked by `server_capabilities`, or configured via `opts.lsp.clients` /
   `opts.lsp.ignore_clients`.
-- Python Runtime & Kernels: checks `opts.python_path`, `stdpath("data")/pyo-venv`,
-  `$VIRTUAL_ENV`, `$CONDA_PREFIX`, and `python3`; kernels check repo `.venv` /
-  `venv`, `KernelSpecManager`, then the server Python.
+- Hermetic Session Virtualenvs: `pyo.nvim` never uses project `.venv` folders
+  or global kernelspecs. Kernels run inside ephemeral temp session venvs
+  (seeded with `ipykernel` + optional `opts.requirements_file`, default
+  `"pyoreqs.txt"`), updated live via `:Jinstall <pkg>` / `-<file.txt>`, and
+  wiped on `:Jstop`, exit, or `SIGHUP`. `opts.auto_start` accepts `"manual"`,
+  `"on_open"`, or `"on_command"`. Server/driver runtime checks
+  `opts.python_path`, `stdpath("data")/pyo-venv`, `$VIRTUAL_ENV`,
+  `$CONDA_PREFIX`, then `python3`.
 - Terminal, tmux & OS: detects `KITTY_*`/`GHOSTTY_*`/`WEZTERM_*`/`TERM*`,
   writes Kitty graphics to `/dev/tty`, checks `$TMUX` `allow-passthrough`
   (`~/.tmux.conf`: `set -gq allow-passthrough on`), checks `SSH_*`, and opens

@@ -134,6 +134,12 @@ local function handle_line(line)
     vim.notify(tostring(ev.message), vim.log.levels.WARN)
   elseif ev.event == "status_info" and ev.message then
     vim.notify(tostring(ev.message), vim.log.levels.INFO)
+  elseif ev.event == "install_done" then
+    if ev.ok and ev.message then
+      vim.notify(tostring(ev.message), vim.log.levels.INFO)
+    elseif not ev.ok then
+      vim.notify(tostring(ev.error or ev.message or "pyo: package install failed"), vim.log.levels.ERROR)
+    end
   end
 
   if event_handler then
@@ -239,8 +245,17 @@ function M.start(opts)
       end)
     end,
   }
+  local job_env = {}
   if opts and opts.uv_path and opts.uv_path ~= "" then
-    job_opts.env = { PYO_UV_PATH = opts.uv_path }
+    job_env.PYO_UV_PATH = opts.uv_path
+  end
+  if opts and (opts.requirements_file == false or opts.requirements_file == "") then
+    job_env.PYO_REQUIREMENTS_FILE = ""
+  elseif opts and type(opts.requirements_file) == "string" then
+    job_env.PYO_REQUIREMENTS_FILE = opts.requirements_file
+  end
+  if next(job_env) ~= nil then
+    job_opts.env = job_env
   end
   spawned_job = vim.fn.jobstart({ py, server_py }, job_opts)
 
@@ -293,6 +308,25 @@ function M.stop(opts)
     vim.notify("pyo: Jupyter server stopped", vim.log.levels.INFO)
   end
   return true
+end
+
+function M.install_packages(target_path, packages, req_files)
+  if not M.running then
+    return false, "pyo: Jupyter server not started — run :Jstart first"
+  end
+  next_req_id = next_req_id + 1
+  local norm = vim.fs.normalize(target_path or vim.fn.getcwd())
+  local ok = send_json({
+    id = next_req_id,
+    cmd = "install_packages",
+    notebook = norm,
+    packages = packages or {},
+    req_files = req_files or {},
+  })
+  if not ok then
+    return false, "pyo: failed to send install command to Jupyter server"
+  end
+  return true, nil
 end
 
 function M.execute_batch(_bufnr, filepath, targets, all_cells, opts)

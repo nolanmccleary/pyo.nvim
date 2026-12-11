@@ -756,11 +756,17 @@ def _extract_internal_size(tex: str) -> tuple[str, float]:
 
 _MATRIX_ENVS = frozenset({
     "bmatrix", "pmatrix", "vmatrix", "Bmatrix", "Vmatrix",
-    "matrix", "smallmatrix", "cases", "array",
+    "matrix", "smallmatrix", "cases", "dcases", "rcases", "array",
 })
 _TWO_ARG_CMDS = frozenset({r"\frac", r"\dfrac", r"\tfrac", r"\overset", r"\underset"})
-_OUTER_ALIGN_ENVS = frozenset({"aligned", "align", "align*", "eqnarray", "eqnarray*"})
-_OUTER_BLOCK_ENVS = _OUTER_ALIGN_ENVS | frozenset({"gathered", "gather", "gather*", "equation", "equation*"})
+_OUTER_ALIGN_ENVS = frozenset({
+    "aligned", "align", "align*", "eqnarray", "eqnarray*",
+    "split", "flalign", "flalign*", "alignat", "alignat*",
+})
+_OUTER_BLOCK_ENVS = _OUTER_ALIGN_ENVS | frozenset({
+    "gathered", "gather", "gather*", "equation", "equation*",
+    "multline", "multline*", "subequations",
+})
 
 _FONT_OR_ACCENT_CMDS = (
     "mathbf", "mathbb", "mathsf", "mathrm", "mathit", "mathcal", "mathtt", "mathfrak",
@@ -784,7 +790,7 @@ _STRIP_DELIM_SIZE_RE = re.compile(
     r"(?<!\\)((?:\\\\)*)\\(?:big|Big|bigg|Bigg)[lrm]?(?![A-Za-z])"
 )
 _SUP_SUB_CMD_RE = re.compile(r"([_^])\s*(\\[A-Za-z]+)")
-_ENV_TAG_RE = re.compile(r"(?<!\\)(?:\\\\)*\\(begin|end)\{([A-Za-z0-9*]+)\}")
+_ENV_TAG_RE = re.compile(r"(?<!\\)(?:\\\\)*\\(begin|end)\{([A-Za-z0-9_*:-]+)\}")
 _BOXED_RE = re.compile(r"(?<!\\)((?:\\\\)*)\\boxed\s*\{")
 _FRAC_CMD_RE = re.compile(r"(?<!\\)((?:\\\\)*)\\frac(?![A-Za-z])")
 _COMMENT_RE = re.compile(r"(?<!\\)((?:\\\\)*)%[^\r\n]*")
@@ -798,15 +804,57 @@ _TEX_ALIASES = {
     "Box": r"\blacksquare",
     "qed": r"\blacksquare",
     "implies": r"\Rightarrow",
+    "impliedby": r"\Leftarrow",
     "iff": r"\Leftrightarrow",
     "to": r"\rightarrow",
     "dots": r"\ldots",
     "le": r"\leq",
     "ge": r"\geq",
     "ne": r"\neq",
+    "coloneqq": r":=",
+    "eqqcolon": r"=:",
+    "lvert": r"|",
+    "rvert": r"|",
+    "lVert": r"\|",
+    "rVert": r"\|",
+    "cfrac": r"\frac",
+    "tbinom": r"\binom",
+    "dbinom": r"\binom",
+    "thickspace": r"\;",
+    "medspace": r"\:",
+    "thinspace": r"\,",
+    "negthinspace": r"\!",
+    "enskip": r"\quad",
+    "enspace": r"\quad",
+    "hphantom": r"\phantom",
+    "strut": r"",
+    "argmax": r"\mathrm{arg\,max}",
+    "argmin": r"\mathrm{arg\,min}",
+    "Var": r"\mathrm{Var}",
+    "Cov": r"\mathrm{Cov}",
+    "Tr": r"\mathrm{Tr}",
+    "tr": r"\mathrm{tr}",
+    "rank": r"\mathrm{rank}",
+    "diag": r"\mathrm{diag}",
+    "sign": r"\mathrm{sign}",
+    "sgn": r"\mathrm{sgn}",
+    "sinc": r"\mathrm{sinc}",
+    "sech": r"\mathrm{sech}",
+    "csch": r"\mathrm{csch}",
+    "erf": r"\mathrm{erf}",
+    "erfc": r"\mathrm{erfc}",
+    "arcsec": r"\mathrm{arcsec}",
+    "arccsc": r"\mathrm{arccsc}",
+    "arccot": r"\mathrm{arccot}",
+    "supp": r"\mathrm{supp}",
+    "span": r"\mathrm{span}",
+    "bmod": r"\mathrm{mod}",
 }
 _TEX_ALIAS_RE = re.compile(
     r"(?<!\\)((?:\\\\)*)\\(" + "|".join(_TEX_ALIASES.keys()) + r")(?![A-Za-z])"
+)
+_TEX_LINEBREAK_RE = re.compile(
+    r"(?<!\\)((?:\\\\)*)\\(?:newline|linebreak|cr)(?![A-Za-z])"
 )
 
 
@@ -1075,6 +1123,134 @@ def _brace_sup_sub_cmds(s: str) -> str:
     return "".join(out)
 
 
+def _normalize_color_and_spacing_cmds(s: str) -> str:
+    """Normalize unsupported braced TeX formatting/spacing/decoration commands for mathtext."""
+    # \textcolor{color}{body} -> body, \color{color} -> ""
+    tc_pat = re.compile(r"(?<!\\)((?:\\\\)*)\\textcolor\s*\{")
+    out: list[str] = []
+    pos = 0
+    while True:
+        m = tc_pat.search(s, pos)
+        if not m:
+            out.append(s[pos:])
+            break
+        out.append(s[pos:m.start()] + m.group(1))
+        c_ext = _extract_braced(s, m.end() - 1)
+        if not c_ext:
+            out.append(s[m.start() + len(m.group(1)):m.end()])
+            pos = m.end()
+            continue
+        q = c_ext[1]
+        while q < len(s) and s[q].isspace():
+            q += 1
+        b_ext = _extract_braced(s, q) if q < len(s) and s[q] == "{" else None
+        if b_ext:
+            out.append(b_ext[0])
+            pos = b_ext[1]
+        else:
+            pos = c_ext[1]
+    s = "".join(out)
+
+    # Single-arg strip-entirely commands
+    for cmd, repl in (("color", ""), ("hspace", r"\quad"), ("vspace", "")):
+        pat = re.compile(r"(?<!\\)((?:\\\\)*)\\" + cmd + r"\s*\{")
+        out = []
+        pos = 0
+        while True:
+            m = pat.search(s, pos)
+            if not m:
+                out.append(s[pos:])
+                break
+            out.append(s[pos:m.start()] + m.group(1))
+            ext = _extract_braced(s, m.end() - 1)
+            if not ext:
+                out.append(s[m.start() + len(m.group(1)):m.end()])
+                pos = m.end()
+                continue
+            out.append(repl)
+            pos = ext[1]
+        s = "".join(out)
+
+    # Single-arg unwrap commands: keep inner body (wrapped in {...})
+    unwrap_pat = re.compile(
+        r"(?<!\\)((?:\\\\)*)\\(?:underbrace|overbrace|cancel|smash|mathclap|vphantom)\s*\{"
+    )
+    for _ in range(3):
+        out = []
+        pos = 0
+        changed = False
+        while True:
+            m = unwrap_pat.search(s, pos)
+            if not m:
+                out.append(s[pos:])
+                break
+            out.append(s[pos:m.start()] + m.group(1))
+            ext = _extract_braced(s, m.end() - 1)
+            if not ext:
+                out.append(s[m.start() + len(m.group(1)):m.end()])
+                pos = m.end()
+                continue
+            out.append("{" + ext[0] + "}")
+            pos = ext[1]
+            changed = True
+        s = "".join(out)
+        if not changed:
+            break
+
+    # \pmod{n} -> (\mathrm{mod}\,n)
+    pmod_pat = re.compile(r"(?<!\\)((?:\\\\)*)\\pmod\s*\{")
+    out = []
+    pos = 0
+    while True:
+        m = pmod_pat.search(s, pos)
+        if not m:
+            out.append(s[pos:])
+            break
+        out.append(s[pos:m.start()] + m.group(1))
+        ext = _extract_braced(s, m.end() - 1)
+        if not ext:
+            out.append(s[m.start() + len(m.group(1)):m.end()])
+            pos = m.end()
+            continue
+        out.append(rf"(\mathrm{{mod}}\,{ext[0]})")
+        pos = ext[1]
+    s = "".join(out)
+
+    # \xrightarrow[sub]{sup} -> \overset{sup}{\longrightarrow}, same for \xleftarrow
+    xarr_pat = re.compile(r"(?<!\\)((?:\\\\)*)\\x(right|left)arrow(?![A-Za-z])")
+    out = []
+    pos = 0
+    while True:
+        m = xarr_pat.search(s, pos)
+        if not m:
+            out.append(s[pos:])
+            break
+        out.append(s[pos:m.start()] + m.group(1))
+        q = m.end()
+        while q < len(s) and s[q].isspace():
+            q += 1
+        sub_txt = None
+        if q < len(s) and s[q] == "[":
+            b_sub = _extract_bracketed(s, q)
+            if b_sub:
+                sub_txt = b_sub[0]
+                q = b_sub[1]
+                while q < len(s) and s[q].isspace():
+                    q += 1
+        sup_ext = _extract_braced(s, q) if q < len(s) and s[q] == "{" else None
+        base_arrow = r"\longrightarrow" if m.group(2) == "right" else r"\longleftarrow"
+        if sup_ext:
+            node = rf"\overset{{{sup_ext[0]}}}{{{base_arrow}}}"
+            if sub_txt:
+                node = rf"\underset{{{sub_txt}}}{{{node}}}"
+            out.append(node)
+            pos = sup_ext[1]
+        else:
+            out.append(base_arrow)
+            pos = m.end()
+    return "".join(out)
+
+
 def _normalize_tex(tex: str) -> str:
     """Normalize standard LaTeX/MathJax math into matplotlib.mathtext-compatible syntax."""
     s = tex.strip()
@@ -1082,13 +1258,38 @@ def _normalize_tex(tex: str) -> str:
         s = s[2:-2].strip()
     elif s.startswith("$") and s.endswith("$") and len(s) >= 2:
         s = s[1:-1].strip()
+    elif s.startswith(r"\[") and s.endswith(r"\]") and len(s) >= 4:
+        s = s[2:-2].strip()
+    elif s.startswith(r"\(") and s.endswith(r"\)") and len(s) >= 4:
+        s = s[2:-2].strip()
 
     # Strip unescaped LaTeX % comments before collapsing newlines
     s = _COMMENT_RE.sub(r"\1", s)
+    s = _TEX_LINEBREAK_RE.sub(lambda m: m.group(1) + r"\\", s)
+    s = _normalize_color_and_spacing_cmds(s)
 
-    # Text-mode wrappers & label/tag removal
+    # Text-mode wrappers & label/tag/ref removal
     for strip_cmd in ("label", "tag"):
         s = _replace_cmd_with_text_arg(s, strip_cmd, strip_cmd=True)
+    for ref_cmd, fmt in (("eqref", lambda x: f"({x})"), ("ref", lambda x: x)):
+        pat = re.compile(r"(?<!\\)((?:\\\\)*)\\" + ref_cmd + r"\s*\{")
+        out_r: list[str] = []
+        pos_r = 0
+        while True:
+            mr = pat.search(s, pos_r)
+            if not mr:
+                out_r.append(s[pos_r:])
+                break
+            out_r.append(s[pos_r:mr.start()] + mr.group(1))
+            ext_r = _extract_braced(s, mr.end() - 1)
+            if not ext_r:
+                out_r.append(s[mr.start() + len(mr.group(1)):mr.end()])
+                pos_r = mr.end()
+                continue
+            cleaned_ref = re.sub(r"\s+", r"\\ ", ext_r[0].strip()) or "?"
+            out_r.append(fmt(rf"\mathrm{{{cleaned_ref}}}"))
+            pos_r = ext_r[1]
+        s = "".join(out_r)
     for txt_cmd, target_cmd in (
         ("texttt", "mathtt"),
         ("textsf", "mathsf"),
@@ -1096,6 +1297,8 @@ def _normalize_tex(tex: str) -> str:
         ("textit", "mathit"),
         ("text", "mathrm"),
         ("textrm", "mathrm"),
+        ("intertext", "mathrm"),
+        ("shortintertext", "mathrm"),
         ("operatorname", "mathrm"),
         ("mbox", "mathrm"),
         ("hbox", "mathrm"),
@@ -1185,7 +1388,7 @@ def _draw_bracket(style: str, side: str, height_px: int, fg_rgb: tuple[int, int,
         w = max(4, int(round(5 * scale)))
     elif style in ("Vmatrix",):
         w = max(7, int(round(9 * scale)))
-    elif style in ("Bmatrix", "cases"):
+    elif style in ("Bmatrix", "cases", "dcases", "rcases"):
         w = max(8, int(round(10 * scale)))
     else:
         w = max(6, int(round(8 * scale)))
@@ -1235,7 +1438,7 @@ def _draw_bracket(style: str, side: str, height_px: int, fg_rgb: tuple[int, int,
         cx = W // 2
         draw.line([(cx - dx // 2, y0), (cx - dx // 2, y1)], fill=col, width=max(1, t_px - 1))
         draw.line([(cx + dx // 2, y0), (cx + dx // 2, y1)], fill=col, width=max(1, t_px - 1))
-    elif style in ("Bmatrix", "cases"):
+    elif style in ("Bmatrix", "cases", "dcases", "rcases"):
         mid_y = (y0 + y1) / 2.0
         half_h = max(4.0, (y1 - y0) / 2.0)
         x_tip = max(1, t_px) if side == "left" else min(W - 2, W - 1 - t_px)
@@ -1344,6 +1547,7 @@ def _render_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[
 
     def render_atom(expr: str, custom_fontsize: float | None = None) -> t.Any:
         expr_s = " ".join(expr.split())
+        expr_s = re.sub(r"(?<!\\)((?:\\\\)*)\\&", r"\1&", expr_s)
         if not expr_s:
             return None
         fig = Figure(figsize=(8.0, 2.0), dpi=dpi)
@@ -1411,7 +1615,7 @@ def _render_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[
             out.paste(sub_im, (sx, out.height - sub_im.height), sub_im)
         return out
 
-    def render_matrix(env_name: str, body: str, override_bracket: str | None = None) -> t.Any:
+    def render_matrix(env_name: str, body: str, override_bracket: str | None = None, depth: int = 0) -> t.Any:
         mat_body = body
         if env_name == "array":
             stripped = mat_body.lstrip()
@@ -1433,7 +1637,7 @@ def _render_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[
         for r in raw_rows:
             cols_raw = _split_top_level(r, "&")
             n_cols = max(n_cols, len(cols_raw))
-            row_imgs = [render_inline(c) for c in cols_raw]
+            row_imgs = [render_inline(c, depth + 1) for c in cols_raw]
             grid.append(row_imgs)
 
         col_widths = [0] * n_cols
@@ -1457,7 +1661,7 @@ def _render_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[
                 im = row_imgs[ci] if ci < len(row_imgs) else None
                 cw_c = col_widths[ci]
                 if im is not None:
-                    px = cx if env_name == "cases" else cx + (cw_c - im.width) // 2
+                    px = cx if env_name in ("cases", "dcases", "rcases") else cx + (cw_c - im.width) // 2
                     py = cy + (rh - im.height) // 2
                     inner_img.paste(im, (px, py), im)
                 cx += cw_c + col_gap
@@ -1468,10 +1672,10 @@ def _render_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[
         delim_gap = max(2, int(round(2 * scale)))
         style = override_bracket or env_name
         parts: list[t.Any] = []
-        if style not in ("matrix", "smallmatrix", "array"):
+        if style not in ("matrix", "smallmatrix", "array", "rcases"):
             parts.append(_draw_bracket(style, "left", delim_h, fg_rgb, scale))
         parts.append(inner_img)
-        if style not in ("matrix", "smallmatrix", "array", "cases"):
+        if style not in ("matrix", "smallmatrix", "array", "cases", "dcases"):
             parts.append(_draw_bracket(style, "right", delim_h, fg_rgb, scale))
         return _hstack_images(parts, delim_gap)
 
@@ -1484,7 +1688,9 @@ def _render_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[
         (r"\\left\s*\\\|\s*$", r"^\s*\\right\s*\\\|", "Vmatrix"),
     )
 
-    def render_inline(expr: str) -> t.Any:
+    def render_inline(expr: str, depth: int = 0) -> t.Any:
+        if depth > 16:
+            return render_atom(expr)
         s = expr.strip()
         if not s:
             return None
@@ -1570,7 +1776,7 @@ def _render_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[
                         parts.append(pre)
 
                 body = s[m.end():end_bounds[0]]
-                mat_img = render_matrix(env_name, body, override_bracket=override_bracket)
+                mat_img = render_matrix(env_name, body, override_bracket=override_bracket, depth=depth + 1)
                 if mat_img is not None:
                     if wrapper_accent:
                         mat_img = _apply_matrix_accent(mat_img, wrapper_accent)
@@ -1579,8 +1785,8 @@ def _render_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[
                     parts.append(mat_img)
                 pos = next_pos
             elif m and m.group(1) == "begin":
-                # Delegate inner non-matrix block env gracefully to render_tree (handles \\ and &)
-                end_bounds = _find_matching_end(s, m.end(), m.group(2))
+                env_name = m.group(2)
+                end_bounds = _find_matching_end(s, m.end(), env_name)
                 if not end_bounds:
                     tail = render_atom(s[pos:])
                     if tail is not None:
@@ -1591,7 +1797,10 @@ def _render_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[
                         pre = render_atom(s[pos:m.start()])
                         if pre is not None:
                             parts.append(pre)
-                    sub_img = render_tree(s[m.start():end_bounds[1]])
+                    if env_name in _OUTER_BLOCK_ENVS:
+                        sub_img = render_tree(s[m.start():end_bounds[1]], depth + 1)
+                    else:
+                        sub_img = render_tree(s[m.end():end_bounds[0]], depth + 1)
                     if sub_img is not None:
                         parts.append(sub_img)
                     pos = end_bounds[1]
@@ -1604,7 +1813,9 @@ def _render_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[
             return None
         return _hstack_images(parts, max(2, int(round(3 * scale))))
 
-    def render_tree(s: str) -> t.Any:
+    def render_tree(s: str, depth: int = 0) -> t.Any:
+        if depth > 16:
+            return render_atom(s)
         cur = s.strip()
         outer_aligned = False
         while True:
@@ -1614,6 +1825,10 @@ def _render_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[
                 if end_bounds and cur[end_bounds[1]:].strip() == "":
                     outer_aligned = outer_aligned or (m.group(2) in _OUTER_ALIGN_ENVS)
                     cur = cur[m.end():end_bounds[0]].strip()
+                    if m.group(2) in ("alignat", "alignat*") and cur.startswith("{"):
+                        col_ext = _extract_braced(cur, 0)
+                        if col_ext:
+                            cur = cur[col_ext[1]:].strip()
                     continue
             break
 
@@ -1634,7 +1849,7 @@ def _render_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[
             for r in raw_rows:
                 cols_raw = _split_top_level(r, "&")
                 n_cols = max(n_cols, len(cols_raw))
-                grid.append([render_inline(c) for c in cols_raw])
+                grid.append([render_inline(c, depth + 1) for c in cols_raw])
 
             col_widths = [0] * n_cols
             row_heights = [0] * len(grid)
@@ -1664,7 +1879,7 @@ def _render_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[
                 cy += rh + row_gap
             return out
 
-        row_imgs = [im for im in (render_inline(r) for r in raw_rows) if im is not None]
+        row_imgs = [im for im in (render_inline(r, depth + 1) for r in raw_rows) if im is not None]
         if not row_imgs:
             return None
         return _vstack_images(row_imgs, row_gap, align="center")
@@ -1732,6 +1947,8 @@ def _render_inline_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -
     raw_tex = str(block.get("tex", "") or "")
     cleaned_tex, _ = _extract_internal_size(raw_tex)
     norm_tex = _normalize_tex(cleaned_tex)
+    norm_tex = re.sub(r"(?<!\\)\\\\", r"\\;\\;", norm_tex)
+    norm_tex = re.sub(r"(?<!\\)((?:\\\\)*)\\&", r"\1&", norm_tex).strip()
     if not norm_tex:
         return {"key": key, "ok": False, "error": "empty inline math expression"}
 

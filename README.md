@@ -20,8 +20,8 @@ Here is an example:
 - **Native `.ipynb` Editing & Ephemeral Session Execution**:
   - Edits `.ipynb` files directly with zero shadow files (including a virtual `.py` LSP bridge so `pyright`, `pylsp`, or `ruff` work seamlessly without shadow files on disk); only code cells are numbered (`1..N`).
   - Plaintext `.ipynb` highlighting combines native Python highlighting in code cells with portable, colorscheme-aware Markdown and LaTeX (`$...$`, `$$...$$`, `\begin{...}`) highlighting in markdown cells.
-  - `:Jstart` spawns a session-bound kernel manager (`python/pyo_server.py`) that prepends `<repo_root>`, `<repo_root>/src`, and `<notebook_dir>` to `PYTHONPATH`.
-  - If `<repo_root>/requirements.txt` exists, creates a strictly ephemeral temporary virtualenv outside the repo for the session and removes it on `:Jstop`, `VimLeavePre`, `SIGHUP`, or Neovim exit.
+  - `:Jstart` spawns a hermetically sealed session-bound kernel manager (`python/pyo_server.py`) with a temporary ephemeral session virtualenv outside the repo (never touching project `.venv` folders), prepending `<repo_root>`, `<repo_root>/src`, and `<notebook_dir>` to `PYTHONPATH`.
+  - Automatically installs `<repo_root>/pyoreqs.txt` (configurable via `requirements_file`, or `false` to disable) into the ephemeral session venv, supports live `:Jinstall <pkg>` and `:Jinstall -<file.txt>` installs into the session venv, and removes all temporary venvs on `:Jstop`, `VimLeavePre`, `SIGHUP`, or Neovim exit.
   - `:Jr <N>` analyzes preceding cells via Python AST and auto-executes unexecuted/edited prerequisites (`:Jr! <N>` and reverse ranges like `:Jr 3-1` skip prerequisite resolution).
 - **VS Code-Style Live-Synced Preview (`:Jview` / `<Plug>(PyoToggleView)`)**:
   - Opens a window-scoped, read-only `nofile` preview buffer (`pyo://preview/...`) that updates in real time as you type in a side-by-side raw split and reflows automatically on `WinResized` / `VimResized`.
@@ -120,7 +120,9 @@ Run `:Jinstall!` to delete and recreate the virtualenv cleanly. If you already m
 | `:Jsl <size>` | Set session-wide LaTeX render scale (default bounds `0.5`–`3.0`) |
 | `:Jsl <index> <size>` | Override LaTeX scale for numbered LaTeX block `<index>` in the current file |
 | `:Jf [name\|reset]` | Open Telescope / fuzzy font picker, select by family name, or `reset` to default |
-| `:Jinstall[!]` | Install (or `!` recreate) Python dependencies into `stdpath("data")/pyo-venv` |
+| `:Jinstall[!]` | Bootstrap or recreate `pyo.nvim`'s own plugin runtime in `stdpath("data")/pyo-venv` |
+| `:Jinstall <pkg> [...]` | Install pip packages into the active hermetic ephemeral session venv |
+| `:Jinstall -<file.txt>` | Run `pip install -r <file.txt>` into the active hermetic ephemeral session venv (also accepts `-r <file.txt>`) |
 
 ## Preview Keymaps & Hot Links
 
@@ -144,6 +146,8 @@ All options with defaults:
 require("pyo").setup({
   python_path = nil,            -- explicit Python executable override
   uv_path = nil,                -- explicit uv binary override
+  auto_start = "manual",        -- "manual" | "on_open" | "on_command"
+  requirements_file = "pyoreqs.txt", -- repo-root file auto-installed in session venv (false to disable)
   cell_width = nil,             -- legacy alias for max_width
   max_width = nil,              -- nil = fill full window width
   max_image_rows = 22,          -- max terminal rows per rendered image
@@ -208,10 +212,12 @@ vim.lsp.enable("pyright")
   - When multiple Python servers attach (for example a typechecker + a linter), requests route by advertised `server_capabilities` rather than hardcoded client names (code actions match any supporting client; semantic queries prefer servers advertising more navigation/completion capabilities).
   - Override defaults per client name with `opts.lsp.clients = { ... }` (force-bridge) or `opts.lsp.ignore_clients = { ... }` (never bridge/detach).
 
-### 4. Python Runtime, Virtualenvs & Kernel Discovery
+### 4. Hermetic Session Virtualenvs, `auto_start` & Python Runtime
 - **Server & driver Python resolution order**: `opts.python_path` -> `stdpath("data")/pyo-venv` -> `$VIRTUAL_ENV` -> `$CONDA_PREFIX` -> `python3` on `$PATH`.
-- **Kernel resolution order per notebook**: walks up to `.git` looking for `.venv` or `venv` containing `ipykernel`, then falls back to Jupyter `KernelSpecManager` (`kernelspec` matching notebook metadata), then the server Python interpreter.
-- **Per-session ephemeral dependencies**: if `<repo_root>/requirements.txt` exists, `pyo.nvim` installs it into a temporary virtualenv under `tempfile` (using `opts.uv_path` / `uv` on `$PATH` if present, or `python -m venv` + `pip`) and deletes it automatically on `:Jstop`, `VimLeavePre`, or `SIGHUP`. Assumes `requirements.txt` is pip/uv-installable.
+- **Hermetic notebook kernels (zero folder `.venv` coupling)**: `pyo.nvim` never executes or modifies project `.venv`/`venv` folders or global Jupyter kernelspecs. Instead, `:Jstart` manages isolated ephemeral session virtualenvs (seeded with `ipykernel`) under the system temp directory and removes them cleanly on `:Jstop`, `VimLeavePre`, or `SIGHUP`.
+- **Repo dependencies (`requirements_file`)**: by default, `pyo.nvim` checks for `<repo_root>/pyoreqs.txt` (does **not** install `requirements.txt` automatically unless you set `requirements_file = "requirements.txt"` in `setup()`).
+- **Live session package installs**: `:Jinstall <pkg>` and `:Jinstall -<file.txt>` install directly into the active ephemeral session venv and invalidate Python's import caches in live kernels immediately. Bare `:Jinstall[!]` bootstraps/recreates `stdpath("data")/pyo-venv`.
+- **Server lifecycle (`auto_start`)**: `"manual"` (default; require `:Jstart`), `"on_open"` (auto-start on opening the first `.ipynb`), or `"on_command"` (auto-start on `:Jr`, `:Ja`, or `:Jinstall <pkg>`).
 
 ### 5. Terminal, `tmux`, SSH & OS Helpers
 - **Terminal graphics (`graphics = "auto"`)**: checks `KITTY_WINDOW_ID`, `KITTY_PID`, `GHOSTTY_RESOURCES_DIR`, `WEZTERM_PANE`, `TERM`, and `TERM_PROGRAM`, writing Kitty graphics escape sequences to `/dev/tty` (with `TIOCGWINSZ` pixel geometry probing).

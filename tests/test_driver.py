@@ -344,6 +344,47 @@ class DriverUnitTests(unittest.TestCase):
         self.assertIsNone(san["n"])
         json.dumps(san, allow_nan=False)
 
+        # Hall Pounder & extended TeX normalization / environment regressions
+        ext_math = [
+            r"J_0(\beta) \approx 1 - \frac{\beta^2}{4} \newline J_1(\beta) \approx \frac{\beta}{2}",
+            r"a = 1 \linebreak b = 2 \cr c = 3",
+            r"\[ E = mc^2 \]",
+            r"\argmax_x f(x) + \argmin_y g(y) + \Var(X) + \Tr(A)",
+            r"\begin{split} a &= 1 \\ b &= 2 \end{split}",
+            r"\begin{multline} a + b \\ + c \end{multline}",
+            r"\begin{flalign} a &= 1 \\ b &= 2 \end{flalign}",
+            r"\begin{alignat}{2} a &= 1 & c &= 2 \end{alignat}",
+            r"\begin{dcases} 1 & x > 0 \\ 0 & x \le 0 \end{dcases}",
+            r"\begin{rcases} a \\ b \end{rcases} = c",
+            r"\begin{unknown_env} a &= 1 \\ b &= 2 \end{unknown_env}",
+            r"\textcolor{blue}{x+1} + \color{red}{y} + \hspace{1em} + (a \pmod{n}) + A \xrightarrow[i]{f} B + \text{A \& B}",
+        ]
+        ext_blocks = [
+            {
+                "key": f"ext-d-{i}",
+                "kind": "math",
+                "tex": tex,
+                "max_cols": 80,
+                "scale": 1.0,
+                "base_factor": 1.46,
+                "mathtext_fontset": "cm",
+                "fg": "#e6e6e6",
+            }
+            for i, tex in enumerate(ext_math)
+        ] + [
+            {
+                "key": "ext-i-0",
+                "kind": "inline_math",
+                "tex": r"\argmax_\omega f(\omega) \newline + \text{A \& B}",
+                "max_cols": 80,
+                "mathtext_fontset": "cm",
+                "fg": "#e6e6e6",
+            }
+        ]
+        ext_res = drv._handle_render_blocks({"id": 23, "cell_w": 10.0, "cell_h": 20.0, "blocks": ext_blocks})
+        for item in ext_res["results"]:
+            self.assertTrue(item["ok"], item)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -327,6 +327,115 @@ class ServerUnitTests(unittest.TestCase):
         self.assertEqual(srv.analyze_cell_ast(deep), (set(), set(), set(), False))
         self.assertEqual(srv.analyze_cell_ast("x = '\x00'"), (set(), set(), set(), False))
 
+    def test_hermetic_session_venv_and_install_packages(self) -> None:
+        import zipfile
+
+        # 1. Default & env-configured requirements_file
+        old_req_env = os.environ.get("PYO_REQUIREMENTS_FILE")
+        try:
+            os.environ.pop("PYO_REQUIREMENTS_FILE", None)
+            s_def = srv.PyoServer()
+            self.assertEqual(s_def._requirements_file, "pyoreqs.txt")
+            s_def.shutdown_all()
+
+            os.environ["PYO_REQUIREMENTS_FILE"] = "requirements.txt"
+            s_cust = srv.PyoServer()
+            self.assertEqual(s_cust._requirements_file, "requirements.txt")
+            s_cust.shutdown_all()
+
+            os.environ["PYO_REQUIREMENTS_FILE"] = ""
+            s_off = srv.PyoServer()
+            self.assertEqual(s_off._requirements_file, "")
+            s_off.shutdown_all()
+        finally:
+            if old_req_env is None:
+                os.environ.pop("PYO_REQUIREMENTS_FILE", None)
+            else:
+                os.environ["PYO_REQUIREMENTS_FILE"] = old_req_env
+
+        if (
+            importlib.util.find_spec("jupyter_client") is None
+            or importlib.util.find_spec("ipykernel") is None
+        ):
+            self.skipTest("jupyter_client/ipykernel not installed")
+
+        def make_wheel(out_dir: str, pkg_name: str, value: int) -> str:
+            whl_path = os.path.join(out_dir, f"{pkg_name}-0.1.0-py3-none-any.whl")
+            dist_info = f"{pkg_name}-0.1.0.dist-info"
+            with zipfile.ZipFile(whl_path, "w") as zf:
+                zf.writestr(f"{pkg_name}/__init__.py", f"VALUE = {value}\n")
+                zf.writestr(f"{dist_info}/METADATA", f"Metadata-Version: 2.1\nName: {pkg_name}\nVersion: 0.1.0\n")
+                zf.writestr(
+                    f"{dist_info}/WHEEL",
+                    "Wheel-Version: 1.0\nGenerator: pyo-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+                )
+                zf.writestr(f"{dist_info}/RECORD", "")
+            return whl_path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = os.path.join(tmp, "repo")
+            os.makedirs(os.path.join(repo, ".git"), exist_ok=True)
+            # Broken folder .venv AND a requirements.txt (not pyoreqs.txt) must BOTH be ignored
+            os.makedirs(os.path.join(repo, ".venv", "bin"), exist_ok=True)
+            os.symlink("/nonexistent/python3.99", os.path.join(repo, ".venv", "bin", "python"))
+            with open(os.path.join(repo, "requirements.txt"), "w", encoding="utf-8") as f:
+                f.write("nonexistent_pkg_should_not_install==99.0.0\n")
+
+            nb_path = os.path.join(repo, "test.ipynb")
+            with open(nb_path, "w", encoding="utf-8") as f:
+                f.write('{"cells":[],"metadata":{},"nbformat":4,"nbformat_minor":5}\n')
+
+            wheels_dir = os.path.join(tmp, "wheels")
+            os.makedirs(wheels_dir, exist_ok=True)
+            whl1 = make_wheel(wheels_dir, "pyo_demo_pkg", 42)
+            whl2 = make_wheel(wheels_dir, "pyo_demo_pkg2", 84)
+            whl3 = make_wheel(wheels_dir, "pyo_demo_pyoreq", 123)
+            with open(os.path.join(repo, "pyoreqs.txt"), "w", encoding="utf-8") as f:
+                f.write(whl3 + "\n")
+
+            server = srv.PyoServer(requirements_file="pyoreqs.txt")
+            sdir = server._session_dir
+            try:
+                # 2. Invalid install requests fail cleanly
+                ok_empty, _ = server.install_packages(nb_path, [], [])
+                self.assertFalse(ok_empty)
+                ok_miss, err_miss = server.install_packages(nb_path, [], [os.path.join(tmp, "missing.txt")])
+                self.assertFalse(ok_miss)
+                self.assertIn("not found", err_miss)
+
+                # 3. Kernel starts inside hermetic ephemeral venv with pyoreqs.txt pre-installed
+                sess = server.ensure_session(nb_path)
+                self.assertEqual(
+                    sess.execute_cell(
+                        1, 1,
+                        "import os, sys, pyo_demo_pyoreq; assert pyo_demo_pyoreq.VALUE == 123\n"
+                        f"assert os.path.realpath(sys.prefix).startswith({os.path.realpath(server._ephemeral_root)!r})\n",
+                    ),
+                    "ok",
+                )
+
+                # 4. Live :Jinstall <pkg> + -<req_file> immediately available in running kernel
+                ok_p1, msg_p1 = server.install_packages(nb_path, [whl1], [])
+                self.assertTrue(ok_p1, msg_p1)
+
+                req_extra = os.path.join(tmp, "extra.txt")
+                with open(req_extra, "w", encoding="utf-8") as f:
+                    f.write(whl2 + "\n")
+                ok_p2, msg_p2 = server.install_packages(nb_path, [], [req_extra])
+                self.assertTrue(ok_p2, msg_p2)
+
+                self.assertEqual(
+                    sess.execute_cell(
+                        2, 2,
+                        "import pyo_demo_pkg, pyo_demo_pkg2\n"
+                        "assert pyo_demo_pkg.VALUE == 42 and pyo_demo_pkg2.VALUE == 84\n",
+                    ),
+                    "ok",
+                )
+            finally:
+                server.shutdown_all()
+            self.assertFalse(os.path.exists(sdir), "shutdown_all must wipe hermetic session venv")
+
 
 if __name__ == "__main__":
     unittest.main()

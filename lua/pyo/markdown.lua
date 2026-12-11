@@ -1245,7 +1245,7 @@ function M.render_code_box(code_src, lang, header_left, header_right, status_hl,
   local ts_lang = (raw_lang ~= "" and raw_lang ~= "text")
     and ((vim.treesitter.language.get_lang and vim.treesitter.language.get_lang(raw_lang)) or raw_lang)
     or ""
-  if src ~= "" and ts_lang ~= "" then
+  if src ~= "" and ts_lang:match("^[A-Za-z0-9_+%-]+$") ~= nil then
     local ok_p, parser = pcall(vim.treesitter.get_string_parser, src, ts_lang)
     local ok_q, query = pcall(vim.treesitter.query.get, ts_lang, "highlights")
     if ok_p and parser and ok_q and query then
