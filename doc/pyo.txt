@@ -43,7 +43,7 @@ Required:
 Python Packages (for stdpath("data")/pyo-venv or configured python_path):
 - `jupyter_client>=8.0`, `ipykernel>=6.20` (required for `:Jstart`/`:Jr`/`:Ja`)
 - `ipywidgets>=8.0` (optional; interactive notebook widgets)
-- `matplotlib>=3.7`, `Pillow>=10.0` (optional; scaled headings, Computer Modern
+- `matplotlib>=3.7`, `Pillow>=10.1` (optional; scaled headings, Computer Modern
   fonts, LaTeX math blocks, matrices, and non-PNG image conversion)
 
 Optional Tools & Plugins:
@@ -235,11 +235,11 @@ It expects the following standard interfaces:
   wiped on `:Jstop`, exit, or `SIGHUP`. `opts.auto_start` accepts `"manual"`,
   `"on_open"`, or `"on_command"`. Server/driver runtime checks
   `opts.python_path`, `stdpath("data")/pyo-venv`, `$VIRTUAL_ENV`,
-  `$CONDA_PREFIX`, then `python3`.
+  `$CONDA_PREFIX`, then `python3` / `python`.
 - Terminal, tmux & OS: detects `KITTY_*`/`GHOSTTY_*`/`WEZTERM_*`/`TERM*`,
   writes Kitty graphics to `/dev/tty`, checks `$TMUX` `allow-passthrough`
   (`~/.tmux.conf`: `set -gq allow-passthrough on`), checks `SSH_*`, and opens
-  external links via `vim.ui.open` (`open` / `xdg-open`).
+  external links via `vim.ui.open`.
 
 ==============================================================================
 9. HEALTH CHECK & KNOWN LIMITATIONS                               *pyo-health*

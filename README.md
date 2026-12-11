@@ -37,14 +37,14 @@ Here is an example:
 
 | Category | Dependency | Version | Required? | Purpose & Graceful Fallback |
 |---|---|---|---|---|
-| **Editor** | **Neovim** | `>= 0.10.0` (tested `0.11.5`) | **Required** | `vim.uv`, `vim.base64`, `vim.json`, `vim.ui.open`, `nvim_get_hl`, Treesitter string parser |
+| **Editor** | **Neovim** | `>= 0.10.0` (tested `0.11.5`) | **Required** | `vim.uv`, `vim.system`, `vim.base64`, `vim.json`, `vim.ui.open`, `vim.lsp.get_clients`, `nvim_get_hl`, Treesitter string parser |
 | **Runtime** | **Python** | `>= 3.10` | **Required** | Runs `pyo_server.py` (Jupyter server) and `pyo_driver.py` (typography & math driver) |
 | **Jupyter Execution** | `jupyter_client`, `ipykernel` | `>= 8.0`, `>= 6.20` | **Required for `:Jstart`/`:Jr`/`:Ja`** | Per-notebook Jupyter kernels over ZMQ (not needed if using `.md` preview only) |
 | **Widgets** | `ipywidgets` | `>= 8.0` | Optional | Interactive sliders/checkboxes/dropdowns inside rendered notebooks |
-| **Typography & Math** | `Pillow`, `matplotlib` | `>= 10.0`, `>= 3.7` | Optional (Recommended) | Scaled headings, bundled Computer Modern / STIX / DejaVu fonts, LaTeX math, non-PNG images; degrades to styled text |
+| **Typography & Math** | `Pillow`, `matplotlib` | `>= 10.1`, `>= 3.7` | Optional (Recommended) | Scaled headings, bundled Computer Modern / STIX / DejaVu fonts, LaTeX math (with `numpy`), non-PNG images; degrades to styled text |
 | **Terminal Graphics** | **Kitty** (`>= 0.28`), **Ghostty**, or **WezTerm** | Kitty Graphics + Unicode Placeholders (`U+10EEEE`) | Optional (Recommended) | Inline figures, headings, and LaTeX math; other terminals show styled text stubs |
 | **Multiplexer** | `tmux` | `>= 3.3a` (`allow-passthrough on`) | Optional | Inline graphics inside `tmux` |
-| **Fast Venvs** | `uv` | any recent | Optional | Fast `:Jinstall` and ephemeral `requirements.txt` installs; falls back to `python -m venv` + `pip` |
+| **Fast Venvs** | `uv` | any recent | Optional | Fast `:Jinstall` and ephemeral `requirements.txt` installs; falls back to `python -m venv` + `pip` (requires `python3-venv` on Debian/Ubuntu) |
 | **Font Picker UI** | `nvim-telescope/telescope.nvim` + `plenary.nvim` | any recent | Optional | Telescope `:Jf` picker with preview; falls back to built-in floating fuzzy picker |
 | **Syntax Highlighting** | `nvim-treesitter` (`python` parser, etc.) | any recent | Optional | Code-box syntax highlighting in rendered previews |
 | **Linux Fonts** | `fontconfig` (`fc-list`) | any | Optional (Linux/BSD) | Fast system font discovery for `:Jf` (falls back to directory scan) |
@@ -92,14 +92,14 @@ Plug "nolanmccleary/pyo.nvim", { ["do"] = ":Jinstall" }
 
 ### Bootstrapping Python Dependencies
 
-`:Jinstall` automatically creates `stdpath("data")/pyo-venv` (via `uv` if installed, or `python3 -m venv` + `pip`) and installs [`python/requirements.txt`](python/requirements.txt):
+`:Jinstall` automatically creates `stdpath("data")/pyo-venv` (via `uv` if installed, or `python3 -m venv` + `pip` — on Debian/Ubuntu without `uv`, install `python3-venv`) and installs [`python/requirements.txt`](python/requirements.txt):
 
 ```txt
 jupyter_client>=8.0
 ipykernel>=6.20
 ipywidgets>=8.0
 matplotlib>=3.7
-Pillow>=10.0
+Pillow>=10.1
 ```
 
 Run `:Jinstall!` to delete and recreate the virtualenv cleanly. If you already manage your own environment, point `opts.python_path` to it (or activate `$VIRTUAL_ENV` / `$CONDA_PREFIX`).
@@ -205,7 +205,7 @@ require("pyo").setup({
 ### 3. Python LSP Bridge Interface
 - `pyo.nvim` does **not** install, spawn, or hardcode any Python LSP server name.
 - For each open `.ipynb`, `pyo.nvim` maintains an unlisted in-memory buffer (`buftype = ""`, `buflisted = false`, virtual `.py` path next to the notebook, **never written to disk**) and sets `vim.bo[vbuf].filetype = "python"`.
-- **Expected user Neovim config (`init.lua` / `lsp/`)**: configure and enable your Python LSP(s) (e.g. `pyright`, `basedpyright`, `pylsp`, `ruff`, `jedi_language_server`) using Neovim's native `vim.lsp.config` / `vim.lsp.enable` (or `nvim-lspconfig`) so they attach on `FileType python` for buffers with `buftype == ""` without requiring the virtual `.py` file to exist on disk. Example (`~/.config/nvim/init.lua`):
+- **Expected user Neovim config (`init.lua` / `lsp/`)**: configure and enable your Python LSP(s) (e.g. `pyright`, `basedpyright`, `pylsp`, `ruff`, `jedi_language_server`) using Neovim `0.11+`'s native `vim.lsp.config` / `vim.lsp.enable` (or `nvim-lspconfig` on Neovim `0.10`) so they attach on `FileType python` for buffers with `buftype == ""` without requiring the virtual `.py` file to exist on disk. Example (`~/.config/nvim/init.lua`, Neovim `0.11+`):
 
 ```lua
 vim.lsp.config("pyright", {
@@ -223,7 +223,7 @@ vim.lsp.enable("pyright")
   - Override defaults per client name with `opts.lsp.clients = { ... }` (force-bridge) or `opts.lsp.ignore_clients = { ... }` (never bridge/detach).
 
 ### 4. Hermetic Session Virtualenvs, `auto_start` & Python Runtime
-- **Server & driver Python resolution order**: `opts.python_path` -> `stdpath("data")/pyo-venv` -> `$VIRTUAL_ENV` -> `$CONDA_PREFIX` -> `python3` on `$PATH`.
+- **Server & driver Python resolution order**: `opts.python_path` -> `stdpath("data")/pyo-venv` -> `$VIRTUAL_ENV` -> `$CONDA_PREFIX` -> `python3` -> `python` on `$PATH`.
 - **Hermetic notebook kernels (zero folder `.venv` coupling)**: `pyo.nvim` never executes or modifies project `.venv`/`venv` folders or global Jupyter kernelspecs. Instead, `:Jstart` manages isolated session virtualenvs (seeded with `ipykernel`) under the system temp directory (wiped on `:Jstop`/exit) or under `stdpath("cache")/pyo/` (`venv_cache.json` + `venvs/`) when `cache = true`. Use `:Jclear` to stop the server and clear the cached venv for the current repo root.
 - **Runtime `-auto` install (`:Ja -auto` / `:Jr -auto`)**: catches `ModuleNotFoundError` at runtime, maps common import names to PyPI distributions (e.g. `PIL` -> `Pillow`, `sklearn` -> `scikit-learn`), installs the package into the active session venv, invalidates import caches, and retries the cell.
 - **Repo dependencies (`requirements_file`)**: by default, `pyo.nvim` checks for `<repo_root>/pyoreqs.txt` (does **not** install `requirements.txt` automatically unless you set `requirements_file = "requirements.txt"` in `setup()`).
@@ -234,7 +234,7 @@ vim.lsp.enable("pyright")
 - **Terminal graphics (`graphics = "auto"`)**: checks `KITTY_WINDOW_ID`, `KITTY_PID`, `GHOSTTY_RESOURCES_DIR`, `WEZTERM_PANE`, `TERM`, and `TERM_PROGRAM`, writing Kitty graphics escape sequences to `/dev/tty` (with `TIOCGWINSZ` pixel geometry probing).
 - **`tmux`**: checks `$TMUX` / `$TMUX_PANE` and outer terminal env via `tmux show-environment`. Either allow pane auto-passthrough (`tmux_auto_passthrough = true`) or add `set -gq allow-passthrough on` to `~/.tmux.conf`.
 - **SSH**: checks `SSH_CONNECTION`, `SSH_TTY`, or `SSH_CLIENT` to switch from `vim.uv.os_tmpdir()` temp files (`t=f`) to chunked base64 streaming (`t=d`).
-- **OS & UI helpers**: opens external URLs via `vim.ui.open` (fallback `open` on macOS, `xdg-open` on Linux/BSD); uses `fc-list` on Linux/BSD if installed for `:Jf`; uses `nvim-telescope/telescope.nvim` if installed or falls back to a built-in floating fuzzy picker.
+- **OS & UI helpers**: opens external URLs via `vim.ui.open`; uses `fc-list` on Linux/BSD if installed for `:Jf`; uses `nvim-telescope/telescope.nvim` if installed or falls back to a built-in floating fuzzy picker.
 
 ## Terminal, SSH, `tmux` & Diagnostics
 
@@ -244,5 +244,5 @@ vim.lsp.enable("pyright")
 
 ## Known Limitations
 
-- **macOS & Linux** are officially supported; Windows support is experimental (POSIX process groups and `/dev/tty` Kitty graphics passthrough are skipped on Windows, while notebook editing, kernel execution, and styled text preview still function).
+- **macOS & Linux** are officially supported; Windows support is experimental (POSIX process groups, `fcntl` cache-map file locking / `0o700` directory permissions, and `/dev/tty` Kitty graphics passthrough are skipped on Windows, while notebook editing, kernel execution, and styled text preview still function).
 - **Same preview in multiple splits**: Viewing the *exact same* preview buffer simultaneously in two windows of different widths renders at the narrowest visible window width to avoid reflow oscillation.

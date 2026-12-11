@@ -10,8 +10,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-        python-version: ["3.10", "3.12"]
+        include:
+          - os: ubuntu-latest
+            python-version: "3.10"
+            nvim-version: v0.10.4
+          - os: ubuntu-latest
+            python-version: "3.12"
+            nvim-version: stable
+          - os: macos-latest
+            python-version: "3.10"
+            nvim-version: stable
+          - os: macos-latest
+            python-version: "3.12"
+            nvim-version: stable
 
     runs-on: ${{ matrix.os }}
 
@@ -28,7 +39,7 @@ jobs:
       - uses: rhysd/action-setup-vim@v1
         with:
           neovim: true
-          version: stable
+          version: ${{ matrix.nvim-version }}
 
       - name: Validate Vim helptags
         run: nvim --headless -u NONE -i NONE -c "try | helptags doc | catch | cquit 1 | endtry" -c "qa!"

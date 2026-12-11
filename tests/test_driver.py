@@ -123,6 +123,9 @@ class DriverUnitTests(unittest.TestCase):
         self.assertEqual(drv._normalize_tex(r"\frac 1 \frac 2 3"), r"\frac{1}{\frac{2}{3}}")
         self.assertIn(r"\\\Rightarrow", drv._normalize_tex(r"a = b \\\implies c = d"))
         self.assertIn(r"\ \mathrm{if}\ ", drv._normalize_tex(r"x \text{ if } y"))
+        ref_norm = drv._normalize_tex(r"\ref{eq: 1} + \eqref{a  b}")
+        self.assertIn(r"\mathrm{eq:\ 1}", ref_norm)
+        self.assertIn(r"(\mathrm{a\ b})", ref_norm)
 
         # Simulate dark user matplotlibrc settings and invalid fg hex: must still produce transparent RGBA
         with matplotlib.rc_context({"text.color": "white", "savefig.facecolor": "#111111"}):
@@ -266,6 +269,30 @@ class DriverUnitTests(unittest.TestCase):
                 proc.kill()
                 proc.wait()
             for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    pipe.close()
+
+        # Immediate warmup -> shutdown in a fresh cold driver must exit 0 without crashing in C extensions
+        proc_w = subprocess.Popen(
+            [sys.executable, driver_py],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert proc_w.stdin and proc_w.stdout
+            proc_w.stdin.write(json.dumps({"id": 1, "cmd": "warmup"}) + "\n")
+            proc_w.stdin.write(json.dumps({"id": 2, "cmd": "shutdown"}) + "\n")
+            proc_w.stdin.flush()
+            self.assertEqual(json.loads(proc_w.stdout.readline()), {"id": 1, "event": "warmup_ok"})
+            self.assertEqual(json.loads(proc_w.stdout.readline()), {"id": 2, "event": "shutdown_ok"})
+            self.assertEqual(proc_w.wait(timeout=10), 0)
+        finally:
+            if proc_w.poll() is None:
+                proc_w.kill()
+                proc_w.wait()
+            for pipe in (proc_w.stdin, proc_w.stdout, proc_w.stderr):
                 if pipe is not None:
                     pipe.close()
 

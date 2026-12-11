@@ -45,6 +45,9 @@ _MATHTEXT_MODS: tuple[t.Any, t.Any, t.Any, t.Any] | None = None
 _MPL_LOCK = threading.RLock()
 
 _SHUTTING_DOWN = threading.Event()
+_WARMUP_LOCK = threading.Lock()
+_WARMUP_THREAD: threading.Thread | None = None
+_WARMUP_DONE = False
 _MAX_CACHE = 2048
 _MAX_FONT_CACHE = 128
 _CACHE: OrderedDict[str, dict[str, t.Any]] = OrderedDict()
@@ -1049,7 +1052,8 @@ def _normalize_color_and_spacing_cmds(s: str) -> str:
 
 
 def _replace_ref_cmd(m: re.Match[str], inner: str) -> str:
-    ref = rf"\mathrm{{{re.sub(r'\s+', r'\\ ', inner.strip()) or '?'}}}"
+    label = re.sub(r"\s+", r"\\ ", inner.strip()) or "?"
+    ref = rf"\mathrm{{{label}}}"
     return f"({ref})" if m.group(2) == "eqref" else ref
 
 
@@ -1691,19 +1695,32 @@ def _handle_render_blocks(req: dict[str, t.Any]) -> dict[str, t.Any]:
 
 def _handle_warmup(req: dict[str, t.Any]) -> dict[str, t.Any]:
     """Start background matplotlib/mathtext initialization so first render has zero import/font stall."""
+    global _WARMUP_THREAD
+
     def _warm() -> None:
+        global _WARMUP_DONE
+        if _SHUTTING_DOWN.is_set():
+            return
         mt_mods = _lazy_mathtext()
-        if mt_mods is None:
+        if mt_mods is None or _SHUTTING_DOWN.is_set():
             return
         matplotlib = mt_mods[0]
         try:
             with _MPL_LOCK:
+                if _SHUTTING_DOWN.is_set():
+                    return
                 with matplotlib.rc_context({"mathtext.fontset": "cm"}):
                     _render_mathtext_atom("x", 288.0, 12.0, (230, 230, 230))
+                with _WARMUP_LOCK:
+                    _WARMUP_DONE = True
         except Exception:
             pass
 
-    threading.Thread(target=_warm, daemon=True).start()
+    with _WARMUP_LOCK:
+        if not _WARMUP_DONE and not _SHUTTING_DOWN.is_set() and (_WARMUP_THREAD is None or not _WARMUP_THREAD.is_alive()):
+            wt = threading.Thread(target=_warm, daemon=True)
+            _WARMUP_THREAD = wt
+            wt.start()
     return {"id": req.get("id"), "event": "warmup_ok"}
 
 
@@ -1738,6 +1755,12 @@ def main() -> int:
             emit({"id": rid, "event": "driver_error", "error": f"unknown cmd: {cmd}"})
 
     _SHUTTING_DOWN.set()
+    with _WARMUP_LOCK:
+        wt = _WARMUP_THREAD
+    if wt is not None and wt.is_alive():
+        wt.join(timeout=5.0)
+        if wt.is_alive():
+            os._exit(0)
     return 0
 
 
