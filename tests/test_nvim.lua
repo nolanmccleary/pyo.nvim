@@ -328,6 +328,16 @@ local ok_gfx, gfx_err = pcall(function()
   pyo.toggle_view(img_src)
   local img_pbuf = vim.api.nvim_get_current_buf()
   assert_true(vim.api.nvim_buf_get_name(img_pbuf):find("pyo://preview/", 1, true) ~= nil, "Expected preview for img_test.ipynb")
+  for _, m in ipairs({ "n", "x" }) do
+    local has_drag = false
+    local has_rel = false
+    for _, km in ipairs(vim.api.nvim_buf_get_keymap(img_pbuf, m)) do
+      if km.lhs == "<LeftDrag>" then has_drag = true end
+      if km.lhs == "<LeftRelease>" then has_rel = true end
+    end
+    assert_true(has_drag, "Preview buffer must bind <LeftDrag> in mode " .. m)
+    assert_true(has_rel, "Preview buffer must bind <LeftRelease> in mode " .. m)
+  end
   local plines_buf = table.concat(vim.api.nvim_buf_get_lines(img_pbuf, 0, -1, false), "\n")
   assert_true(plines_buf:find(vim.fn.nr2char(0x10EEEE), 1, true) ~= nil, "Rendered image notebook must contain Kitty placeholder")
   emitted = {}
@@ -1628,6 +1638,26 @@ end)();
     local txt = vim.api.nvim_buf_get_lines(pbuf, lnr - 1, lnr, false)[1]
     assert_true(txt:find("7.5", 1, true) ~= nil, "Patched slider line must display 7.5: " .. tostring(txt))
   end
+
+  -- Drag clamping, bracket click tolerance, and wide-window track width
+  local winfo_1 = st.widget_lines[w_lines[1]]
+  local s_col, e_col = winfo_1.track_start_vcol, winfo_1.track_end_vcol
+  local _, p_left = widgets_mod.interact(nb_path, winfo_1, "drag", s_col - 15)
+  assert_eq(p_left.value, 0.0, "drag past left track edge must clamp to min")
+  local _, p_right = widgets_mod.interact(nb_path, winfo_1, "drag", e_col + 25)
+  assert_eq(p_right.value, 10.0, "drag past right track edge must clamp to max")
+  local _, p_mid = widgets_mod.interact(nb_path, winfo_1, "drag", math.floor((s_col + e_col) / 2))
+  assert_true(p_mid.value >= 4.5 and p_mid.value <= 5.5, "drag near midpoint must land near 5.0: " .. tostring(p_mid.value))
+  local m_far, _ = widgets_mod.interact(nb_path, winfo_1, "click", 1)
+  assert_true(m_far == nil, "click far outside track must return nil")
+  local _, p_br_l = widgets_mod.interact(nb_path, winfo_1, "click", s_col - 1)
+  assert_eq(p_br_l.value, 0.0, "click on opening bracket [ must clamp to min")
+  local _, p_br_r = widgets_mod.interact(nb_path, winfo_1, "click", e_col + 1)
+  assert_eq(p_br_r.value, 10.0, "click on closing bracket ] must clamp to max")
+  local _, _, wide_info = widgets_mod.format_widget_line(nb_path, "sl_1", 120)
+  assert_true((wide_info.track_end_vcol - wide_info.track_start_vcol + 1) > 28,
+    "wide window must widen slider track beyond 28 cells")
+  render_mod.patch_widget_lines(pbuf, st, "sl_1")
 
   -- Case A incremental diff (same line count: change 1 stream line)
   parsed_nb.cells[3].outputs[2].text = "line B\n"

@@ -211,7 +211,7 @@ function M.format_widget_line(notebook_path, comm_id, max_width)
     local raw_desc = (type(st.description) == "string") and one_line(st.description) or ""
     local desc = (raw_desc ~= "") and raw_desc or "value"
 
-    local track_cells = math.max(16, math.min(28, (max_width or 72) - vim.fn.strdisplaywidth(desc) - 20))
+    local track_cells = math.max(16, math.min(48, (max_width or 72) - vim.fn.strdisplaywidth(desc) - 26))
     local ratio = math.max(0, math.min(1, (val - min_v) / (max_v - min_v)))
     local thumb_pos = math.floor(ratio * (track_cells - 1) + 0.5)
 
@@ -220,7 +220,7 @@ function M.format_widget_line(notebook_path, comm_id, max_width)
     local thumb_str = "●"
     local rest_str = string.rep("─", track_cells - 1 - thumb_pos)
     local val_str = format_num(val, is_float)
-    local suffix = "]  " .. val_str .. "  (h/l, -/+, click)"
+    local suffix = "]  " .. val_str .. "  (h/l, drag)"
     local full_line = prefix .. fill_str .. thumb_str .. rest_str .. suffix
 
     local b_prefix = #prefix
@@ -375,8 +375,8 @@ end
 --- Returns (method, payload) or nil if nothing changed.
 ---@param notebook_path string
 ---@param widget_info table
----@param action string "inc"|"dec"|"inc_big"|"dec_big"|"toggle"|"click"
----@param vcol? integer 1-indexed screen column inside window (for slider click)
+---@param action string "inc"|"dec"|"inc_big"|"dec_big"|"toggle"|"click"|"drag"
+---@param vcol? integer 1-indexed screen column inside window (for slider click/drag)
 ---@return string|nil, table|nil
 function M.interact(notebook_path, widget_info, action, vcol)
   local model = M.get_model(notebook_path, widget_info.comm_id)
@@ -405,10 +405,17 @@ function M.interact(notebook_path, widget_info, action, vcol)
     elseif action == "click" and vcol then
       local s = widget_info.track_start_vcol
       local e = widget_info.track_end_vcol
-      if vcol < s or vcol > e then
+      if vcol < s - 1 or vcol > e + 1 then
         return nil, nil
       end
-      local ratio = (e > s) and ((vcol - s) / (e - s)) or 0
+      local clamped = math.max(s, math.min(e, vcol))
+      local ratio = (e > s) and ((clamped - s) / (e - s)) or 0
+      next_val = min_v + ratio * (max_v - min_v)
+    elseif action == "drag" and vcol then
+      local s = widget_info.track_start_vcol
+      local e = widget_info.track_end_vcol
+      local clamped = math.max(s, math.min(e, vcol))
+      local ratio = (e > s) and ((clamped - s) / (e - s)) or 0
       next_val = min_v + ratio * (max_v - min_v)
     else
       return nil, nil

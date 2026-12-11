@@ -634,6 +634,18 @@ schedule_preview_render = function(src_buf, state, opts)
   end))
 end
 
+local function flush_widget_timer(src_buf, state, comm_id)
+  local slot = state and state.widget_timers and state.widget_timers[comm_id]
+  if not slot then
+    return
+  end
+  local payload = slot.payload
+  stop_widget_timer(state, comm_id)
+  if states[src_buf] == state and payload ~= nil then
+    server.send_comm_update(state.filepath, comm_id, payload)
+  end
+end
+
 local function trigger_widget_action(preview_buf, action, vcol, target_line)
   local src_buf = preview_to_source[preview_buf]
   local state = src_buf and states[src_buf]
@@ -653,9 +665,9 @@ local function trigger_widget_action(preview_buf, action, vcol, target_line)
     render_preview(src_buf, state, nil, { sync_plaintext = false })
   end
   if method == "update" then
-    local is_key_slider = (winfo.kind == "slider")
-      and (action == "inc" or action == "dec" or action == "inc_big" or action == "dec_big")
-    if is_key_slider then
+    local is_debounced_slider = (winfo.kind == "slider")
+      and (action == "inc" or action == "dec" or action == "inc_big" or action == "dec_big" or action == "drag")
+    if is_debounced_slider then
       state.widget_timers = state.widget_timers or {}
       local slot = state.widget_timers[winfo.comm_id]
       if slot then
@@ -689,11 +701,27 @@ local function trigger_widget_action(preview_buf, action, vcol, target_line)
   return true
 end
 
+local function compute_win_text_vcol(winid, pos)
+  local info = vim.fn.getwininfo(winid)[1]
+  local view_win = vim.api.nvim_win_call(winid, vim.fn.winsaveview)
+  local leftcol = view_win and view_win.leftcol or 0
+  local rel_wincol = pos.wincol or 1
+  if pos.screencol and pos.screencol > 0 then
+    local sp = vim.fn.win_screenpos(winid)
+    if type(sp) == "table" and sp[2] and sp[2] > 0 then
+      rel_wincol = pos.screencol - sp[2] + 1
+    end
+  end
+  return rel_wincol - (info and info.textoff or 0) + leftcol
+end
+
 local function attach_rendered_keymaps(preview_buf, kind)
   local cr_fallback = vim.api.nvim_replace_termcodes("<CR>", true, false, true)
   local gx_fallback = vim.api.nvim_replace_termcodes("gx", true, false, true)
   local gf_fallback = vim.api.nvim_replace_termcodes("gf", true, false, true)
   local mouse_fallback = vim.api.nvim_replace_termcodes("<LeftMouse>", true, false, true)
+  local drag_fallback = vim.api.nvim_replace_termcodes("<LeftDrag>", true, false, true)
+  local release_fallback = vim.api.nvim_replace_termcodes("<LeftRelease>", true, false, true)
 
   local function open_cursor_link(exact_only)
     local src_buf = preview_to_source[preview_buf]
@@ -729,15 +757,30 @@ local function attach_rendered_keymaps(preview_buf, kind)
   vim.keymap.set("n", "<LeftMouse>", function()
     local src_buf = preview_to_source[preview_buf]
     local state = src_buf and states[src_buf]
+    if state then
+      state.active_drag = nil
+    end
     local pos = vim.fn.getmousepos()
     if state and pos.winid == vim.api.nvim_get_current_win() and pos.line >= 1 then
       if kind == "ipynb" then
         local winfo = (state.widget_lines or {})[pos.line]
         if winfo then
-          local info = vim.fn.getwininfo(pos.winid)[1]
-          local view_win = vim.api.nvim_win_call(pos.winid, vim.fn.winsaveview)
-          local leftcol = view_win and view_win.leftcol or 0
-          local text_vcol = pos.wincol - (info and info.textoff or 0) + leftcol
+          local text_vcol = compute_win_text_vcol(pos.winid, pos)
+          if winfo.kind == "slider" then
+            if text_vcol >= winfo.track_start_vcol - 1 and text_vcol <= winfo.track_end_vcol + 1 then
+              state.active_drag = {
+                winid = pos.winid,
+                line = pos.line,
+                comm_id = winfo.comm_id,
+              }
+              pcall(vim.api.nvim_win_set_cursor, pos.winid, { pos.line, math.max(0, text_vcol - 1) })
+              vim.schedule(function()
+                trigger_widget_action(preview_buf, "click", text_vcol, pos.line)
+              end)
+              return ""
+            end
+            return mouse_fallback
+          end
           pcall(vim.api.nvim_win_set_cursor, pos.winid, { pos.line, math.max(0, text_vcol - 1) })
           vim.schedule(function()
             trigger_widget_action(preview_buf, "click", text_vcol, pos.line)
@@ -759,6 +802,42 @@ local function attach_rendered_keymaps(preview_buf, kind)
     end
     return mouse_fallback
   end, { buffer = preview_buf, expr = true, silent = true, desc = "Pyo widget/link mouse click" })
+
+  if kind == "ipynb" then
+    vim.keymap.set({ "n", "v", "x" }, "<LeftDrag>", function()
+      local src_buf = preview_to_source[preview_buf]
+      local state = src_buf and states[src_buf]
+      local drag = state and state.active_drag
+      if drag and vim.api.nvim_win_is_valid(drag.winid) then
+        local winfo = (state.widget_lines or {})[drag.line]
+        if not winfo or winfo.comm_id ~= drag.comm_id then
+          state.active_drag = nil
+          return drag_fallback
+        end
+        local pos = vim.fn.getmousepos()
+        local text_vcol = compute_win_text_vcol(drag.winid, pos)
+        vim.schedule(function()
+          trigger_widget_action(preview_buf, "drag", text_vcol, drag.line)
+        end)
+        return ""
+      end
+      return drag_fallback
+    end, { buffer = preview_buf, expr = true, silent = true, desc = "Pyo slider drag" })
+
+    vim.keymap.set({ "n", "v", "x" }, "<LeftRelease>", function()
+      local src_buf = preview_to_source[preview_buf]
+      local state = src_buf and states[src_buf]
+      local drag = state and state.active_drag
+      if drag then
+        state.active_drag = nil
+        vim.schedule(function()
+          flush_widget_timer(src_buf, state, drag.comm_id)
+        end)
+        return ""
+      end
+      return release_fallback
+    end, { buffer = preview_buf, expr = true, silent = true, desc = "Pyo slider drag release" })
+  end
 
   if kind == "markdown" then
     vim.keymap.set("n", "<CR>", function()
@@ -1353,6 +1432,7 @@ function M.toggle_view(bufnr)
       return
     end
     restore_win_wrap(state, win)
+    state.active_drag = nil
 
     if #vim.fn.win_findbuf(cur) == 0 then
       state.graphics_cleared = true
@@ -1389,6 +1469,7 @@ function M.toggle_view(bufnr)
     local ok, serr = safe_win_set_buf(win, pbuf)
     if not ok then
       restore_win_wrap(state, win)
+    state.active_drag = nil
       vim.notify(serr, vim.log.levels.ERROR)
       return
     end
@@ -1537,6 +1618,7 @@ function M.on_buf_unload(bufnr)
   stop_sync_timer(state)
   stop_preview_timer(state)
   stop_widget_timers(state)
+  state.active_drag = nil
   if state.kind == "ipynb" then
     lsp_bridge.detach(bufnr)
   end
