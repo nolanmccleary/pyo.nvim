@@ -146,12 +146,63 @@ function M.plaintext_to_python(lines)
   return py_lines, code_mask
 end
 
-local LINTER_ONLY_CLIENTS = {
-  ruff = true,
-  ruff_lsp = true,
-  flake8 = true,
-  mypy = true,
+local explicit_clients = {}
+local ignored_clients = {}
+
+local PYTHON_FAMILY_FILETYPES = {
+  python = true,
+  pyi = true,
+  cython = true,
+  jupyter = true,
+  sage = true,
 }
+
+local SEMANTIC_CAP_KEYS = {
+  "definitionProvider",
+  "typeDefinitionProvider",
+  "declarationProvider",
+  "implementationProvider",
+  "referencesProvider",
+  "completionProvider",
+  "signatureHelpProvider",
+  "renameProvider",
+}
+
+local function is_python_lsp_client(client)
+  if not client or client.name == "pyo_lsp" then
+    return false
+  end
+  if ignored_clients[client.name] then
+    return false
+  end
+  if explicit_clients[client.name] then
+    return true
+  end
+  local fts = client.config and client.config.filetypes
+  if type(fts) ~= "table" or #fts == 0 or not vim.tbl_contains(fts, "python") then
+    return false
+  end
+  for _, ft in ipairs(fts) do
+    if type(ft) ~= "string" or not PYTHON_FAMILY_FILETYPES[ft] then
+      return false
+    end
+  end
+  return true
+end
+
+local function client_semantic_score(client)
+  local sc = client and client.server_capabilities
+  if type(sc) ~= "table" then
+    return 0
+  end
+  local score = 0
+  for _, key in ipairs(SEMANTIC_CAP_KEYS) do
+    if sc[key] then
+      score = score + 1
+    end
+  end
+  return score
+end
 
 local function norm_file_uri(uri)
   if type(uri) ~= "string" or uri:sub(1, 7) ~= "file://" then
@@ -261,7 +312,7 @@ local function get_proxy_encoding(entry)
   end
   if entry and vim.api.nvim_buf_is_valid(entry.vbuf) then
     for _, c in ipairs(vim.lsp.get_clients({ bufnr = entry.vbuf })) do
-      if c.offset_encoding then
+      if is_python_lsp_client(c) and c.offset_encoding then
         return c.offset_encoding
       end
     end
@@ -335,14 +386,20 @@ local function build_merged_caps(vbuf)
     return caps
   end
   local primary_enc = nil
+  local best_enc_score = -1
   for _, client in ipairs(vim.lsp.get_clients({ bufnr = vbuf })) do
-    local sc = client.server_capabilities or {}
-    if not LINTER_ONLY_CLIENTS[client.name] and not primary_enc then
-      primary_enc = (type(sc.positionEncoding) == "string" and sc.positionEncoding) or client.offset_encoding
-    end
-    for _, key in ipairs(CAPABILITY_KEYS) do
-      if sc[key] and not caps[key] then
-        caps[key] = vim.deepcopy(sc[key])
+    if is_python_lsp_client(client) then
+      local sc = client.server_capabilities or {}
+      local score = client_semantic_score(client)
+      local enc = (type(sc.positionEncoding) == "string" and sc.positionEncoding) or client.offset_encoding
+      if enc and score > best_enc_score then
+        best_enc_score = score
+        primary_enc = enc
+      end
+      for _, key in ipairs(CAPABILITY_KEYS) do
+        if sc[key] and not caps[key] then
+          caps[key] = vim.deepcopy(sc[key])
+        end
       end
     end
   end
@@ -359,24 +416,33 @@ local function find_backend_client(entry, method)
   local clients = vim.lsp.get_clients({ bufnr = entry.vbuf })
   if method == "completionItem/resolve" and entry.last_completion_client_id then
     for _, c in ipairs(clients) do
-      if c.id == entry.last_completion_client_id and c:supports_method(method, entry.vbuf) then
+      if is_python_lsp_client(c)
+        and c.id == entry.last_completion_client_id
+        and c:supports_method(method, entry.vbuf) then
         return c
       end
     end
   end
-  if method ~= "textDocument/codeAction" and method ~= "codeAction/resolve" then
+  if method == "textDocument/codeAction" or method == "codeAction/resolve" then
     for _, c in ipairs(clients) do
-      if not LINTER_ONLY_CLIENTS[c.name] and c:supports_method(method, entry.vbuf) then
+      if is_python_lsp_client(c) and c:supports_method(method, entry.vbuf) then
         return c
       end
     end
+    return nil
   end
+  local best_client = nil
+  local best_score = -1
   for _, c in ipairs(clients) do
-    if c:supports_method(method, entry.vbuf) then
-      return c
+    if is_python_lsp_client(c) and c:supports_method(method, entry.vbuf) then
+      local score = client_semantic_score(c)
+      if score > best_score then
+        best_score = score
+        best_client = c
+      end
     end
   end
-  return nil
+  return best_client
 end
 
 local function edit_touches_noncode(entry, edit)
@@ -612,24 +678,6 @@ local function ensure_proxy_client(src_buf, backend_client_id)
   entry.proxy_client_id = cid
 end
 
-local function is_python_lsp_client(entry, client)
-  if not client or client.name == "pyo_lsp" then
-    return false
-  end
-  local fts = client.config and client.config.filetypes
-  if type(fts) == "table" and vim.tbl_contains(fts, "python") then
-    return true
-  end
-  if entry and vim.api.nvim_buf_is_valid(entry.vbuf) then
-    for _, vc in ipairs(vim.lsp.get_clients({ bufnr = entry.vbuf })) do
-      if vc.name == client.name then
-        return true
-      end
-    end
-  end
-  return false
-end
-
 local function ensure_global_autocmds()
   if global_augroup_ready then
     return
@@ -643,11 +691,19 @@ local function ensure_global_autocmds()
     callback = function(args)
       local bufnr = args.buf
       local cid = args.data and args.data.client_id
+      local client = cid and vim.lsp.get_client_by_id(cid) or nil
       if vbuf_to_src[bufnr] then
-        ensure_proxy_client(vbuf_to_src[bufnr], cid)
+        if is_python_lsp_client(client) then
+          ensure_proxy_client(vbuf_to_src[bufnr], cid)
+        elseif client and client.name ~= "pyo_lsp" then
+          vim.schedule(function()
+            if vim.api.nvim_buf_is_valid(bufnr) then
+              pcall(vim.lsp.buf_detach_client, bufnr, cid)
+            end
+          end)
+        end
       elseif entries[bufnr] and cid then
-        local client = vim.lsp.get_client_by_id(cid)
-        if is_python_lsp_client(entries[bufnr], client) then
+        if is_python_lsp_client(client) then
           vim.schedule(function()
             if vim.api.nvim_buf_is_valid(bufnr) then
               pcall(vim.lsp.buf_detach_client, bufnr, cid)
@@ -689,11 +745,29 @@ local function ensure_global_autocmds()
 end
 
 --- Configure LSP bridge options.
----@param opts? table { lsp?: { enabled?: boolean } }
+---@param opts? table { lsp?: { enabled?: boolean, clients?: string[], ignore_clients?: string[] } }
 function M.setup(opts)
   opts = opts or {}
-  if type(opts.lsp) == "table" and opts.lsp.enabled ~= nil then
-    enabled = (opts.lsp.enabled == true)
+  explicit_clients = {}
+  ignored_clients = {}
+  if type(opts.lsp) == "table" then
+    if opts.lsp.enabled ~= nil then
+      enabled = (opts.lsp.enabled == true)
+    end
+    if type(opts.lsp.clients) == "table" then
+      for _, name in ipairs(opts.lsp.clients) do
+        if type(name) == "string" and name ~= "" then
+          explicit_clients[name] = true
+        end
+      end
+    end
+    if type(opts.lsp.ignore_clients) == "table" then
+      for _, name in ipairs(opts.lsp.ignore_clients) do
+        if type(name) == "string" and name ~= "" then
+          ignored_clients[name] = true
+        end
+      end
+    end
   end
   if not enabled then
     M.cleanup_all()
@@ -843,7 +917,8 @@ function M.schedule_sync(src_buf)
     return
   end
   stop_sync_timer(entry)
-  local timer = vim.uv.new_timer()
+  local uv = vim.uv or vim.loop
+  local timer = uv and uv.new_timer()
   if not timer then
     return
   end

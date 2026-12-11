@@ -897,7 +897,121 @@ assert_eq(src_diags[1].lnum, code_diag_line)
 vim.api.nvim_buf_delete(lsp_src, { force = true })
 assert_eq(vim.api.nvim_buf_is_valid(vbuf), false, "Deleting src_buf must delete hidden virtual .py buffer")
 assert_eq(vim.fn.glob(lsp_dir .. "/.pyo_lsp_*"), "", "Unloading .ipynb must leave zero files on disk")
+
+-- 9b. Decoupled capability routing, multi-language LSP preservation, and ignore_clients/clients overrides
+local function make_stub_lsp(name, fts, caps, on_hover)
+  local closed_flag = false
+  vim.lsp.config(name, {
+    filetypes = fts,
+    root_dir = function(bufnr, on_dir)
+      if vim.api.nvim_buf_get_name(bufnr):find(lsp_dir, 1, true) then
+        on_dir(lsp_dir)
+      end
+    end,
+    cmd = function(dispatchers, _cfg)
+      local nid = 0
+      return {
+        request = function(method, _params, cb, notify_reply)
+          nid = nid + 1
+          local mid = nid
+          vim.schedule(function()
+            if method == "initialize" then
+              cb(nil, { capabilities = caps, serverInfo = { name = name } })
+            elseif method == "textDocument/hover" then
+              local txt = on_hover and on_hover() or (name .. " hover")
+              cb(nil, { contents = { kind = "markdown", value = txt } })
+            elseif method == "shutdown" then
+              cb(nil, vim.NIL)
+            else
+              cb(nil, nil)
+            end
+            if notify_reply then notify_reply(mid) end
+          end)
+          return true, mid
+        end,
+        notify = function(method)
+          if method == "exit" and not closed_flag then
+            closed_flag = true
+            dispatchers.on_exit(0, 0)
+          end
+          return true
+        end,
+        is_closing = function() return closed_flag end,
+        terminate = function()
+          if not closed_flag then
+            closed_flag = true
+            dispatchers.on_exit(0, 0)
+          end
+        end,
+      }
+    end,
+  })
+end
+
+local linter_hover_calls = 0
+make_stub_lsp("custom_py_linter", { "python" }, { textDocumentSync = 1, hoverProvider = true, codeActionProvider = true }, function()
+  linter_hover_calls = linter_hover_calls + 1
+  return "linter hover"
+end)
+make_stub_lsp("fake_multi_lsp", { "markdown", "python" }, { textDocumentSync = 1, hoverProvider = true })
+vim.lsp.enable("custom_py_linter")
+vim.lsp.enable("fake_multi_lsp")
+
+vim.cmd("edit " .. vim.fn.fnameescape(lsp_nb))
+local lsp_src2 = vim.api.nvim_get_current_buf()
+local vbuf2 = lsp_bridge.get_virtual_buf(lsp_src2)
+assert_true(vbuf2 ~= nil and vim.api.nvim_buf_is_valid(vbuf2))
+assert_true(vim.wait(2000, function()
+  return has_client(vbuf2, "custom_py_linter") ~= nil
+    and has_client(vbuf2, "fake_py_lsp") ~= nil
+    and has_client(lsp_src2, "pyo_lsp") ~= nil
+    and has_client(lsp_src2, "fake_multi_lsp") ~= nil
+    and has_client(vbuf2, "fake_multi_lsp") == nil
+    and has_client(lsp_src2, "custom_py_linter") == nil
+    and has_client(lsp_src2, "fake_py_lsp") == nil
+end, 20), "Expected capability-ranked Python clients on vbuf2 and multi-lang client kept directly on src_buf")
+
+local pyo_cli2 = assert(has_client(lsp_src2, "pyo_lsp"))
+local h2_done, h2_res = false, nil
+pyo_cli2:request("textDocument/hover", {
+  textDocument = { uri = vim.uri_from_bufnr(lsp_src2) },
+  position = { line = 4, character = 0 },
+}, function(_, r)
+  h2_res = r
+  h2_done = true
+end, lsp_src2)
+assert_true(vim.wait(1000, function() return h2_done end, 10), "Timed out waiting for capability-routed hover")
+assert_eq(h2_res.contents.value, "fake hover", "Hover must route by semantic capability score without hardcoded names")
+assert_eq(linter_hover_calls, 0, "Arbitrary-named linter must not intercept hover ahead of full Python server")
+
+vim.api.nvim_buf_delete(lsp_src2, { force = true })
+vim.lsp.enable("custom_py_linter", false)
+vim.lsp.enable("fake_multi_lsp", false)
+
+-- Explicit opts.lsp.ignore_clients / opts.lsp.clients override
+lsp_bridge.setup({
+  lsp = {
+    enabled = true,
+    ignore_clients = { "fake_py_lsp" },
+    clients = { "fake_explicit_bridge" },
+  },
+})
+make_stub_lsp("fake_explicit_bridge", { "markdown", "python" }, { textDocumentSync = 1, hoverProvider = true })
+vim.lsp.enable("fake_explicit_bridge")
+
+vim.cmd("edit " .. vim.fn.fnameescape(lsp_nb))
+local lsp_src3 = vim.api.nvim_get_current_buf()
+local vbuf3 = lsp_bridge.get_virtual_buf(lsp_src3)
+assert_true(vim.wait(2000, function()
+  return has_client(lsp_src3, "fake_py_lsp") ~= nil
+    and has_client(vbuf3, "fake_explicit_bridge") ~= nil
+    and has_client(lsp_src3, "fake_explicit_bridge") == nil
+end, 20), "ignore_clients must keep client on src_buf while explicit clients must bridge via vbuf")
+
+vim.api.nvim_buf_delete(lsp_src3, { force = true })
+vim.lsp.enable("fake_explicit_bridge", false)
 vim.lsp.enable("fake_py_lsp", false)
+lsp_bridge.setup({ lsp = { enabled = true } })
 
 -- 10. Plaintext Markdown + LaTeX highlighting inside .ipynb buffers
 local hl_nb = tmp_dir .. "/hl_test.ipynb"

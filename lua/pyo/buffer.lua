@@ -383,7 +383,8 @@ local function open_link(state, raw_url)
   local joined = is_abs and path_part or (base_dir .. "/" .. path_part)
   local abs_path = vim.fn.fnamemodify(joined, ":p")
 
-  local stat = vim.uv.fs_stat(abs_path)
+  local uv = vim.uv or vim.loop
+  local stat = (uv and uv.fs_stat) and uv.fs_stat(abs_path) or nil
   if not stat or stat.type == "directory" then
     vim.notify("pyo: link target not found: " .. abs_path, vim.log.levels.WARN)
     return
@@ -783,7 +784,8 @@ local function attach_sync_autocmds(src_buf, state)
         return
       end
       stop_sync_timer(state)
-      local timer = vim.uv.new_timer()
+      local uv = vim.uv or vim.loop
+      local timer = uv and uv.new_timer()
       if timer then
         state.sync_timer = timer
         timer:start(120, 0, vim.schedule_wrap(function()

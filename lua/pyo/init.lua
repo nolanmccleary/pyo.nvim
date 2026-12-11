@@ -22,6 +22,8 @@ local defaults = {
   tmux_auto_passthrough = true,
   lsp = {
     enabled = true,
+    clients = nil,        -- optional string[] of LSP client names to force-bridge
+    ignore_clients = nil, -- optional string[] of LSP client names to never bridge/detach
   },
   latex = {
     default_scale = 1.0,
@@ -146,7 +148,8 @@ function M.setup(opts)
         resize_timer:close()
         resize_timer = nil
       end
-      local timer = vim.uv.new_timer()
+      local uv = vim.uv or vim.loop
+      local timer = uv and uv.new_timer()
       if timer then
         resize_timer = timer
         timer:start(50, 0, vim.schedule_wrap(function()

@@ -10,7 +10,8 @@ CONTENTS                                                        *pyo.nvim* *pyo*
   5. Preview Keymaps & Hot Links ............................. |pyo-links|
   6. Configuration ........................................... |pyo-config|
   7. Graphics, SSH, and tmux ................................. |pyo-graphics|
-  8. Health Check & Known Limitations ........................ |pyo-health|
+  8. Environment Interfaces .................................. |pyo-env|
+  9. Health Check & Known Limitations ........................ |pyo-health|
 
 ==============================================================================
 1. INTRODUCTION                                                    *pyo-intro*
@@ -156,6 +157,8 @@ Defaults passed to `require("pyo").setup(opts)`: >lua
     tmux_auto_passthrough = true, -- run `tmux set -p allow-passthrough on`
     lsp = {
       enabled = true,             -- virtual .py LSP bridge for .ipynb buffers
+      clients = nil,              -- optional string[] client names to bridge
+      ignore_clients = nil,       -- optional string[] client names to skip
     },
     latex = {
       default_scale = 1.0,
@@ -192,7 +195,35 @@ Defaults passed to `require("pyo").setup(opts)`: >lua
   `#{client_cell_width}` fallback.
 
 ==============================================================================
-8. HEALTH CHECK & KNOWN LIMITATIONS                               *pyo-health*
+8. ENVIRONMENT INTERFACES                                            *pyo-env*
+
+`pyo.nvim` does not bundle external LSPs, Treesitter grammars, or TeX engines.
+It expects the following standard interfaces:
+
+- Python Syntax & Treesitter: sets `filetype=python` on plaintext `.ipynb`
+  buffers (relying on built-in Python syntax or your `nvim-treesitter`
+  `python` parser) and queries `vim.treesitter.get_string_parser` for fenced
+  code blocks in rendered previews.
+- Markdown & LaTeX Highlighting: self-contained via `pyo` extmarks
+  (priorities 150..205) linked with `default = true` to standard Neovim
+  highlight groups. No `texlab`, `ltex`, or `vimtex` is required.
+- Python LSP Bridge: creates an unlisted virtual `.py` buffer (`buftype=""`,
+  `buflisted=false`, `filetype="python"`, never written to disk) and bridges
+  Python-scoped clients (`config.filetypes` limited to Python-family types)
+  configured via `vim.lsp.config` / `vim.lsp.enable` (or `nvim-lspconfig`).
+  Multi-language clients stay directly on `.ipynb`. Multiple Python servers
+  are ranked by `server_capabilities`, or configured via `opts.lsp.clients` /
+  `opts.lsp.ignore_clients`.
+- Python Runtime & Kernels: checks `opts.python_path`, `stdpath("data")/pyo-venv`,
+  `$VIRTUAL_ENV`, `$CONDA_PREFIX`, and `python3`; kernels check repo `.venv` /
+  `venv`, `KernelSpecManager`, then the server Python.
+- Terminal, tmux & OS: detects `KITTY_*`/`GHOSTTY_*`/`WEZTERM_*`/`TERM*`,
+  writes Kitty graphics to `/dev/tty`, checks `$TMUX` `allow-passthrough`
+  (`~/.tmux.conf`: `set -gq allow-passthrough on`), checks `SSH_*`, and opens
+  external links via `vim.ui.open` (`open` / `xdg-open`).
+
+==============================================================================
+9. HEALTH CHECK & KNOWN LIMITATIONS                               *pyo-health*
 
 Run `:checkhealth pyo` to inspect Neovim/Python versions, packages, `uv`,
 `telescope.nvim`, active font, Kitty graphics capability, cell geometry,

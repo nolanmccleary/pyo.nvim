@@ -312,7 +312,11 @@ local function tiocgwinsz_request()
   if ffi.os == "OSX" or ffi.os == "BSD" then
     return 0x40087468
   elseif ffi.os == "Linux" then
-    return 0x5413
+    if ffi.arch == "x64" or ffi.arch == "x86" or ffi.arch == "arm" or ffi.arch == "arm64" then
+      return 0x5413
+    elseif ffi.arch == "ppc" or ffi.arch == "mips" or ffi.arch == "mips64" or ffi.arch == "mipsel" or ffi.arch == "mips64el" then
+      return 0x40087468
+    end
   end
   return nil
 end

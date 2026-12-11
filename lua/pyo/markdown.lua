@@ -1621,7 +1621,8 @@ local function render_image_block(alt, src, width, ctx)
       local max_cols = math.max(12, width - 2)
       local max_rows = ctx.max_image_rows or 22
       local abs_img = vim.fn.fnamemodify(resolved, ":p")
-      local st_fs = vim.uv.fs_stat(abs_img)
+      local uv = vim.uv or vim.loop
+      local st_fs = (uv and uv.fs_stat) and uv.fs_stat(abs_img) or nil
       local spec = {
         kind = "image",
         path = abs_img,

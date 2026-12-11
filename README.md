@@ -151,6 +151,8 @@ require("pyo").setup({
   tmux_auto_passthrough = true, -- automatically run `tmux set -p allow-passthrough on`
   lsp = {
     enabled = true,             -- virtual .py LSP bridge for .ipynb buffers
+    clients = nil,              -- optional list of client names to force-bridge
+    ignore_clients = nil,       -- optional list of client names to never bridge/detach
   },
   latex = {
     default_scale = 1.0,
@@ -173,6 +175,49 @@ require("pyo").setup({
   },
 })
 ```
+
+## Environment Interfaces & Integration
+
+`pyo.nvim` intentionally avoids bundling duplicate language servers, grammars, or LaTeX toolchains. Instead, it relies on standard Neovim and OS interfaces with explicit expectations:
+
+### 1. Python Syntax & Treesitter Highlighting
+- **Editable `.ipynb` buffers**: `pyo.nvim` sets `vim.bo[bufnr].filetype = "python"` on plaintext notebook buffers so Neovim's built-in Python syntax (`syntax/python.vim`) or your own `nvim-treesitter` `FileType python` autocmds highlight code cells automatically.
+- **Rendered previews (`pyo://preview/...`)**: fenced code blocks (`` ```python ``, `` ```bash ``, etc.) query Neovim's `vim.treesitter.get_string_parser(src, lang)` and `vim.treesitter.query.get(lang, "highlights")` when that parser is installed, falling back to plain monospace styling otherwise. Install parsers via your own `nvim-treesitter` config or Neovim parser manager.
+
+### 2. Markdown & LaTeX Highlighting (Self-Contained)
+- Plaintext `.ipynb` markdown cells and embedded LaTeX (`$...$`, `$$...$$`, `\begin{...}`) are highlighted directly by `pyo.nvim` extmarks (`priorities 150–205`, overriding Treesitter's `100` and semantic tokens' `125` inside markdown cells).
+- **No LaTeX LSP (`texlab`, `ltex`) or `vimtex` is required or assumed.** All `Pyo*` highlight groups use `default = true` linked to standard Neovim groups (`Normal`, `Comment`, `Title`, `Special`, `Delimiter`, `Keyword`, `Operator`, etc.), so any colorscheme works cleanly and can override any `Pyo*` group.
+
+### 3. Python LSP Bridge Interface
+- `pyo.nvim` does **not** install, spawn, or hardcode any Python LSP server name.
+- For each open `.ipynb`, `pyo.nvim` maintains an unlisted in-memory buffer (`buftype = ""`, `buflisted = false`, virtual `.py` path next to the notebook, **never written to disk**) and sets `vim.bo[vbuf].filetype = "python"`.
+- **Expected user Neovim config (`init.lua` / `lsp/`)**: configure and enable your Python LSP(s) (e.g. `pyright`, `basedpyright`, `pylsp`, `ruff`, `jedi_language_server`) using Neovim's native `vim.lsp.config` / `vim.lsp.enable` (or `nvim-lspconfig`) so they attach on `FileType python` for buffers with `buftype == ""` without requiring the virtual `.py` file to exist on disk. Example (`~/.config/nvim/init.lua`):
+
+```lua
+vim.lsp.config("pyright", {
+  cmd = { "pyright-langserver", "--stdio" },
+  filetypes = { "python" },
+  root_markers = { "pyproject.toml", "setup.py", "requirements.txt", ".git" },
+})
+vim.lsp.enable("pyright")
+```
+
+- **How clients are filtered & ranked**:
+  - Only LSP clients whose `config.filetypes` is Python-scoped (contains `"python"` and only Python-family filetypes such as `python`, `pyi`, `cython`, `jupyter`, `sage`) are bridged through the virtual `.py` buffer as `pyo_lsp` and detached from the raw `.ipynb` buffer.
+  - Multi-language LSPs (e.g. spellcheckers, AI assistants, or servers listing `"markdown"`, `"text"`, `"*"`, or omitting `filetypes`) stay directly attached to `.ipynb` and are detached from the hidden virtual `.py` buffer.
+  - When multiple Python servers attach (for example a typechecker + a linter), requests route by advertised `server_capabilities` rather than hardcoded client names (code actions match any supporting client; semantic queries prefer servers advertising more navigation/completion capabilities).
+  - Override defaults per client name with `opts.lsp.clients = { ... }` (force-bridge) or `opts.lsp.ignore_clients = { ... }` (never bridge/detach).
+
+### 4. Python Runtime, Virtualenvs & Kernel Discovery
+- **Server & driver Python resolution order**: `opts.python_path` -> `stdpath("data")/pyo-venv` -> `$VIRTUAL_ENV` -> `$CONDA_PREFIX` -> `python3` on `$PATH`.
+- **Kernel resolution order per notebook**: walks up to `.git` looking for `.venv` or `venv` containing `ipykernel`, then falls back to Jupyter `KernelSpecManager` (`kernelspec` matching notebook metadata), then the server Python interpreter.
+- **Per-session ephemeral dependencies**: if `<repo_root>/requirements.txt` exists, `pyo.nvim` installs it into a temporary virtualenv under `tempfile` (using `opts.uv_path` / `uv` on `$PATH` if present, or `python -m venv` + `pip`) and deletes it automatically on `:Jstop`, `VimLeavePre`, or `SIGHUP`. Assumes `requirements.txt` is pip/uv-installable.
+
+### 5. Terminal, `tmux`, SSH & OS Helpers
+- **Terminal graphics (`graphics = "auto"`)**: checks `KITTY_WINDOW_ID`, `KITTY_PID`, `GHOSTTY_RESOURCES_DIR`, `WEZTERM_PANE`, `TERM`, and `TERM_PROGRAM`, writing Kitty graphics escape sequences to `/dev/tty` (with `TIOCGWINSZ` pixel geometry probing).
+- **`tmux`**: checks `$TMUX` / `$TMUX_PANE` and outer terminal env via `tmux show-environment`. Either allow pane auto-passthrough (`tmux_auto_passthrough = true`) or add `set -gq allow-passthrough on` to `~/.tmux.conf`.
+- **SSH**: checks `SSH_CONNECTION`, `SSH_TTY`, or `SSH_CLIENT` to switch from `vim.uv.os_tmpdir()` temp files (`t=f`) to chunked base64 streaming (`t=d`).
+- **OS & UI helpers**: opens external URLs via `vim.ui.open` (fallback `open` on macOS, `xdg-open` on Linux/BSD); uses `fc-list` on Linux/BSD if installed for `:Jf`; uses `nvim-telescope/telescope.nvim` if installed or falls back to a built-in floating fuzzy picker.
 
 ## Terminal, SSH, `tmux` & Diagnostics
 
