@@ -7,7 +7,10 @@ local graphics = require("pyo.graphics")
 local M = {}
 
 local function strw(s)
-  return vim.fn.strdisplaywidth(s or "")
+  if type(s) ~= "string" or s == "" then
+    return 0
+  end
+  return vim.fn.strdisplaywidth((s:gsub("%z", "")))
 end
 
 --- Compute clean render width for a window, accounting for gutter/signcolumn.
@@ -59,13 +62,19 @@ end
 
 --- Truncate string cleanly to at most max_w display cells.
 local function fit_width(s, max_w)
+  if max_w <= 0 then
+    return ""
+  end
   if strw(s) <= max_w then
     return s
+  end
+  if max_w == 1 then
+    return "…"
   end
   local out = {}
   local w = 0
   for _, c in ipairs(utf8_chars(s)) do
-    if w + c.w > math.max(1, max_w - 1) then
+    if w + c.w > max_w - 1 then
       break
     end
     table.insert(out, c.ch)
@@ -294,6 +303,7 @@ local TEX_SYMBOLS = {
   to = "→", rightarrow = "→", leftarrow = "←", leftrightarrow = "↔",
   Rightarrow = "⇒", Leftarrow = "⇐", Leftrightarrow = "⇔", mapsto = "↦",
   sum = "∑", prod = "∏", coprod = "∐", int = "∫", iint = "∬", iiint = "∭", oint = "∮",
+  bigcup = "⋃", bigcap = "⋂", bigoplus = "⨁", bigotimes = "⨂", bigvee = "⋁", bigwedge = "⋀", bigsqcup = "⨆", biguplus = "⨄",
   partial = "∂", nabla = "∇", infty = "∞", aleph = "ℵ", ell = "ℓ", hbar = "ℏ",
   ["Re"] = "ℜ", ["Im"] = "ℑ", wp = "℘", top = "⊤", bot = "⊥", perp = "⊥",
   parallel = "∥", mid = "∣", angle = "∠", degree = "°", prime = "′",
@@ -353,11 +363,11 @@ local function map_script(body, map_tbl, fallback_prefix)
   if inner == "" then
     return ""
   end
+  local chars = utf8_chars(inner)
   local out = {}
   local ok = true
-  for idx = 1, #inner do
-    local ch = inner:sub(idx, idx)
-    local mapped = map_tbl[ch]
+  for _, c in ipairs(chars) do
+    local mapped = map_tbl[c.ch]
     if not mapped then
       ok = false
       break
@@ -367,7 +377,7 @@ local function map_script(body, map_tbl, fallback_prefix)
   if ok then
     return table.concat(out)
   end
-  if #inner == 1 then
+  if #chars == 1 then
     return fallback_prefix .. inner
   end
   return fallback_prefix .. "(" .. inner .. ")"
@@ -377,17 +387,19 @@ end
 ---@param tex string
 ---@return string
 function M.tex_to_unicode(tex)
-  local s = vim.trim(tostring(tex or ""))
+  local s = vim.trim(tostring(tex or ""):gsub("%z", ""))
   if s == "" then
     return ""
   end
 
-  s = s:gsub("[\r\n]+", " ")
-  s = s:gsub("\\[lL]eft%s*", ""):gsub("\\[rR]ight%s*", "")
-  s = s:gsub("\\bigg?[lr]?%s*", ""):gsub("\\Bigg?[lr]?%s*", "")
+  s = s:gsub("[%z\r\n]+", " ")
+  s = s:gsub("\\[lL]eft([^A-Za-z])", "%1"):gsub("\\[lL]eft$", "")
+  s = s:gsub("\\[rR]ight([^A-Za-z])", "%1"):gsub("\\[rR]ight$", "")
+  s = s:gsub("\\bigg?[lr]?([^A-Za-z])", "%1"):gsub("\\bigg?[lr]?$", "")
+  s = s:gsub("\\Bigg?[lr]?([^A-Za-z])", "%1"):gsub("\\Bigg?[lr]?$", "")
   s = s:gsub("\\quad", " "):gsub("\\qquad", "  ")
   s = s:gsub("\\[,;:!]", " ")
-  s = s:gsub("\\|%s", "‖")
+  s = s:gsub("\\|", "‖")
 
   -- Transform structured commands with balanced brace groups
   local function transform(str)
@@ -418,10 +430,21 @@ function M.tex_to_unicode(tex)
             end
           elseif cmd == "sqrt" then
             while after <= n and str:sub(after, after):match("%s") do after = after + 1 end
+            local root_idx = nil
+            if str:sub(after, after) == "[" then
+              local close_br = str:find("]", after + 1, true)
+              if close_br then
+                root_idx = transform(vim.trim(str:sub(after + 1, close_br - 1)))
+                after = close_br + 1
+                while after <= n and str:sub(after, after):match("%s") do after = after + 1 end
+              end
+            end
             local arg, p1 = extract_brace_group(str, after)
             if arg then
               local inner = transform(vim.trim(arg))
-              table.insert(out, (#inner <= 1 and ("√" .. inner) or ("√(" .. inner .. ")")))
+              local prefix = root_idx and (map_script(root_idx, TEX_SUPER, "^") .. "√") or "√"
+              local char_cnt = vim.fn.strchars(inner)
+              table.insert(out, (char_cnt <= 1 and (prefix .. inner) or (prefix .. "(" .. inner .. ")")))
               i = p1
             else
               table.insert(out, "√")
@@ -492,8 +515,23 @@ function M.tex_to_unicode(tex)
             i = i + 1
           end
         elseif j <= n then
-          table.insert(out, map_script(str:sub(j, j), map_tbl, fallback_pref))
-          i = j + 1
+          if str:sub(j, j) == "\\" then
+            local sym_cmd = str:match("^\\([A-Za-z]+)", j)
+            if sym_cmd then
+              local sym_val = transform("\\" .. sym_cmd)
+              table.insert(out, map_script(sym_val, map_tbl, fallback_pref))
+              i = j + 1 + #sym_cmd
+            else
+              local esc_c = str:sub(j + 1, j + 1)
+              table.insert(out, map_script(esc_c, map_tbl, fallback_pref))
+              i = j + 2
+            end
+          else
+            local ch1 = vim.fn.strcharpart(str:sub(j), 0, 1)
+            if ch1 == "" then ch1 = str:sub(j, j) end
+            table.insert(out, map_script(ch1, map_tbl, fallback_pref))
+            i = j + #ch1
+          end
         else
           table.insert(out, ch)
           i = i + 1
@@ -714,10 +752,22 @@ function M.parse_inline(text, ref_defs, depth, inline_ctx)
         append_str("$", nil)
         i = i + 1
       end
-    -- Inline `code`
+    -- Inline `code` (exact backtick run length)
     elseif ch == "`" then
       local ticks = text:match("^(`+)", i)
-      local close_s, close_e = text:find(ticks, i + #ticks, true)
+      local pos_bt = i + #ticks
+      local close_s, close_e = nil, nil
+      while pos_bt <= n do
+        local cs, ce = text:find("`+", pos_bt)
+        if not cs then
+          break
+        end
+        if (ce - cs + 1) == #ticks then
+          close_s, close_e = cs, ce
+          break
+        end
+        pos_bt = ce + 1
+      end
       if close_s then
         local inner = text:sub(i + #ticks, close_s - 1)
         append_str(inner, "PyoMdCode", 214)
@@ -751,17 +801,7 @@ function M.parse_inline(text, ref_defs, depth, inline_ctx)
           if href and href ~= "" then
             append_link_parsed(clean_inner ~= "" and clean_inner or href, vim.trim(href))
           elseif clean_inner ~= "" then
-            local child = (depth < 2)
-              and M.parse_inline(clean_inner, ref_defs, depth + 1)
-              or { text = clean_inner, spans = {} }
-            local base = out_len
-            if child.text ~= "" then
-              table.insert(out, child.text)
-              out_len = out_len + #child.text
-              for _, sp in ipairs(child.spans or {}) do
-                table.insert(spans, { col = base + sp.col, end_col = base + sp.end_col, hl = sp.hl, priority = sp.priority })
-              end
-            end
+            append_nested(clean_inner, nil, 210, inline_ctx)
           end
           i = close_e + 1
         else
@@ -825,8 +865,25 @@ function M.parse_inline(text, ref_defs, depth, inline_ctx)
     -- **bold** or __bold__
     elseif text:sub(i, i + 1) == "**" or text:sub(i, i + 1) == "__" then
       local mark = text:sub(i, i + 1)
-      local close_s = text:find(mark, i + 2, true)
-      if close_s and close_s > i + 2 then
+      local prev_ok = (mark == "**") or (i == 1) or not text:sub(i - 1, i - 1):match("[%w_]")
+      local close_s = nil
+      if prev_ok then
+        local sp = i + 2
+        while sp <= n do
+          local cs = text:find(mark, sp, true)
+          if not cs then
+            break
+          end
+          local after = (cs + 1 < n) and text:sub(cs + 2, cs + 2) or ""
+          local end_ok = (mark == "**") or (after == "" or not after:match("[%w_]"))
+          if end_ok and cs > i + 2 then
+            close_s = cs
+            break
+          end
+          sp = cs + 1
+        end
+      end
+      if close_s then
         append_nested(text:sub(i + 2, close_s - 1), "PyoMdBold", 208, inline_ctx)
         i = close_s + 2
       else
@@ -837,7 +894,7 @@ function M.parse_inline(text, ref_defs, depth, inline_ctx)
     elseif text:sub(i, i + 1) == "~~" then
       local close_s = text:find("~~", i + 2, true)
       if close_s and close_s > i + 2 then
-        append_str(text:sub(i + 2, close_s - 1), "PyoMdStrike")
+        append_nested(text:sub(i + 2, close_s - 1), "PyoMdStrike", 208, inline_ctx)
         i = close_s + 2
       else
         append_str("~~", nil)
@@ -859,7 +916,7 @@ function M.parse_inline(text, ref_defs, depth, inline_ctx)
           close_s = text:find(ch, close_s + 1, true)
         end
         if close_s then
-          append_str(text:sub(i + 1, close_s - 1), "PyoMdItalic")
+          append_nested(text:sub(i + 1, close_s - 1), "PyoMdItalic", 208, inline_ctx)
           i = close_s + 1
         else
           append_str(ch, nil)
@@ -1192,22 +1249,24 @@ function M.render_code_box(code_src, lang, header_left, header_right, status_hl,
     local ok_p, parser = pcall(vim.treesitter.get_string_parser, src, ts_lang)
     local ok_q, query = pcall(vim.treesitter.query.get, ts_lang, "highlights")
     if ok_p and parser and ok_q and query then
-      local trees = parser:parse()
-      if trees and trees[1] then
+      local ok_parse, trees = pcall(parser.parse, parser)
+      if ok_parse and trees and trees[1] then
         local root = trees[1]:root()
-        for id, node in query:iter_captures(root, src, 0, -1) do
-          local hl_group = "@" .. query.captures[id] .. "." .. ts_lang
-          local sr, sc, er, ec = node:range()
-          for row = sr, er do
-            local cl = code_lines[row + 1] or ""
-            local s_col = (row == sr) and sc or 0
-            local e_col = (row == er) and ec or #cl
-            if e_col > s_col then
-              per_row_hls[row] = per_row_hls[row] or {}
-              table.insert(per_row_hls[row], { col = s_col, end_col = e_col, hl = hl_group })
+        pcall(function()
+          for id, node in query:iter_captures(root, src, 0, -1) do
+            local hl_group = "@" .. query.captures[id] .. "." .. ts_lang
+            local sr, sc, er, ec = node:range()
+            for row = sr, er do
+              local cl = code_lines[row + 1] or ""
+              local s_col = (row == sr) and sc or 0
+              local e_col = (row == er) and ec or #cl
+              if e_col > s_col then
+                per_row_hls[row] = per_row_hls[row] or {}
+                table.insert(per_row_hls[row], { col = s_col, end_col = e_col, hl = hl_group })
+              end
             end
           end
-        end
+        end)
       end
     end
   end
@@ -1299,17 +1358,35 @@ local function split_table_row(line)
     s = s:sub(2)
   end
   if s:sub(-1) == "|" then
-    s = s:sub(1, -2)
+    local bs = 0
+    local k = #s - 1
+    while k >= 1 and s:sub(k, k) == "\\" do
+      bs = bs + 1
+      k = k - 1
+    end
+    if (bs % 2) == 0 then
+      s = s:sub(1, -2)
+    end
   end
   local cells = {}
   local cur = {}
+  local in_bt = nil
   local i = 1
   while i <= #s do
     local ch = s:sub(i, i)
-    if ch == "\\" and i < #s and s:sub(i + 1, i + 1) == "|" then
+    local bt = s:match("^(`+)", i)
+    if bt then
+      if not in_bt then
+        in_bt = #bt
+      elseif #bt == in_bt then
+        in_bt = nil
+      end
+      table.insert(cur, bt)
+      i = i + #bt
+    elseif ch == "\\" and i < #s and s:sub(i + 1, i + 1) == "|" then
       table.insert(cur, "|")
       i = i + 2
-    elseif ch == "|" then
+    elseif ch == "|" and not in_bt then
       table.insert(cells, vim.trim(table.concat(cur)))
       cur = {}
       i = i + 1
@@ -1532,11 +1609,12 @@ local function render_image_block(alt, src, width, ctx)
   if not is_remote and vim.fn.filereadable(resolved) == 1 then
     local f = io.open(resolved, "rb")
     if f then
-      local raw = f:read("*a")
-      f:close()
-      if raw and raw:sub(1, 4) == "\137PNG" then
-        b64 = vim.base64.encode(raw)
+      local hdr = f:read(8)
+      if hdr == "\137PNG\r\n\26\n" then
+        local rest = f:read("*a") or ""
+        b64 = vim.base64.encode(hdr .. rest)
       end
+      f:close()
     end
 
     if not b64 and CONVERTIBLE_IMAGE_EXTS[ext] and ctx.use_driver_images then
@@ -1749,6 +1827,45 @@ local function match_standalone_anchor(line)
   return parse_html_attr(attrs, "id") or parse_html_attr(attrs, "name")
 end
 
+local function match_fence_open(line)
+  if type(line) ~= "string" then
+    return nil
+  end
+  return line:match("^%s*(```+)[^`]*$") or line:match("^%s*(~~~+)")
+end
+
+local function match_standalone_image(line)
+  local s = vim.trim(line or "")
+  if s:sub(1, 2) ~= "![" then
+    return nil, nil
+  end
+  local close_b = find_matching_bracket(s, 2)
+  if not close_b or s:sub(close_b + 1, close_b + 1) ~= "(" then
+    return nil, nil
+  end
+  local url, close_p = parse_link_dest(s, close_b + 1)
+  if not url or close_p ~= #s then
+    return nil, nil
+  end
+  return s:sub(3, close_b - 1), url
+end
+
+local function has_unescaped_dd(s)
+  local i = 1
+  local n = #s
+  while i <= n do
+    local ch = s:sub(i, i)
+    if ch == "\\" then
+      i = i + 2
+    elseif s:sub(i, i + 1) == "$$" then
+      return true
+    else
+      i = i + 1
+    end
+  end
+  return false
+end
+
 local function extract_ref_defs(raw_lines)
   local defs = {}
   local ref_lines = {}
@@ -1756,8 +1873,8 @@ local function extract_ref_defs(raw_lines)
   local n = #(raw_lines or {})
   while i <= n do
     local line = raw_lines[i]
-    if line:match("^%s*```") or line:match("^%s*~~~") then
-      local fence = line:match("^%s*(```+)") or line:match("^%s*(~~~+)")
+    local fence = match_fence_open(line)
+    if fence then
       local fence_ch = fence:sub(1, 1)
       i = i + 1
       while i <= n do
@@ -1827,13 +1944,13 @@ local function consume_math_block(lines, i)
     return nil, i
   end
 
-  local single_dd = line:match("^%s*%$%$(.-)%$%$[%.,;:%?!%s]*$")
-  if single_dd ~= nil and not single_dd:find("$$", 1, true) then
+  local single_dd, single_post = line:match("^%s*%$%$(.-)%$%$(.*)$")
+  if single_dd ~= nil and not has_unescaped_dd(single_dd) and (single_post or ""):match("^[%.,;:%?!%s]*$") then
     return vim.trim(single_dd), i + 1
   end
 
   local first_rest = line:match("^%s*%$%$(.*)$")
-  if first_rest ~= nil then
+  if first_rest ~= nil and not has_unescaped_dd(first_rest) then
     local mlines = {}
     if vim.trim(first_rest) ~= "" then
       table.insert(mlines, first_rest)
@@ -1842,7 +1959,7 @@ local function consume_math_block(lines, i)
     while j <= n do
       local cur = lines[j]
       local close_pre = cur:match("^(.-)%$%$[%.,;:%?!%s]*$")
-      if close_pre ~= nil then
+      if close_pre ~= nil and not has_unescaped_dd(close_pre) then
         if vim.trim(close_pre) ~= "" then
           table.insert(mlines, close_pre)
         end
@@ -1892,14 +2009,46 @@ local function consume_math_block(lines, i)
 end
 
 local function split_inline_dd(line)
-  if not line then
+  if type(line) ~= "string" or line == "" then
     return nil
   end
-  local pre, inner, post = line:match("^(.-)%$%$(.-)%$%$(.*)$")
-  if pre ~= nil then
-    inner = vim.trim(inner or "")
-    if inner ~= "" then
-      return vim.trim(pre), inner, vim.trim(post or "")
+  local n = #line
+  local i = 1
+  local open_s = nil
+  while i <= n do
+    local ch = line:sub(i, i)
+    if ch == "\\" then
+      i = i + 2
+    elseif not open_s and ch == "`" then
+      local ticks = line:match("^(`+)", i)
+      local pos_bt = i + #ticks
+      local close_e = nil
+      while pos_bt <= n do
+        local cs, ce = line:find("`+", pos_bt)
+        if not cs then
+          break
+        end
+        if (ce - cs + 1) == #ticks then
+          close_e = ce
+          break
+        end
+        pos_bt = ce + 1
+      end
+      i = close_e and (close_e + 1) or (i + #ticks)
+    elseif line:sub(i, i + 1) == "$$" then
+      if not open_s then
+        open_s = i
+        i = i + 2
+      else
+        local inner = vim.trim(line:sub(open_s + 2, i - 1))
+        if inner ~= "" then
+          return vim.trim(line:sub(1, open_s - 1)), inner, vim.trim(line:sub(i + 2))
+        end
+        open_s = nil
+        i = i + 2
+      end
+    else
+      i = i + 1
     end
   end
   return nil
@@ -1937,8 +2086,8 @@ function M.count_math_blocks(raw_lines)
   local n = #(raw_lines or {})
   while i <= n do
     local line = raw_lines[i]
-    if line:match("^%s*```") or line:match("^%s*~~~") then
-      local fence = line:match("^%s*(```+)") or line:match("^%s*(~~~+)")
+    local fence = match_fence_open(line)
+    if fence then
       local fence_ch = fence:sub(1, 1)
       i = i + 1
       while i <= n do
@@ -1982,10 +2131,13 @@ local function is_block_start(lines, i)
   if not line or line:match("^%s*$") then
     return true
   end
-  if line:match("^%s*```") or line:match("^%s*~~~") then
+  if match_fence_open(line) then
     return true
   end
-  if line:match("^%s*%$%$") or match_standalone_math_env(line) ~= nil or match_single_dollar_math(line) or split_inline_dd(line) ~= nil then
+  if (line:match("^%s*%$%$") and not has_unescaped_dd(line:match("^%s*%$%$(.*)$") or ""))
+    or match_standalone_math_env(line) ~= nil
+    or match_single_dollar_math(line)
+    or split_inline_dd(line) ~= nil then
     return true
   end
   if match_heading(line) or is_html_spacer_line(line) or match_standalone_anchor(line) ~= nil then
@@ -2003,7 +2155,7 @@ local function is_block_start(lines, i)
   if line:match("^%s*[%-%*%+]%s+") or line:match("^%s*%d+[%.%)]%s+") then
     return true
   end
-  if line:match("^%s*!%[.-%]%(.-%)%s*$") or match_html_image(line) ~= nil then
+  if match_standalone_image(line) ~= nil or match_html_image(line) ~= nil then
     return true
   end
   if line:match("^%s*|.*|%s*$") and lines[i + 1] and parse_alignments(lines[i + 1]) then
@@ -2016,6 +2168,11 @@ end
 ---@param raw_lines string[]
 ---@param ctx table
 function M.render(raw_lines, ctx)
+  local clean_lines = {}
+  for idx, l in ipairs(raw_lines or {}) do
+    clean_lines[idx] = type(l) == "string" and (l:gsub("[%z\r]", "")) or tostring(l or ""):gsub("[%z\r]", "")
+  end
+  raw_lines = clean_lines
   local width = ctx.width or 80
   local ref_defs, ref_lines = extract_ref_defs(raw_lines)
   ctx.ref_defs = vim.tbl_extend("force", ctx.ref_defs or {}, ref_defs)
@@ -2050,8 +2207,8 @@ function M.render(raw_lines, ctx)
       i = i + 1
 
     -- Fenced code block ``` or ~~~
-    elseif line:match("^%s*```") or line:match("^%s*~~~") then
-      local fence = line:match("^%s*(```+)") or line:match("^%s*(~~~+)")
+    elseif match_fence_open(line) then
+      local fence = match_fence_open(line)
       local fence_ch = fence:sub(1, 1)
       local info_str = vim.trim(line:gsub("^%s*" .. fence, "", 1))
       local lang = info_str:match("^(%S+)") or "text"
@@ -2070,9 +2227,22 @@ function M.render(raw_lines, ctx)
       M.render_code_box(table.concat(block, "\n"), lang, label, nil, nil, width, ctx)
 
     -- Display math $$...$$ (single or multi-line), standalone \begin{...}, or $...$
-    elseif (line:match("^%s*%$%$") and not (line:match("^%s*%$%$(.-)%$%$") and not (select(3, split_inline_dd(line)) or ""):match("^[%.,;:%?!%s]*$")))
-      or match_standalone_math_env(line) ~= nil
-      or match_single_dollar_math(line) then
+    elseif (function()
+      if match_standalone_math_env(line) ~= nil or match_single_dollar_math(line) then
+        return true
+      end
+      local dd_rest = line:match("^%s*%$%$(.*)$")
+      if dd_rest ~= nil then
+        if not has_unescaped_dd(dd_rest) then
+          return true
+        end
+        local pre, _, post = split_inline_dd(line)
+        if pre == "" and (post or ""):match("^[%.,;:%?!%s]*$") and not has_unescaped_dd(post or "") then
+          return true
+        end
+      end
+      return false
+    end)() then
       local tex_body, next_i = consume_math_block(raw_lines, i)
       if tex_body and tex_body ~= "" then
         render_math_block(tex_body, width, ctx)
@@ -2108,6 +2278,14 @@ function M.render(raw_lines, ctx)
               table.insert(ctx.lines, pl)
               table.insert(ctx.hl_ops, { line = lidx - 1, col = 0, end_col = #pl, hl = img.hl, priority = 200 })
             end
+            for _, aid in ipairs(parsed.inline_anchors or {}) do
+              register_anchor(ctx, aid, heading_start_line, true)
+            end
+            if parsed.links and parsed.links[1] then
+              for ln = heading_start_line, #ctx.lines do
+                ctx.link_lines[ln] = ctx.link_lines[ln] or parsed.links[1].url
+              end
+            end
             rendered_img = true
           end
         elseif cached == nil and ctx.pending_driver_blocks then
@@ -2129,8 +2307,8 @@ function M.render(raw_lines, ctx)
       i = i + 1
 
     -- Standalone image ![alt](src) or <img src="..." ... />
-    elseif line:match("^%s*!%[.-%]%(.-%)%s*$") then
-      local alt, src = line:match("^%s*!%[(.-)%]%((.-)%)%s*$")
+    elseif match_standalone_image(line) ~= nil then
+      local alt, src = match_standalone_image(line)
       render_image_block(alt or "", src or "", width, ctx)
       i = i + 1
     elseif match_html_image(line) ~= nil then

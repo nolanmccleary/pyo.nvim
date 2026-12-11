@@ -18,7 +18,8 @@ Here is an example:
 ## Features
 
 - **Native `.ipynb` Editing & Ephemeral Session Execution**:
-  - Edits `.ipynb` files directly with zero shadow files; only code cells are numbered (`1..N`).
+  - Edits `.ipynb` files directly with zero shadow files (including a virtual `.py` LSP bridge so `pyright`, `pylsp`, or `ruff` work seamlessly without shadow files on disk); only code cells are numbered (`1..N`).
+  - Plaintext `.ipynb` highlighting combines native Python highlighting in code cells with portable, colorscheme-aware Markdown and LaTeX (`$...$`, `$$...$$`, `\begin{...}`) highlighting in markdown cells.
   - `:Jstart` spawns a session-bound kernel manager (`python/pyo_server.py`) that prepends `<repo_root>`, `<repo_root>/src`, and `<notebook_dir>` to `PYTHONPATH`.
   - If `<repo_root>/requirements.txt` exists, creates a strictly ephemeral temporary virtualenv outside the repo for the session and removes it on `:Jstop`, `VimLeavePre`, `SIGHUP`, or Neovim exit.
   - `:Jr <N>` analyzes preceding cells via Python AST and auto-executes unexecuted/edited prerequisites (`:Jr! <N>` and reverse ranges like `:Jr 3-1` skip prerequisite resolution).
@@ -148,6 +149,9 @@ require("pyo").setup({
   max_image_rows = 22,          -- max terminal rows per rendered image
   graphics = "auto",            -- "auto" | "kitty" | "off"
   tmux_auto_passthrough = true, -- automatically run `tmux set -p allow-passthrough on`
+  lsp = {
+    enabled = true,             -- virtual .py LSP bridge for .ipynb buffers
+  },
   latex = {
     default_scale = 1.0,
     min_scale = 0.5,

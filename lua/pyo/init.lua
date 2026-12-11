@@ -6,6 +6,7 @@ local commands = require("pyo.commands")
 local driver = require("pyo.driver")
 local fonts = require("pyo.fonts")
 local graphics = require("pyo.graphics")
+local lsp_bridge = require("pyo.lsp")
 local render = require("pyo.render")
 local server = require("pyo.server")
 
@@ -19,6 +20,9 @@ local defaults = {
   max_image_rows = 22,
   graphics = "auto", -- "auto" | "kitty" | "off"
   tmux_auto_passthrough = true,
+  lsp = {
+    enabled = true,
+  },
   latex = {
     default_scale = 1.0,
     min_scale = 0.5,
@@ -49,6 +53,7 @@ function M.setup(opts)
   graphics.setup(cfg)
   driver.setup(cfg)
   fonts.setup(cfg)
+  lsp_bridge.setup(cfg)
   buffer.setup(cfg)
 
   if M._did_setup then
@@ -81,6 +86,9 @@ function M.setup(opts)
     group = aug,
     pattern = "*.ipynb",
     callback = function(args)
+      if type(args.match) == "string" and args.match:match("^[%w+.-]+://") then
+        return
+      end
       local filepath = vim.fn.fnamemodify(args.match, ":p")
       buffer.on_buf_read(args.buf, filepath)
     end,
@@ -90,6 +98,9 @@ function M.setup(opts)
     group = aug,
     pattern = "*.ipynb",
     callback = function(args)
+      if type(args.match) == "string" and args.match:match("^[%w+.-]+://") then
+        return
+      end
       local filepath = vim.fn.fnamemodify(args.match, ":p")
       buffer.on_buf_write(args.buf, filepath)
     end,
@@ -99,6 +110,9 @@ function M.setup(opts)
     group = aug,
     pattern = { "*.md", "*.markdown" },
     callback = function(args)
+      if type(args.match) == "string" and args.match:match("^[%w+.-]+://") then
+        return
+      end
       local filepath = vim.fn.fnamemodify(args.match, ":p")
       buffer.attach_markdown(args.buf, filepath)
     end,
@@ -106,14 +120,17 @@ function M.setup(opts)
 
   vim.api.nvim_create_autocmd("BufFilePost", {
     group = aug,
-    pattern = { "*.ipynb", "*.md", "*.markdown" },
+    pattern = "*",
     callback = function(args)
+      if type(args.match) == "string" and args.match:match("^[%w+.-]+://") then
+        return
+      end
       local filepath = vim.fn.fnamemodify(args.match, ":p")
       buffer.on_buf_rename(args.buf, filepath)
     end,
   })
 
-  vim.api.nvim_create_autocmd("BufUnload", {
+  vim.api.nvim_create_autocmd({ "BufDelete", "BufWipeout" }, {
     group = aug,
     callback = function(args)
       buffer.on_buf_unload(args.buf)
@@ -147,6 +164,7 @@ function M.setup(opts)
   vim.api.nvim_create_autocmd("VimLeavePre", {
     group = aug,
     callback = function()
+      lsp_bridge.cleanup_all()
       driver.stop()
       graphics.cleanup_all()
       server.stop({ silent = true, detach_cleanup = true })

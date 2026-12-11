@@ -39,6 +39,9 @@ local fonts_waiters = {} -- req_id -> { fn... }
 function M.setup(opts)
   opts = opts or {}
   python_override = opts.python_path
+  unavailable = false
+  crash_count = 0
+  resolved_python = nil
   local d = opts.driver or {}
   driver_opts = {
     enabled = (d.enabled ~= false),
@@ -282,10 +285,33 @@ local function ensure_started()
         running = false
         job_id = nil
         in_flight = {}
+        local old_pending = pending_reqs
         pending_reqs = {}
+        local old_key_waiters = key_waiters
         key_waiters = {}
         local pending_fonts = fonts_waiters
         fonts_waiters = {}
+        local cbs_to_run = {}
+        local seen_cb = {}
+        for _, pr in pairs(old_pending) do
+          for _, fn in ipairs(pr.callbacks or {}) do
+            if not seen_cb[fn] then
+              seen_cb[fn] = true
+              table.insert(cbs_to_run, fn)
+            end
+          end
+        end
+        for _, waiters in pairs(old_key_waiters) do
+          for _, fn in ipairs(waiters) do
+            if not seen_cb[fn] then
+              seen_cb[fn] = true
+              table.insert(cbs_to_run, fn)
+            end
+          end
+        end
+        for _, fn in ipairs(cbs_to_run) do
+          pcall(fn)
+        end
         for _, waiters in pairs(pending_fonts) do
           for _, fn in ipairs(waiters) do
             pcall(fn, {})

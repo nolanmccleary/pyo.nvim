@@ -184,7 +184,7 @@ end
 local function parse_latex_scale(raw)
   local val = tonumber(raw)
   local min_s, max_s = buffer.get_latex_bounds()
-  if not val or val < min_s or val > max_s then
+  if not val or val ~= val or val < min_s or val > max_s then
     return nil
   end
   return val
@@ -194,7 +194,7 @@ end
 ---@param args_str string|nil
 ---@return boolean, string|nil
 function M.set_latex_scale(args_str)
-  local trimmed = vim.trim(args_str or "")
+  local trimmed = vim.trim(tostring(args_str or ""))
   local bounds = fmt_bounds()
   if trimmed == "" then
     vim.notify(

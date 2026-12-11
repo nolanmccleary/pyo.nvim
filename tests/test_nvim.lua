@@ -78,6 +78,31 @@ assert_eq(#ranges, 2, "Expected 2 ranges")
 notebook.from_plaintext(nb, plines)
 local reserialized = notebook.serialize_ipynb(nb)
 assert_true(reserialized:find('"x = 1 + 2\\n"', 1, true) ~= nil, "Notebook round-trip preserved code")
+assert_true(reserialized:find('"x\\n"', 1, true) ~= nil, "Notebook round-trip must preserve trailing newline on last source line")
+
+-- Trailing blank line inside markdown source (e.g. ["$$a = b$$\n", "\n"]) must round-trip losslessly
+local nl_nb_json = [[{
+ "cells": [
+  {
+   "cell_type": "markdown",
+   "id": "md-blank-tail",
+   "metadata": {},
+   "source": [
+    "$$a = b$$\n",
+    "\n"
+   ]
+  }
+ ],
+ "metadata": {},
+ "nbformat": 4,
+ "nbformat_minor": 5
+}]]
+local nl_nb = assert(notebook.parse_ipynb(nl_nb_json))
+local nl_pt = notebook.to_plaintext(nl_nb)
+notebook.from_plaintext(nl_nb, nl_pt)
+local nl_ser = notebook.serialize_ipynb(nl_nb)
+assert_true(nl_ser:find('"$$a = b$$\\n",\n    "\\n"', 1, true) ~= nil,
+  "Markdown trailing blank line must round-trip losslessly:\n" .. nl_ser)
 
 local _, rerr = notebook.parse_range("", 2)
 assert_true(rerr ~= nil and rerr:find(":Jr", 1, true) ~= nil, "Expected uppercase :Jr in usage error: " .. tostring(rerr))
@@ -614,6 +639,588 @@ assert_eq(s1_nb.cells[1].source, "z = 123")
 vim.cmd("saveas " .. vim.fn.fnameescape(save2))
 local st_after_saveas = require("pyo.buffer").get_state(vim.api.nvim_get_current_buf())
 assert_true(st_after_saveas ~= nil and st_after_saveas.filepath:find("renamed.ipynb", 1, true) ~= nil, "saveas must update state.filepath")
+vim.api.nvim_buf_delete(vim.api.nvim_get_current_buf(), { force = true })
+
+-- 9. Virtual .py LSP bridge, URI guard, and notebook_to_plaintext helper
+local lsp_bridge = require("pyo.lsp")
+assert_true(lsp_bridge.is_enabled(), "LSP bridge must be enabled by default")
+
+local pt_in = {
+  "# %% [markdown]",
+  '"""',
+  "# %%",
+  "not python",
+  '"""',
+  "# %% [1]",
+  "x = 1",
+  "  %time y = x + 1",
+  's = """',
+  "%not_a_magic",
+  '"""',
+  "# %% [2]",
+  "%%bash",
+  "echo hi",
+  "# %% [3]",
+  "%%time",
+  "z = 2",
+}
+local py_out, mask = lsp_bridge.plaintext_to_python(pt_in)
+assert_eq(#py_out, #pt_in, "plaintext_to_python must preserve exact line count")
+assert_eq(#mask, #pt_in, "code_mask must match line count")
+for _, idx in ipairs({ 1, 2, 3, 4, 5, 6, 8, 12, 13, 14, 15, 16 }) do
+  assert_eq(mask[idx], false, "Expected mask=false at line " .. idx)
+end
+for _, idx in ipairs({ 7, 9, 10, 11, 17 }) do
+  assert_eq(mask[idx], true, "Expected mask=true at line " .. idx)
+end
+assert_eq(py_out[7], "x = 1")
+assert_eq(py_out[8], "  pass  # pyo:magic")
+assert_eq(py_out[10], "%not_a_magic", "Percent line inside multiline string must stay verbatim")
+assert_eq(py_out[13], "")
+assert_eq(py_out[14], "", "%%bash body must be masked")
+assert_eq(py_out[17], "z = 2", "%%time body must remain Python")
+
+local rw = lsp_bridge._rewrite_uris({
+  uri = "file:///virt.py",
+  changes = { ["file:///virt.py"] = { { newText = "x" } } },
+}, "file:///virt.py", "file:///real.ipynb")
+assert_eq(rw.uri, "file:///real.ipynb")
+assert_true(rw.changes["file:///real.ipynb"] ~= nil and rw.changes["file:///virt.py"] == nil,
+  "WorkspaceEdit.changes URI key must be rewritten")
+
+-- URI-prefixed *.ipynb names must NOT be hijacked by BufReadCmd
+local uri_buf = vim.api.nvim_create_buf(false, true)
+vim.api.nvim_buf_set_name(uri_buf, "virtual-scheme:///tmp/ignored.ipynb")
+vim.api.nvim_set_current_buf(uri_buf)
+vim.cmd("doautocmd BufReadCmd virtual-scheme:///tmp/ignored.ipynb")
+assert_true(require("pyo.buffer").get_state(uri_buf) == nil, "URI-prefixed .ipynb buffer must not be hijacked")
+vim.api.nvim_buf_delete(uri_buf, { force = true })
+
+-- End-to-end virtual .py LSP bridge test with in-process fake backend
+local lsp_dir = tmp_dir .. "/lsp_proj"
+vim.fn.mkdir(lsp_dir, "p")
+local lsp_nb = lsp_dir .. "/lsp_test.ipynb"
+write_text(lsp_nb, [[{
+ "cells": [
+  {"cell_type": "markdown", "id": "m1", "metadata": {}, "source": ["# Header\n"]},
+  {"cell_type": "code", "execution_count": 1, "id": "c1", "metadata": {}, "outputs": [], "source": ["alpha = 1\n", "beta = alpha + 1\n"]}
+ ],
+ "metadata": {}, "nbformat": 4, "nbformat_minor": 5
+}]])
+
+local backend_state = { dispatchers = nil, opened_uri = nil, latest_text = nil, seen_defs = {} }
+vim.lsp.config("fake_py_lsp", {
+  filetypes = { "python" },
+  root_dir = function(bufnr, on_dir)
+    if vim.api.nvim_buf_get_name(bufnr):find(lsp_dir, 1, true) then
+      on_dir(lsp_dir)
+    end
+  end,
+  cmd = function(dispatchers, _cfg)
+    backend_state.dispatchers = dispatchers
+    local closed = false
+    local nid = 0
+    return {
+      request = function(method, params, cb, notify_reply)
+        nid = nid + 1
+        local mid = nid
+        if method == "initialize" then
+          vim.schedule(function()
+            cb(nil, {
+              capabilities = {
+                textDocumentSync = 1,
+                hoverProvider = true,
+                definitionProvider = true,
+                completionProvider = { triggerCharacters = { "." } },
+              },
+              serverInfo = { name = "fake_py_lsp" },
+            })
+            if notify_reply then notify_reply(mid) end
+          end)
+        elseif method == "textDocument/definition" then
+          table.insert(backend_state.seen_defs, {
+            uri = params.textDocument and params.textDocument.uri,
+            text = backend_state.latest_text,
+          })
+          vim.schedule(function()
+            cb(nil, {
+              {
+                uri = params.textDocument.uri,
+                range = { start = { line = 4, character = 0 }, ["end"] = { line = 4, character = 5 } },
+              },
+            })
+            if notify_reply then notify_reply(mid) end
+          end)
+        elseif method == "textDocument/hover" then
+          vim.schedule(function()
+            cb(nil, { contents = { kind = "markdown", value = "fake hover" } })
+            if notify_reply then notify_reply(mid) end
+          end)
+        elseif method == "textDocument/completion" then
+          vim.schedule(function()
+            cb(nil, { isIncomplete = false, items = { { label = "fake_sym", kind = 6 } } })
+            if notify_reply then notify_reply(mid) end
+          end)
+        elseif method == "shutdown" then
+          vim.schedule(function()
+            cb(nil, vim.NIL)
+            if notify_reply then notify_reply(mid) end
+          end)
+        else
+          vim.schedule(function()
+            cb(nil, nil)
+            if notify_reply then notify_reply(mid) end
+          end)
+        end
+        return true, mid
+      end,
+      notify = function(method, params)
+        if method == "textDocument/didOpen" and params and params.textDocument then
+          backend_state.opened_uri = params.textDocument.uri
+          backend_state.latest_text = params.textDocument.text
+        elseif method == "textDocument/didChange" and params and params.contentChanges then
+          local last = params.contentChanges[#params.contentChanges]
+          if last and last.text ~= nil then
+            backend_state.latest_text = last.text
+          end
+        elseif method == "exit" and not closed then
+          closed = true
+          dispatchers.on_exit(0, 0)
+        end
+        return true
+      end,
+      is_closing = function() return closed end,
+      terminate = function()
+        if not closed then
+          closed = true
+          dispatchers.on_exit(0, 0)
+        end
+      end,
+    }
+  end,
+})
+vim.lsp.enable("fake_py_lsp")
+
+vim.cmd("edit " .. vim.fn.fnameescape(lsp_nb))
+local lsp_src = vim.api.nvim_get_current_buf()
+local vbuf = lsp_bridge.get_virtual_buf(lsp_src)
+assert_true(vbuf ~= nil and vim.api.nvim_buf_is_valid(vbuf), "Expected valid virtual .py buffer")
+assert_eq(vim.bo[vbuf].buflisted, false, "vbuf must stay unlisted")
+assert_eq(vim.bo[vbuf].buftype, "", "vbuf must have normal buftype for vim.lsp.enable")
+assert_eq(vim.bo[vbuf].filetype, "python", "vbuf must have filetype=python")
+assert_eq(vim.bo[vbuf].modified, false, "vbuf must stay unmodified")
+assert_eq(vim.fn.glob(lsp_dir .. "/.pyo_lsp_*"), "", "Virtual .py file must never be written to disk")
+
+local function has_client(buf, cname)
+  for _, c in ipairs(vim.lsp.get_clients({ bufnr = buf })) do
+    if c.name == cname then
+      return c
+    end
+  end
+  return nil
+end
+
+local ready_lsp = vim.wait(2000, function()
+  return has_client(vbuf, "fake_py_lsp") ~= nil
+    and has_client(lsp_src, "pyo_lsp") ~= nil
+    and has_client(lsp_src, "fake_py_lsp") == nil
+end, 20)
+assert_true(ready_lsp, "Expected pyo_lsp on src_buf and fake_py_lsp only on vbuf")
+
+-- Modify src_buf so sync must flush updated text before definition request
+local cur_lsp_lines = vim.api.nvim_buf_get_lines(lsp_src, 0, -1, false)
+cur_lsp_lines[#cur_lsp_lines] = "beta = alpha + 99"
+vim.api.nvim_buf_set_lines(lsp_src, 0, -1, false, cur_lsp_lines)
+
+local pyo_cli = assert(has_client(lsp_src, "pyo_lsp"))
+local def_done, def_res = false, nil
+pyo_cli:request("textDocument/definition", {
+  textDocument = { uri = vim.uri_from_bufnr(lsp_src) },
+  position = { line = 4, character = 8 },
+}, function(_, r)
+  def_res = r
+  def_done = true
+end, lsp_src)
+assert_true(vim.wait(1000, function() return def_done end, 10), "Timed out waiting for definition via pyo_lsp")
+assert_true(#backend_state.seen_defs == 1 and backend_state.seen_defs[1].uri == vim.uri_from_bufnr(vbuf),
+  "Backend must receive virtual .py URI")
+assert_true(backend_state.seen_defs[1].text:find("alpha + 99", 1, true) ~= nil,
+  "Virtual .py text must be synced synchronously before forwarded LSP request")
+assert_eq(def_res[1].uri, vim.uri_from_bufnr(lsp_src), "Returned Location URI must map back to .ipynb URI")
+
+local hov_done, hov_res = false, nil
+pyo_cli:request("textDocument/hover", {
+  textDocument = { uri = vim.uri_from_bufnr(lsp_src) },
+  position = { line = 4, character = 0 },
+}, function(_, r)
+  hov_res = r
+  hov_done = true
+end, lsp_src)
+assert_true(vim.wait(1000, function() return hov_done end, 10), "Timed out waiting for hover via pyo_lsp")
+assert_eq(hov_res.contents.value, "fake hover")
+
+local cmp_done, cmp_res = false, nil
+pyo_cli:request("textDocument/completion", {
+  textDocument = { uri = vim.uri_from_bufnr(lsp_src) },
+  position = { line = 4, character = 0 },
+}, function(_, r)
+  cmp_res = r
+  cmp_done = true
+end, lsp_src)
+assert_true(vim.wait(1000, function() return cmp_done end, 10), "Timed out waiting for completion via pyo_lsp")
+assert_eq(cmp_res.items[1].label, "fake_sym")
+
+-- Publish diagnostics on both markdown line (0) and code line (#cur_lsp_lines - 1)
+local code_diag_line = #cur_lsp_lines - 1
+backend_state.dispatchers.notification("textDocument/publishDiagnostics", {
+  uri = backend_state.opened_uri,
+  diagnostics = {
+    {
+      range = { start = { line = 0, character = 0 }, ["end"] = { line = 0, character = 3 } },
+      severity = 1,
+      message = "md noise",
+    },
+    {
+      range = { start = { line = code_diag_line, character = 0 }, ["end"] = { line = code_diag_line, character = 4 } },
+      severity = 1,
+      message = "real code error",
+    },
+  },
+})
+assert_true(vim.wait(1000, function() return #vim.diagnostic.get(lsp_src) > 0 end, 10),
+  "Expected mirrored code diagnostics on src_buf")
+local src_diags = vim.diagnostic.get(lsp_src)
+assert_eq(#src_diags, 1, "Markdown-line diagnostic must be filtered out")
+assert_eq(src_diags[1].message, "real code error")
+assert_eq(src_diags[1].lnum, code_diag_line)
+
+vim.api.nvim_buf_delete(lsp_src, { force = true })
+assert_eq(vim.api.nvim_buf_is_valid(vbuf), false, "Deleting src_buf must delete hidden virtual .py buffer")
+assert_eq(vim.fn.glob(lsp_dir .. "/.pyo_lsp_*"), "", "Unloading .ipynb must leave zero files on disk")
+vim.lsp.enable("fake_py_lsp", false)
+
+-- 10. Plaintext Markdown + LaTeX highlighting inside .ipynb buffers
+local hl_nb = tmp_dir .. "/hl_test.ipynb"
+write_text(hl_nb, [[{
+ "cells": [
+  {
+   "cell_type": "markdown",
+   "id": "mhl",
+   "metadata": {},
+   "source": [
+    "# Kalman Intro\n",
+    "State $x + \\alpha_k$ costs $5 and $10.\n",
+    "Display $$y = \\frac{a}{b}$$ here.\n",
+    "\\begin{aligned}\n",
+    "P &= F P F^T \\\\\n",
+    "K &= P H^T\n",
+    "\\end{aligned}\n"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": 1,
+   "id": "chl",
+   "metadata": {},
+   "outputs": [],
+   "source": ["x = 42  # $not_latex$\n"]
+  }
+ ],
+ "metadata": {}, "nbformat": 4, "nbformat_minor": 5
+}]])
+vim.cmd("edit " .. vim.fn.fnameescape(hl_nb))
+local hl_buf = vim.api.nvim_get_current_buf()
+local hl_ns = vim.api.nvim_get_namespaces()["pyo_plaintext_hl"]
+assert_true(hl_ns ~= nil, "Expected pyo_plaintext_hl namespace")
+local marks = vim.api.nvim_buf_get_extmarks(hl_buf, hl_ns, 0, -1, { details = true })
+assert_true(#marks > 0, "Expected plaintext Markdown/LaTeX extmarks on .ipynb buffer")
+
+local function has_hl_on_line(target_sub, hl_group)
+  local blines = vim.api.nvim_buf_get_lines(hl_buf, 0, -1, false)
+  local row0 = nil
+  for i, l in ipairs(blines) do
+    if l:find(target_sub, 1, true) then
+      row0 = i - 1
+      break
+    end
+  end
+  assert_true(row0 ~= nil, "Missing expected line matching: " .. target_sub)
+  for _, m in ipairs(marks) do
+    if m[2] == row0 and m[4] and m[4].hl_group == hl_group then
+      return true
+    end
+  end
+  return false
+end
+
+assert_true(has_hl_on_line("# Kalman Intro", "PyoMdH1"), "Heading must get PyoMdH1")
+assert_true(has_hl_on_line("State $x +", "PyoMdText"), "Prose line must get PyoMdText")
+assert_true(has_hl_on_line("State $x +", "PyoMdMath"), "Inline $x + \\alpha_k$ must get PyoMdMath")
+assert_true(has_hl_on_line("State $x +", "PyoMdMathDelim"), "Inline $ must get PyoMdMathDelim")
+assert_true(has_hl_on_line("State $x +", "PyoMdMathCmd"), "\\alpha must get PyoMdMathCmd")
+assert_true(has_hl_on_line("Display $$y =", "PyoMdMathCmd"), "\\frac must get PyoMdMathCmd")
+assert_true(has_hl_on_line("\\begin{aligned}", "PyoMdMathDelim"), "\\begin{aligned} must get PyoMdMathDelim")
+assert_true(has_hl_on_line("P &= F P F^T", "PyoMdMathOp"), "^ / & in aligned must get PyoMdMathOp")
+assert_true(has_hl_on_line("# %% [1]", "PyoCellHeader"), "Code cell header must get PyoCellHeader")
+assert_true(not has_hl_on_line("x = 42", "PyoMdText"), "Code cell body must NOT get PyoMdText")
+assert_true(not has_hl_on_line("x = 42", "PyoMdMath"), "Code cell body must NOT get PyoMdMath")
+
+-- Currency '$5 and $10' span must NOT get PyoMdMath
+local cur_row0 = nil
+for i, l in ipairs(vim.api.nvim_buf_get_lines(hl_buf, 0, -1, false)) do
+  if l:find("costs $5 and $10", 1, true) then
+    cur_row0 = i - 1
+    local cs = l:find("$5 and $10", 1, true) - 1
+    for _, m in ipairs(marks) do
+      if m[2] == cur_row0 and m[4] and m[4].hl_group == "PyoMdMath" then
+        assert_true(m[3] < cs, "Currency '$5 and $10' must not be highlighted as PyoMdMath")
+      end
+    end
+  end
+end
+assert_true(cur_row0 ~= nil, "Missing currency test line")
+vim.api.nvim_buf_delete(hl_buf, { force = true })
+
+-- 11. Parser & codec hardening regressions:
+-- 11a. Refuse nbformat v3 / worksheets-only notebooks and JSON array roots
+local v3_json = '{"nbformat":3,"nbformat_minor":0,"metadata":{},"worksheets":[{"cells":[{"cell_type":"code","input":["x=1"]}]}]}'
+local v3_nb, v3_err = notebook.parse_ipynb(v3_json)
+assert_true(v3_nb == nil, "v3 notebook must be refused")
+assert_true(v3_err:lower():find("upgrade", 1, true) ~= nil and v3_err:find("v4", 1, true) ~= nil, "v3 error must ask user to upgrade to v4")
+
+local arr_nb, arr_err = notebook.parse_ipynb('[1, 2, 3]')
+assert_true(arr_nb == nil and arr_err ~= nil, "Top-level JSON array must be refused")
+local empty_arr_nb, empty_arr_err = notebook.parse_ipynb('[]')
+assert_true(empty_arr_nb == nil and empty_arr_err ~= nil, "Empty JSON array [] must be refused")
+
+-- Opening a v3 file must lock the buffer readonly and refuse to overwrite disk on write
+local v3_path = tmp_dir .. "/legacy_v3.ipynb"
+write_text(v3_path, v3_json)
+local ok_v3_edit, err_v3_edit = pcall(vim.cmd, "edit " .. vim.fn.fnameescape(v3_path))
+assert_true(not ok_v3_edit, "Opening v3 notebook should surface error notification")
+assert_true(tostring(err_v3_edit):find("Unsupported nbformat v3", 1, true) ~= nil, "Error should mention nbformat v3")
+local v3_buf = vim.api.nvim_get_current_buf()
+assert_true(vim.b[v3_buf].pyo_read_failed == true, "Failed v3 read must set pyo_read_failed")
+assert_true(vim.bo[v3_buf].modifiable == false and vim.bo[v3_buf].readonly == true, "Failed v3 buffer must be readonly/non-modifiable")
+assert_true(vim.bo[v3_buf].modified == false, "Failed v3 buffer must not be modified")
+local buffer_mod = require("pyo.buffer")
+buffer_mod.on_buf_write(v3_buf, v3_path)
+pcall(vim.cmd, "write!")
+assert_eq(table.concat(vim.fn.readfile(v3_path, "b"), "\n"), v3_json, "Write after failed v3 read must leave disk untouched")
+vim.api.nvim_buf_delete(v3_buf, { force = true })
+
+-- 11b. # %% inside Python triple-quoted strings in code cells must not split cells across notebook/lsp/render
+local py_triple_lines = {
+  "# %% [1]",
+  's = """',
+  "# %% [2] fake header",
+  '"""',
+  "a = '''",
+  "# %% fake single-triple header",
+  "'''",
+  "",
+  "# %% [2]",
+  "z = 3",
+}
+local py_nb = assert(notebook.parse_ipynb(""))
+local py_ranges = notebook.from_plaintext(py_nb, py_triple_lines)
+assert_eq(#py_nb.cells, 2, "# %% inside Python triple-quotes must not split code cell")
+assert_eq(#py_ranges, 2)
+assert_true(py_nb.cells[1].source:find("# %% [2] fake header", 1, true) ~= nil, "Fake header must stay inside cell 1 source")
+
+local lsp_py, lsp_mask = require("pyo.lsp").plaintext_to_python(py_triple_lines)
+assert_eq(lsp_py[3], "# %% [2] fake header", "LSP virtual python must preserve # %% inside Python string")
+assert_true(lsp_mask[3] == true, "Line inside Python triple-quoted string must keep code_mask=true")
+assert_eq(lsp_py[6], "# %% fake single-triple header")
+assert_true(lsp_mask[6] == true)
+
+local py_hl_buf = vim.api.nvim_create_buf(false, true)
+vim.api.nvim_buf_set_lines(py_hl_buf, 0, -1, false, py_triple_lines)
+require("pyo.render").highlight_plaintext(py_hl_buf)
+local py_hl_marks = vim.api.nvim_buf_get_extmarks(py_hl_buf, hl_ns, 0, -1, { details = true })
+for _, m in ipairs(py_hl_marks) do
+  if m[2] == 2 or m[2] == 5 then
+    assert_true(m[4].hl_group ~= "PyoCellHeader", "Fake # %% inside Python string must not highlight as PyoCellHeader")
+  end
+end
+vim.api.nvim_buf_delete(py_hl_buf, { force = true })
+
+-- 11c. Intentional trailing blank line, CRLF normalization, extra top-level keys, and empty v4 round-trip
+local crlf_extra_json = '{\n "cells": [\n  {\n   "cell_type": "code",\n   "execution_count": null,\n   "id": "c1",\n   "metadata": {},\n   "outputs": [],\n   "source": ["x = 1\\r\\n", "\\r\\n"]\n  },\n  {\n   "cell_type": "code",\n   "execution_count": null,\n   "id": "c2",\n   "metadata": {},\n   "outputs": [],\n   "source": ["y = 2\\n"]\n  }\n ],\n "custom_top": "keep_me",\n "metadata": {},\n "nbformat": 4,\n "nbformat_minor": 5\n}'
+local cx_nb = assert(notebook.parse_ipynb(crlf_extra_json))
+assert_eq(cx_nb.cells[1].source, "x = 1\n", "CRLF trailing blank line should normalize to LF and preserve trailing newline in body")
+assert_eq(cx_nb.extra.custom_top, "keep_me", "Extra top-level keys must be preserved on parse")
+local cx_lines = notebook.to_plaintext(cx_nb)
+assert(notebook.from_plaintext(cx_nb, cx_lines))
+local cx_ser = notebook.serialize_ipynb(cx_nb)
+assert_true(cx_ser:find('"custom_top": "keep_me"', 1, true) ~= nil, "Extra top-level key must serialize cleanly")
+local cx_re = assert(notebook.parse_ipynb(cx_ser))
+assert_eq(cx_re.cells[1].source, "x = 1\n", "Intentional trailing blank line in code cell 1 must survive round-trip")
+
+local empty_v4_json = '{\n "cells": [],\n "metadata": {},\n "nbformat": 4,\n "nbformat_minor": 5\n}'
+local empty_v4 = assert(notebook.parse_ipynb(empty_v4_json))
+assert_eq(#empty_v4.cells, 0)
+local empty_pt, empty_ranges = notebook.to_plaintext(empty_v4)
+assert_eq(#empty_pt, 1)
+assert_eq(empty_pt[1], "")
+assert_eq(#empty_ranges, 0)
+notebook.from_plaintext(empty_v4, empty_pt)
+assert_eq(#empty_v4.cells, 0, "Empty v4 notebook must stay 0 cells on round-trip")
+
+-- 12. Comprehensive defensive bug-fix regressions:
+-- 12a. JSON null (vim.NIL) in nbformat/nbformat_minor/cell_type/id
+local null_meta_nb = assert(notebook.parse_ipynb('{"cells":[{"cell_type":null,"id":null,"metadata":{},"outputs":[],"source":"x=1"}],"metadata":{},"nbformat":null,"nbformat_minor":null}'))
+assert_eq(null_meta_nb.nbformat, 4)
+assert_eq(null_meta_nb.nbformat_minor, 5)
+assert_eq(null_meta_nb.cells[1].cell_type, "code")
+assert(notebook.from_plaintext(null_meta_nb, { "# %% [1]", "x=1" }))
+local null_ser = notebook.serialize_ipynb(null_meta_nb)
+assert_true(null_ser:find("vim.NIL", 1, true) == nil, "Serialized JSON must never contain vim.NIL")
+
+-- 12b. Markdown cell with """ and %%timeit uses ''' fallback and match_cell_header ignores # %%timeit
+assert_eq(notebook.match_cell_header("# %%timeit"), nil, "# %%timeit must not match as cell header")
+assert_eq(notebook.match_cell_header("# %% [markdown]"), "[markdown]")
+local md_magic_nb = assert(notebook.parse_ipynb('{"cells":[{"cell_type":"markdown","id":"m1","metadata":{},"source":"\\"\\"\\"doc\\"\\"\\"\\n%%timeit\\nx=1"}],"metadata":{},"nbformat":4,"nbformat_minor":5}'))
+local md_magic_pt = notebook.to_plaintext(md_magic_nb)
+notebook.from_plaintext(md_magic_nb, md_magic_pt)
+assert_eq(#md_magic_nb.cells, 1, "Markdown cell with \"\"\" and %%timeit must stay 1 cell")
+assert_eq(md_magic_nb.cells[1].cell_type, "markdown")
+assert_true(md_magic_nb.cells[1].source:find("%%timeit", 1, true) ~= nil)
+
+-- 12c. :w copy.ipynb does not hijack original buffer state/modified/filepath
+local orig_nb_path = tmp_dir .. "/orig_copy_test.ipynb"
+local copy_nb_path = tmp_dir .. "/copy_target.ipynb"
+write_text(orig_nb_path, '{"cells":[{"cell_type":"code","execution_count":null,"id":"c1","metadata":{},"outputs":[],"source":"a = 1"}],"metadata":{},"nbformat":4,"nbformat_minor":5}')
+vim.cmd("edit " .. vim.fn.fnameescape(orig_nb_path))
+local orig_buf = vim.api.nvim_get_current_buf()
+vim.api.nvim_buf_set_lines(orig_buf, 1, 2, false, { "a = 999" })
+assert_true(vim.bo[orig_buf].modified == true)
+vim.cmd("write! " .. vim.fn.fnameescape(copy_nb_path))
+assert_true(vim.fn.filereadable(copy_nb_path) == 1, "Copy file must be written")
+assert_true(vim.bo[orig_buf].modified == true, ":w copy must preserve modified=true on original buffer")
+local st_orig = require("pyo.buffer").get_state(orig_buf)
+assert_true(st_orig.filepath:find("orig_copy_test.ipynb", 1, true) ~= nil, ":w copy must not change original state.filepath")
+
+-- 12d. :set nohidden + :Jview toggle and :e! reload keep state valid without crash
+local prev_hidden = vim.o.hidden
+vim.o.hidden = false
+st_orig.latex_sizes[1] = 2.0
+vim.cmd("Jview")
+local pwin_buf = vim.api.nvim_get_current_buf()
+assert_true(pwin_buf ~= orig_buf, ":Jview must switch to preview buffer under nohidden")
+vim.cmd("Jview")
+assert_eq(vim.api.nvim_get_current_buf(), orig_buf, ":Jview toggle back must succeed under nohidden")
+vim.o.hidden = prev_hidden
+vim.cmd("edit!")
+assert_true(require("pyo.buffer").get_state(orig_buf) ~= nil, ":e! reload must preserve state")
+assert_eq(require("pyo.buffer").get_state(orig_buf).latex_sizes[1], 2.0, ":e! reload must preserve latex_sizes")
+vim.api.nvim_buf_delete(orig_buf, { force = true })
+
+-- 12e. Multiline error output in render_plaintext_stubs & **foo** plain **bar** highlighting
+local err_stub_nb = tmp_dir .. "/err_stub.ipynb"
+write_text(err_stub_nb, '{"cells":[{"cell_type":"code","execution_count":1,"id":"e1","metadata":{},"outputs":[{"output_type":"error","ename":"ValueError","evalue":"line 1\\nline 2","traceback":[]}],"source":"raise ValueError()"}],"metadata":{},"nbformat":4,"nbformat_minor":5}')
+vim.cmd("edit " .. vim.fn.fnameescape(err_stub_nb))
+local err_buf = vim.api.nvim_get_current_buf()
+local st_err = require("pyo.buffer").get_state(err_buf)
+require("pyo.render").render_plaintext_stubs(err_buf, st_err)
+vim.api.nvim_buf_delete(err_buf, { force = true })
+
+local bold_buf = vim.api.nvim_create_buf(false, true)
+vim.api.nvim_buf_set_lines(bold_buf, 0, -1, false, { "# %% [markdown]", "**foo** plain **bar**" })
+require("pyo.render").highlight_plaintext(bold_buf)
+local bmarks = vim.api.nvim_buf_get_extmarks(bold_buf, hl_ns, 0, -1, { details = true })
+local plain_col = string.find("**foo** plain **bar**", "plain", 1, true) - 1
+for _, m in ipairs(bmarks) do
+  if m[2] == 1 and m[4] and m[4].hl_group == "PyoMdBold" then
+    assert_true(not (m[3] <= plain_col and m[4].end_col > plain_col), "Plain text between **foo** and **bar** must not be PyoMdBold")
+  end
+end
+vim.api.nvim_buf_delete(bold_buf, { force = true })
+
+-- 12f. markdown.lua: tex_to_unicode, math swallow, multi-image line, widgets newline/step, lsp %/!=, Jsl nan
+assert_eq(markdown.tex_to_unicode([[ \rightarrow ]]), "→")
+assert_eq(markdown.tex_to_unicode([[ \bigcup ]]), "⋃")
+assert_true(markdown.tex_to_unicode([[ \sqrt[3]{x} ]]):find("√x", 1, true) ~= nil)
+local dd_lines = { "$$x^2$$ and $$y^2$$", "After prose ![a](1.png) ![b](2.png)" }
+assert_eq(markdown.count_math_blocks(dd_lines), 2, "Multiple inline $$ on one line must count as 2")
+local r_ctx = { lines = {}, hl_ops = {}, link_lines = {}, link_spans = {}, anchors = {}, width = 80 }
+markdown.render(dd_lines, r_ctx)
+assert_true(table.concat(r_ctx.lines, "\n"):find("After prose", 1, true) ~= nil, "Prose after $$x^2$$ and $$y^2$$ must not be swallowed")
+
+local w_nl = require("pyo.widgets")
+w_nl.clear_all()
+w_nl.handle_comm_open(tmp_dir .. "/w.ipynb", "wnl1", "jupyter.widget", {
+  _model_name = "IntSliderModel", description = "a\nb", min = 0, max = 10, step = 0, value = 1,
+})
+local wctx = { lines = {}, hl_ops = {}, widget_lines = {}, max_width = 70 }
+w_nl.render_widget(tmp_dir .. "/w.ipynb", "wnl1", wctx)
+assert_true(wctx.lines[1]:find("\n", 1, true) == nil, "Widget rendered line must not contain newlines")
+local wmeth = w_nl.interact(tmp_dir .. "/w.ipynb", wctx.widget_lines[1], "inc")
+assert_eq(wmeth, "update", "Slider with step=0 must clamp to positive step and respond to inc")
+w_nl.clear_all()
+
+local lsp_cont, lsp_cont_mask = require("pyo.lsp").plaintext_to_python({
+  "# %% [1]",
+  "msg = (",
+  '  "hi %s"',
+  "  % name",
+  ")",
+  "ok = (a",
+  "  != b)",
+})
+assert_eq(lsp_cont_mask[4], true, "Multiline modulo % line must keep code_mask=true")
+assert_eq(lsp_cont_mask[7], true, "Multiline != line must keep code_mask=true")
+assert_eq(lsp_cont[4], "  % name")
+assert_eq(lsp_cont[7], "  != b)")
+
+local cur_scale_before = require("pyo.buffer").get_latex_scale()
+local ok_nan = require("pyo.commands").set_latex_scale("nan")
+assert_true(not ok_nan, ":Jsl nan must be rejected")
+assert_eq(require("pyo.buffer").get_latex_scale(), cur_scale_before, ":Jsl nan must not poison default scale")
+
+-- 13. Fuzz-discovered defensive regressions:
+-- 13a. serialize_ipynb accepts cell.source passed as string[] table
+local list_src_raw = notebook.serialize_ipynb({
+  nbformat = 4,
+  nbformat_minor = 5,
+  metadata = {},
+  cells = {
+    { cell_type = "code", id = "ls1", metadata = {}, execution_count = 1, outputs = {}, source = { "x = 1\n", "y = 2\n" } },
+  },
+})
+local list_src_parsed = assert(notebook.parse_ipynb(list_src_raw))
+assert_eq(list_src_parsed.cells[1].source, "x = 1\ny = 2")
+
+-- 13b. markdown.tex_to_unicode and markdown.render strip NUL bytes (\0) and CR without E976
+assert_eq(markdown.tex_to_unicode("\\sqrt{\0x}\r\n"), "√x")
+local nul_ctx = { lines = {}, hl_ops = {}, link_lines = {}, link_spans = {}, anchors = {}, width = 60 }
+markdown.render({ "Hello\0world\r", "\\hat{\0a} and $b\0_1$" }, nul_ctx)
+for _, l in ipairs(nul_ctx.lines) do
+  assert_true(l:find("[\r\n%z]") == nil, "Rendered markdown line must never contain CR, LF, or NUL")
+end
+
+-- 13c. lsp._rewrite_uris handles cyclic tables without stack overflow
+local cyc_tbl = { uri = "file:///tmp/a.ipynb" }
+cyc_tbl.self_ref = cyc_tbl
+local rewritten_cyc = require("pyo.lsp")._rewrite_uris(cyc_tbl, "file:///tmp/a.ipynb", "file:///tmp/a.py")
+assert_eq(rewritten_cyc.uri, "file:///tmp/a.py")
+assert_eq(rewritten_cyc.self_ref, rewritten_cyc, "Cyclic reference must be preserved safely")
+
+-- 13d. widgets.render_widget sanitizes CR/NUL in labels and handles NaN/Inf bounds cleanly
+w_nl.clear_all()
+w_nl.handle_comm_open(tmp_dir .. "/w2.ipynb", "wlbl", "jupyter.widget", {
+  _model_name = "LabelModel", value = "hello\r\nworld\0!",
+})
+w_nl.handle_comm_open(tmp_dir .. "/w2.ipynb", "wnan", "jupyter.widget", {
+  _model_name = "FloatSliderModel", description = "bad\0\r", min = 0 / 0, max = 1 / 0, step = 0 / 0, value = 0 / 0,
+})
+local w2ctx = { lines = {}, hl_ops = {}, widget_lines = {}, max_width = 70 }
+w_nl.render_widget(tmp_dir .. "/w2.ipynb", "wlbl", w2ctx)
+w_nl.render_widget(tmp_dir .. "/w2.ipynb", "wnan", w2ctx)
+for _, l in ipairs(w2ctx.lines) do
+  assert_true(l:find("[\r\n%z]") == nil, "Widget lines must not contain CR, LF, or NUL")
+end
+w_nl.clear_all()
 
 driver.stop()
 vim.fn.delete(tmp_dir, "rf")

@@ -292,6 +292,58 @@ class DriverUnitTests(unittest.TestCase):
                     if pipe is not None:
                         pipe.close()
 
+    def test_latex_edge_cases_and_malformed_requests(self) -> None:
+        tex_cases = [
+            r"\sqrt[3]{x}",
+            r"\sum_{i=1}^\infty {a_i}",
+            r"a &= 1 \\small_x &= 2",
+            r"\begin{equation}\begin{aligned} a &= 1 \\ b &= 2 \end{aligned}\end{equation}",
+            r"\left\{ \begin{array}{ll} 1 & x > 0 \\ 0 & x \le 0 \end{array} \right.",
+            r"\text{if $x > 0$} + \text{a \text{b}}",
+        ]
+        res = drv._handle_render_blocks({
+            "id": 20,
+            "cell_w": 10.0,
+            "cell_h": 20.0,
+            "blocks": [
+                {
+                    "key": f"edge-{i}",
+                    "kind": "math",
+                    "tex": tex,
+                    "max_cols": 80,
+                    "scale": 1.0,
+                    "base_factor": 1.46,
+                    "mathtext_fontset": "cm",
+                    "fg": "#e6e6e6",
+                }
+                for i, tex in enumerate(tex_cases)
+            ],
+        })
+        for item in res["results"]:
+            self.assertTrue(item["ok"], item)
+            png = base64.b64decode(item["png_b64"])
+            self.assertTrue(png.startswith(b"\x89PNG"))
+
+        bad_blocks = drv._handle_render_blocks({"id": 21, "blocks": 123})
+        self.assertEqual(bad_blocks["event"], "driver_error")
+
+        nan_cells = drv._handle_render_blocks({
+            "id": 22,
+            "cell_w": "nan",
+            "cell_h": 99999.0,
+            "blocks": [{"key": "h-nan", "kind": "heading", "level": 1, "text": "Safe", "max_cols": 40, "fg": "#e6e6e6"}],
+        })
+        self.assertTrue(nan_cells["results"][0]["ok"], nan_cells)
+
+        cyc: dict = {}
+        cyc["self"] = cyc
+        san = drv._json_sanitize({"c": cyc, "s": {1}, "b": b"ok", "n": float("nan"), "obj": object()})
+        self.assertEqual(san["c"]["self"], "[Circular]")
+        self.assertEqual(san["s"], [1])
+        self.assertEqual(san["b"], "ok")
+        self.assertIsNone(san["n"])
+        json.dumps(san, allow_nan=False)
+
 
 if __name__ == "__main__":
     unittest.main()

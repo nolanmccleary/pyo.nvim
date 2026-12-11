@@ -40,14 +40,31 @@ function M.find_uv(opts)
   return nil
 end
 
-local function find_base_python(opts)
+local function find_base_python(opts, exclude_dir)
   opts = opts or {}
-  if opts.base_python and opts.base_python ~= "" and vim.fn.executable(opts.base_python) == 1 then
+  local norm_excl = (exclude_dir and exclude_dir ~= "") and vim.fs.normalize(vim.fn.fnamemodify(exclude_dir, ":p")) or nil
+  local function allowed(p)
+    if not p or p == "" or vim.fn.executable(p) ~= 1 then
+      return false
+    end
+    if norm_excl then
+      local norm_p = vim.fs.normalize(vim.fn.fnamemodify(p, ":p"))
+      if norm_p == norm_excl or norm_p:sub(1, #norm_excl + 1) == (norm_excl .. "/") then
+        return false
+      end
+    end
+    return true
+  end
+
+  if allowed(opts.base_python) then
     return opts.base_python
+  end
+  if allowed(opts.python_path) then
+    return opts.python_path
   end
   for _, name in ipairs({ "python3", "python" }) do
     local p = vim.fn.exepath(name)
-    if p and p ~= "" and vim.fn.executable(p) == 1 then
+    if allowed(p) then
       return p
     end
   end
@@ -63,17 +80,17 @@ function M.build_plan(opts)
   if vim.fn.filereadable(req_file) ~= 1 then
     return nil, nil, "pyo: missing requirements file at " .. req_file
   end
-  local base_py = find_base_python(opts)
+  local venv_dir = opts.venv_dir or (vim.fn.stdpath("data") .. "/pyo-venv")
+  local base_py = find_base_python(opts, opts.force and venv_dir or nil)
   if not base_py then
     return nil, nil, "pyo: Python 3 executable not found (install Python >= 3.10)"
   end
-  local venv_dir = opts.venv_dir or (vim.fn.stdpath("data") .. "/pyo-venv")
   local venv_py = venv_python(venv_dir)
   local uv = M.find_uv(opts)
 
   local steps = {}
   if uv then
-    table.insert(steps, { uv, "venv", "--python", base_py, "--allow-existing", venv_dir })
+    table.insert(steps, { uv, "venv", "--seed", "--python", base_py, "--allow-existing", venv_dir })
     table.insert(steps, { uv, "pip", "install", "--python", venv_py, "-r", req_file })
   else
     if opts.force or vim.fn.executable(venv_py) ~= 1 then
@@ -182,7 +199,15 @@ function M.install(opts)
 
   if opts.force and vim.fn.isdirectory(resolved_dir) == 1 then
     driver.stop()
-    vim.fn.delete(resolved_dir, "rf")
+    server.stop({ silent = true })
+    if vim.fn.delete(resolved_dir, "rf") ~= 0 then
+      local msg = "pyo: failed to remove existing environment directory: " .. resolved_dir
+      vim.notify(msg, vim.log.levels.ERROR)
+      if opts.on_done then
+        opts.on_done(false, msg)
+      end
+      return false, msg
+    end
   end
 
   local headless = (#vim.api.nvim_list_uis() == 0)

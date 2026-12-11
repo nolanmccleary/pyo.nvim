@@ -17,7 +17,10 @@ CONTENTS                                                        *pyo.nvim* *pyo*
 
 `pyo.nvim` provides:
 - Native `.ipynb` editing using numbered percent-format code cells (`1..N`,
-  code cells only; markdown/raw cells are unnumbered) with zero shadow files.
+  code cells only; markdown/raw cells are unnumbered) with zero shadow files,
+  native Python + Markdown/LaTeX (`$...$`, `$$...$$`, `\begin{...}`)
+  plaintext highlighting, and a built-in virtual `.py` LSP bridge for Python
+  language servers.
 - Session-bound Jupyter kernel execution (`:Jstart`, `:Jr`, `:Ja`,
   `:Jinterrupt`, `:Jrestart`, `:Jstop`) with Python AST cell dependency
   resolution and ephemeral per-session `requirements.txt` virtualenvs.
@@ -151,6 +154,9 @@ Defaults passed to `require("pyo").setup(opts)`: >lua
     max_image_rows = 22,          -- max terminal rows per figure
     graphics = "auto",            -- "auto" | "kitty" | "off"
     tmux_auto_passthrough = true, -- run `tmux set -p allow-passthrough on`
+    lsp = {
+      enabled = true,             -- virtual .py LSP bridge for .ipynb buffers
+    },
     latex = {
       default_scale = 1.0,
       min_scale = 0.5,

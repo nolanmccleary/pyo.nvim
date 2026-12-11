@@ -5,12 +5,14 @@ local driver = require("pyo.driver")
 local fonts = require("pyo.fonts")
 local graphics = require("pyo.graphics")
 local markdown = require("pyo.markdown")
+local notebook = require("pyo.notebook")
 local widgets = require("pyo.widgets")
 
 local M = {}
 
 local NS_STUBS = vim.api.nvim_create_namespace("pyo_plaintext_stubs")
 local NS_RENDER = vim.api.nvim_create_namespace("pyo_rendered")
+local NS_PLAINTEXT_HL = vim.api.nvim_create_namespace("pyo_plaintext_hl")
 
 function M.setup_highlights()
   local function set_default(name, opts)
@@ -38,6 +40,10 @@ function M.setup_highlights()
   set_default("PyoMdH4", { link = "Identifier" })
   set_default("PyoMdCode", { link = "String" })
   set_default("PyoMdMath", { link = "Special" })
+  set_default("PyoMdText", { link = "Normal" })
+  set_default("PyoMdMathDelim", { link = "Delimiter" })
+  set_default("PyoMdMathCmd", { link = "Keyword" })
+  set_default("PyoMdMathOp", { link = "Operator" })
   set_default("PyoMdBold", { bold = true })
   set_default("PyoMdItalic", { italic = true })
   set_default("PyoMdBoldItalic", { bold = true, italic = true })
@@ -81,7 +87,402 @@ local function text_from_field(val)
 end
 
 local function sanitize_line(s)
-  return strip_ansi(s):gsub("\r", "")
+  return strip_ansi(s):gsub("[%z\r]", "")
+end
+
+local LATEX_ENV_SET = {
+  equation = true,
+  ["equation*"] = true,
+  align = true,
+  ["align*"] = true,
+  aligned = true,
+  gather = true,
+  ["gather*"] = true,
+  gathered = true,
+  split = true,
+  multline = true,
+  ["multline*"] = true,
+  cases = true,
+  matrix = true,
+  pmatrix = true,
+  bmatrix = true,
+  Bmatrix = true,
+  vmatrix = true,
+  Vmatrix = true,
+  array = true,
+  eqnarray = true,
+  ["eqnarray*"] = true,
+  flalign = true,
+  ["flalign*"] = true,
+  alignat = true,
+  ["alignat*"] = true,
+}
+
+local function is_escaped_at(line, pos)
+  local bs = 0
+  local p = pos - 1
+  while p >= 1 and line:sub(p, p) == "\\" do
+    bs = bs + 1
+    p = p - 1
+  end
+  return (bs % 2) == 1
+end
+
+local function is_currency_inline(inner)
+  if inner == "" then
+    return true
+  end
+  if inner:match("^%d[%d.,]*$") then
+    return true
+  end
+  if inner:match("^%d[%d.,]*%s+%a") and not inner:match("[\\^_=+*/<>|{}]") then
+    return true
+  end
+  return false
+end
+
+--- Apply portable Markdown & LaTeX extmark highlights to plaintext .ipynb buffers
+--- (overrides Python @string inside markdown cells cleanly without touching code cells).
+---@param bufnr integer
+function M.highlight_plaintext(bufnr)
+  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
+    return
+  end
+  vim.api.nvim_buf_clear_namespace(bufnr, NS_PLAINTEXT_HL, 0, -1)
+
+  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+
+  local function hl_span(lnum0, line_len, col, end_col, hl, prio)
+    local c = math.max(0, col)
+    local e = math.min(line_len, end_col)
+    if c < e then
+      pcall(vim.api.nvim_buf_set_extmark, bufnr, NS_PLAINTEXT_HL, lnum0, c, {
+        end_col = e,
+        hl_group = hl,
+        priority = prio,
+      })
+    end
+  end
+
+  local function highlight_latex_segment(lnum0, line, s0, e0)
+    local n = #line
+    hl_span(lnum0, n, s0, e0, "PyoMdMath", 185)
+    local pos = s0 + 1
+    while pos <= e0 do
+      local next_env = line:match("^\\begin%{[A-Za-z0-9*]+%}()", pos)
+        or line:match("^\\end%{[A-Za-z0-9*]+%}()", pos)
+      if next_env and (next_env - 1) <= e0 then
+        hl_span(lnum0, n, pos - 1, next_env - 1, "PyoMdMathDelim", 205)
+        pos = next_env
+      elseif pos + 1 <= e0 and line:sub(pos, pos + 1) == "\\\\" then
+        hl_span(lnum0, n, pos - 1, pos + 1, "PyoMdMathOp", 195)
+        pos = pos + 2
+      else
+        local cs, ce = line:find("^\\[A-Za-z]+", pos)
+        if cs and ce <= e0 then
+          hl_span(lnum0, n, cs - 1, ce, "PyoMdMathCmd", 200)
+          pos = ce + 1
+        elseif line:sub(pos, pos):match("[{}_&^]") then
+          hl_span(lnum0, n, pos - 1, pos, "PyoMdMathOp", 195)
+          pos = pos + 1
+        else
+          pos = pos + 1
+        end
+      end
+    end
+  end
+
+  local cell_type = "code"
+  local in_md_triple = nil
+  local md_has_nonblank = false
+  local py_triple = nil
+  local in_fence = false
+  local fence_ch = nil
+  local fence_len = 0
+  local in_dd_math = false
+  local math_env_name = nil
+  local math_env_depth = 0
+
+  for i, raw in ipairs(lines) do
+    local line = tostring(raw or "")
+    local lnum0 = i - 1
+    local n = #line
+    local inside_triple = ((cell_type ~= "code") and in_md_triple ~= nil)
+      or ((cell_type == "code") and py_triple ~= nil)
+    local rest = (not inside_triple) and notebook.match_cell_header(line) or nil
+
+    if rest ~= nil then
+      local lower = rest:lower()
+      if lower:match("^%[markdown%]") or lower:match("^%[md%]") then
+        cell_type = "markdown"
+        hl_span(lnum0, n, 0, n, "PyoStub", 180)
+      elseif lower:match("^%[raw%]") then
+        cell_type = "raw"
+        hl_span(lnum0, n, 0, n, "PyoStub", 180)
+      else
+        cell_type = "code"
+        hl_span(lnum0, n, 0, 4, "PyoCellHeader", 180)
+        local ns, ne = line:find("%[%d+%]", 5)
+        if ns then
+          hl_span(lnum0, n, ns - 1, ne, "PyoCellNum", 185)
+        end
+      end
+      in_md_triple = nil
+      md_has_nonblank = false
+      py_triple = nil
+      in_fence = false
+      fence_ch = nil
+      fence_len = 0
+      in_dd_math = false
+      math_env_name = nil
+      math_env_depth = 0
+    elseif cell_type ~= "code" then
+      local is_triple_delim = false
+      if not in_fence then
+        local q3 = line:match('^%s*(""")%s*$') or line:match("^%s*(''')%s*$")
+        if q3 then
+          if in_md_triple == q3 then
+            in_md_triple = nil
+            is_triple_delim = true
+          elseif not in_md_triple and not md_has_nonblank then
+            in_md_triple = q3
+            is_triple_delim = true
+          else
+            md_has_nonblank = true
+          end
+        elseif not in_md_triple and not line:match("^%s*$") then
+          md_has_nonblank = true
+        end
+      end
+
+      if is_triple_delim then
+        hl_span(lnum0, n, 0, n, "PyoStub", 180)
+      elseif in_fence then
+        hl_span(lnum0, n, 0, n, "PyoMdCode", 180)
+        local close_pat = "^%s*" .. string.rep(fence_ch, fence_len) .. "+%s*$"
+        if line:match(close_pat) then
+          in_fence = false
+          fence_ch = nil
+          fence_len = 0
+        end
+      elseif in_dd_math then
+        hl_span(lnum0, n, 0, n, "PyoMdText", 150)
+        local close_s, close_e = nil, nil
+        local search_p = 1
+        while search_p <= n do
+          local ds, de = line:find("$$", search_p, true)
+          if not ds then
+            break
+          end
+          if not is_escaped_at(line, ds) then
+            close_s, close_e = ds, de
+            break
+          end
+          search_p = ds + 1
+        end
+        if close_s then
+          if close_s > 1 then
+            highlight_latex_segment(lnum0, line, 0, close_s - 1)
+          end
+          hl_span(lnum0, n, close_s - 1, close_e, "PyoMdMathDelim", 205)
+          in_dd_math = false
+        else
+          highlight_latex_segment(lnum0, line, 0, n)
+        end
+      elseif math_env_name then
+        hl_span(lnum0, n, 0, n, "PyoMdText", 150)
+        highlight_latex_segment(lnum0, line, 0, n)
+        local esc_env = math_env_name:gsub("%*", "%%*")
+        for _ in line:gmatch("\\begin%{" .. esc_env .. "%}") do
+          math_env_depth = math_env_depth + 1
+        end
+        for _ in line:gmatch("\\end%{" .. esc_env .. "%}") do
+          math_env_depth = math_env_depth - 1
+        end
+        if math_env_depth <= 0 then
+          math_env_name = nil
+          math_env_depth = 0
+        end
+      else
+        local fence = line:match("^%s*(```+)[^`]*$") or line:match("^%s*(~~~+)")
+        if fence then
+          hl_span(lnum0, n, 0, n, "PyoMdCode", 180)
+          in_fence = true
+          fence_ch = fence:sub(1, 1)
+          fence_len = #fence
+        else
+          local dd_s, dd_e = line:find("^%s*%$%$")
+          local has_close_dd = false
+          if dd_s then
+            local p = dd_e + 1
+            while p <= n do
+              local cs = line:find("$$", p, true)
+              if not cs then
+                break
+              end
+              if not is_escaped_at(line, cs) then
+                has_close_dd = true
+                break
+              end
+              p = cs + 1
+            end
+          end
+
+          local env = line:match("^%s*\\begin%{([A-Za-z0-9*]+)%}")
+
+          if dd_s and not has_close_dd then
+            hl_span(lnum0, n, 0, n, "PyoMdText", 150)
+            local delim_s = line:find("$$", dd_s, true)
+            if delim_s then
+              hl_span(lnum0, n, delim_s - 1, delim_s + 1, "PyoMdMathDelim", 205)
+              if delim_s + 2 <= n then
+                highlight_latex_segment(lnum0, line, delim_s + 1, n)
+              end
+            end
+            in_dd_math = true
+          elseif env and LATEX_ENV_SET[env] then
+            hl_span(lnum0, n, 0, n, "PyoMdText", 150)
+            highlight_latex_segment(lnum0, line, 0, n)
+            local esc_env = env:gsub("%*", "%%*")
+            local depth = 0
+            for _ in line:gmatch("\\begin%{" .. esc_env .. "%}") do
+              depth = depth + 1
+            end
+            for _ in line:gmatch("\\end%{" .. esc_env .. "%}") do
+              depth = depth - 1
+            end
+            if depth > 0 then
+              math_env_name = env
+              math_env_depth = depth
+            end
+          else
+            -- Prose line: override Python @string first
+            hl_span(lnum0, n, 0, n, "PyoMdText", 150)
+
+            local hashes = line:match("^%s*(#+)%s+")
+            if hashes then
+              local lvl = math.min(4, #hashes)
+              hl_span(lnum0, n, 0, n, "PyoMdH" .. lvl, 175)
+            elseif line:match("^%s*>") then
+              hl_span(lnum0, n, 0, n, "PyoMdQuote", 170)
+            end
+
+            -- Inline spans (code, $$...$$, $...$, bold, links)
+            local pos = 1
+            while pos <= n do
+              local ch = line:sub(pos, pos)
+              if ch == "\\" then
+                pos = pos + 2
+              elseif ch == "`" then
+                local bt = line:match("^(`+)", pos)
+                local bt_len = #bt
+                local close_s, close_e = line:find(bt, pos + bt_len, true)
+                if close_s then
+                  hl_span(lnum0, n, pos - 1, close_e, "PyoMdCode", 180)
+                  pos = close_e + 1
+                else
+                  pos = pos + bt_len
+                end
+              elseif line:sub(pos, pos + 1) == "$$" and not is_escaped_at(line, pos) then
+                local close_s, close_e = nil, nil
+                local sp = pos + 2
+                while sp <= n do
+                  local ds, de = line:find("$$", sp, true)
+                  if not ds then
+                    break
+                  end
+                  if not is_escaped_at(line, ds) then
+                    close_s, close_e = ds, de
+                    break
+                  end
+                  sp = ds + 1
+                end
+                if close_s then
+                  hl_span(lnum0, n, pos - 1, pos + 1, "PyoMdMathDelim", 205)
+                  if close_s > pos + 2 then
+                    highlight_latex_segment(lnum0, line, pos + 1, close_s - 1)
+                  end
+                  hl_span(lnum0, n, close_s - 1, close_e, "PyoMdMathDelim", 205)
+                  pos = close_e + 1
+                else
+                  pos = pos + 2
+                end
+              elseif ch == "$" and not is_escaped_at(line, pos) then
+                local close_s = nil
+                local sp = pos + 1
+                while sp <= n do
+                  local s1 = line:find("$", sp, true)
+                  if not s1 then
+                    break
+                  end
+                  if not is_escaped_at(line, s1) and line:sub(s1 + 1, s1 + 1) ~= "$" then
+                    close_s = s1
+                    break
+                  elseif line:sub(s1 + 1, s1 + 1) == "$" and not is_escaped_at(line, s1) then
+                    break
+                  end
+                  sp = s1 + 1
+                end
+                if close_s then
+                  local inner = line:sub(pos + 1, close_s - 1)
+                  if not is_currency_inline(inner) then
+                    hl_span(lnum0, n, pos - 1, pos, "PyoMdMathDelim", 205)
+                    highlight_latex_segment(lnum0, line, pos, close_s - 1)
+                    hl_span(lnum0, n, close_s - 1, close_s, "PyoMdMathDelim", 205)
+                    pos = close_s + 1
+                  else
+                    pos = pos + 1
+                  end
+                else
+                  pos = pos + 1
+                end
+              elseif line:sub(pos, pos + 1) == "**" then
+                local bs_end = line:find("**", pos + 2, true)
+                if bs_end and bs_end > pos + 2 then
+                  hl_span(lnum0, n, pos - 1, bs_end + 1, "PyoMdBold", 170)
+                  pos = bs_end + 2
+                else
+                  pos = pos + 2
+                end
+              elseif ch == "[" then
+                local close_br = line:find("]", pos + 1, true)
+                if close_br and line:sub(close_br + 1, close_br + 1) == "(" then
+                  local depth_p = 1
+                  local p_idx = close_br + 2
+                  while p_idx <= n and depth_p > 0 do
+                    local pc = line:sub(p_idx, p_idx)
+                    if pc == "\\" then
+                      p_idx = p_idx + 1
+                    elseif pc == "(" then
+                      depth_p = depth_p + 1
+                    elseif pc == ")" then
+                      depth_p = depth_p - 1
+                      if depth_p == 0 then
+                        break
+                      end
+                    end
+                    p_idx = p_idx + 1
+                  end
+                  if depth_p == 0 then
+                    hl_span(lnum0, n, pos - 1, p_idx, "PyoMdLink", 175)
+                    pos = p_idx + 1
+                  else
+                    pos = pos + 1
+                  end
+                else
+                  pos = pos + 1
+                end
+              else
+                pos = pos + 1
+              end
+            end
+          end
+        end
+      end
+    else
+      py_triple = notebook.scan_python_triple(line, py_triple)
+    end
+  end
 end
 
 --- Attach compact virtual-line output/figure/widget stubs under code cells in plaintext mode.
@@ -107,25 +508,35 @@ function M.render_plaintext_stubs(bufnr, state)
         table.insert(vlines, { { "  ▸ ✗ error", "PyoStatusError" } })
       end
 
+      local function stub_first_line(raw_txt, max_chars)
+        local txt = sanitize_line(raw_txt):gsub("\n+$", "")
+        local s_lines = (txt == "") and {} or vim.split(txt, "\n", { plain = true })
+        if #s_lines == 0 then
+          return "", 0
+        end
+        return vim.fn.strcharpart(s_lines[1], 0, max_chars), (#s_lines - 1)
+      end
+
       for _, out in ipairs(cell.outputs or {}) do
         local ot = out.output_type
         if ot == "stream" then
-          local txt = sanitize_line(text_from_field(out.text)):gsub("\n+$", "")
-          local lines = txt == "" and {} or vim.split(txt, "\n", { plain = true })
-          if #lines > 0 then
-            local preview = vim.fn.strcharpart(lines[1], 0, 60)
-            local suffix = (#lines > 1) and string.format(" (+%d lines)", #lines - 1) or ""
+          local preview, extra = stub_first_line(text_from_field(out.text), 60)
+          if preview ~= "" or extra > 0 then
+            local suffix = (extra > 0) and string.format(" (+%d lines)", extra) or ""
             table.insert(vlines, { { string.format("  ▸ [%s] %s%s", out.name or "out", preview, suffix), "PyoStub" } })
           end
         elseif ot == "error" then
+          local ename = sanitize_line(tostring(out.ename or "Error")):gsub("\n+", " ")
+          local evalue, extra = stub_first_line(tostring(out.evalue or ""), 60)
+          local suffix = (extra > 0) and string.format(" (+%d lines)", extra) or ""
           table.insert(vlines, {
-            { string.format("  ▸ [error] %s: %s", out.ename or "Error", out.evalue or ""), "PyoOutputError" },
+            { string.format("  ▸ [error] %s: %s%s", ename, evalue, suffix), "PyoOutputError" },
           })
         elseif ot == "display_data" or ot == "execute_result" then
           local data = type(out.data) == "table" and out.data or {}
           local wview = data["application/vnd.jupyter.widget-view+json"]
           if type(wview) == "table" and type(wview.model_id) == "string" then
-            local summary = widgets.summarize(state.filepath, wview.model_id)
+            local summary = sanitize_line(widgets.summarize(state.filepath, wview.model_id)):gsub("\n+", " ")
             if summary == "" then
               summary = "widget"
             end
@@ -135,22 +546,21 @@ function M.render_plaintext_stubs(bufnr, state)
             local dims = (w and h) and string.format(" %dx%d", w, h) or ""
             table.insert(vlines, { { "  ▸ [figure] image/png" .. dims, "PyoStub" } })
           elseif type(data["text/plain"]) == "string" or type(data["text/plain"]) == "table" then
-            local txt = sanitize_line(text_from_field(data["text/plain"])):gsub("\n+$", "")
-            local first = vim.fn.strcharpart(txt:match("^[^\n]*") or "", 0, 60)
-            local nlines = select(2, txt:gsub("\n", "")) + 1
-            local suffix = (nlines > 1) and string.format(" (%d lines)", nlines) or ""
+            local first, extra = stub_first_line(text_from_field(data["text/plain"]), 60)
+            local suffix = (extra > 0) and string.format(" (%d lines)", extra + 1) or ""
             table.insert(vlines, { { "  ▸ [result] " .. first .. suffix, "PyoStub" } })
           end
         end
       end
 
       if #vlines > 0 then
-        vim.api.nvim_buf_set_extmark(bufnr, NS_STUBS, anchor, 0, {
+        pcall(vim.api.nvim_buf_set_extmark, bufnr, NS_STUBS, anchor, 0, {
           virt_lines = vlines,
         })
       end
     end
   end
+  M.highlight_plaintext(bufnr)
 end
 
 local function apply_rendered_lines(bufnr, lines, hl_ops)
@@ -547,6 +957,7 @@ function M.clear_all(bufnr)
   end
   vim.api.nvim_buf_clear_namespace(bufnr, NS_STUBS, 0, -1)
   vim.api.nvim_buf_clear_namespace(bufnr, NS_RENDER, 0, -1)
+  vim.api.nvim_buf_clear_namespace(bufnr, NS_PLAINTEXT_HL, 0, -1)
 end
 
 return M

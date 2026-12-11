@@ -58,9 +58,38 @@ _LANCZOS = (
 )
 
 
+def _json_sanitize(obj: t.Any, _seen: set[int] | None = None) -> t.Any:
+    if obj is None or isinstance(obj, (bool, int, str)):
+        return obj
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, (bytes, bytearray, memoryview)):
+        return bytes(obj).decode("utf-8", errors="replace")
+    if isinstance(obj, (dict, list, tuple, set, frozenset)):
+        seen = _seen if _seen is not None else set()
+        oid = id(obj)
+        if oid in seen:
+            return "[Circular]"
+        seen.add(oid)
+        try:
+            if isinstance(obj, dict):
+                return {str(k): _json_sanitize(v, seen) for k, v in obj.items()}
+            return [_json_sanitize(v, seen) for v in obj]
+        finally:
+            seen.discard(oid)
+    try:
+        return str(obj)
+    except Exception:
+        return "<unserializable>"
+
+
 def emit(payload: dict[str, t.Any]) -> None:
-    """Write a single JSON line to stdout thread-safely."""
-    line = json.dumps(payload, separators=(",", ":"))
+    """Write a single strict RFC 8259 JSON line to stdout thread-safely."""
+    line = json.dumps(
+        _json_sanitize(payload),
+        separators=(",", ":"),
+        allow_nan=False,
+    )
     with _STDOUT_LOCK:
         try:
             sys.stdout.write(line + "\n")
@@ -362,19 +391,21 @@ def _find_family_font_path(family: str, bold: bool) -> str | None:
     target = family.strip().lower()
     if not target:
         return None
-    for catalog in (_bundled_fonts(), _system_fonts()):
-        for entry in catalog:
-            if entry["name"].lower() == target:
-                return entry.get("bold") if bold else entry.get("regular")
+    for entry in _bundled_fonts():
+        if entry["name"].lower() == target:
+            return entry.get("bold") if bold else entry.get("regular")
+    for entry in _system_fonts():
+        if entry["name"].lower() == target:
+            return entry.get("bold") if bold else entry.get("regular")
     return None
 
 
-def _resolve_font_path(
+def _candidate_font_paths(
     bold: bool,
     override_bold: str | None,
     override_regular: str | None,
     font_family: str | None = None,
-) -> str | None:
+) -> list[str]:
     candidates: list[str] = []
     if bold and override_bold:
         candidates.append(override_bold)
@@ -396,11 +427,17 @@ def _resolve_font_path(
             candidates.append(os.path.join(mpl_ttf, "cmr10.ttf"))
 
     candidates.extend(_fallback_candidates(bold))
+    return [p for p in candidates if p and os.path.isfile(p)]
 
-    for path in candidates:
-        if path and os.path.isfile(path):
-            return path
-    return None
+
+def _resolve_font_path(
+    bold: bool,
+    override_bold: str | None,
+    override_regular: str | None,
+    font_family: str | None = None,
+) -> str | None:
+    paths = _candidate_font_paths(bold, override_bold, override_regular, font_family=font_family)
+    return paths[0] if paths else None
 
 
 def _resolve_fallback_font_path(bold: bool) -> str | None:
@@ -437,8 +474,19 @@ def _load_font(
     override_regular: str | None = None,
     font_family: str | None = None,
 ) -> tuple[t.Any, t.Any]:
-    primary_path = _resolve_font_path(bold, override_bold, override_regular, font_family=font_family)
-    primary = _load_font_by_path(primary_path, size_px)
+    primary_path = None
+    primary = None
+    for cand in _candidate_font_paths(bold, override_bold, override_regular, font_family=font_family):
+        try:
+            loaded = _FONT_CACHE.get((cand, size_px)) or ImageFont.truetype(cand, size=size_px)
+            _FONT_CACHE[(cand, size_px)] = loaded
+            primary = loaded
+            primary_path = cand
+            break
+        except Exception:
+            continue
+    if primary is None:
+        primary = _load_font_by_path(None, size_px)
     fb_path = _resolve_fallback_font_path(bold)
     if fb_path and fb_path != primary_path:
         fallback = _load_font_by_path(fb_path, size_px)
@@ -494,11 +542,16 @@ def _split_font_runs(text: str, primary: t.Any, fallback: t.Any) -> list[tuple[s
 
 
 def _measure_segment(seg: str, font: t.Any) -> float:
+    if not seg:
+        return 0.0
     try:
         return float(font.getlength(seg))
     except Exception:
-        bbox = font.getbbox(seg)
-        return float(bbox[2] - bbox[0])
+        try:
+            bbox = font.getbbox(seg)
+            return float(bbox[2] - bbox[0]) if bbox else 0.0
+        except Exception:
+            return float(len(seg) * 8.0)
 
 
 def _measure_text_px(text: str, primary: t.Any, fallback: t.Any) -> float:
@@ -637,8 +690,8 @@ def _render_heading(block: dict[str, t.Any], cell_w: float, cell_h: float) -> di
         cols = min(512, min(max_cols, max(1, int(math.ceil((max_line_w + 4.0 * scale) / scw)))))
     rows = min(120, max(1, int(math.ceil(total_h / sch))))
 
-    px_w = max(1, int(round(cols * scw)))
-    px_h = max(1, int(round(rows * sch)))
+    px_w = max(1, min(8192, int(round(cols * scw))))
+    px_h = max(1, min(8192, int(round(rows * sch))))
 
     img = Image.new("RGBA", (px_w, px_h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
@@ -684,7 +737,7 @@ _LATEX_SIZE_MULTS = {
     "Huge": 2.49,
 }
 _LATEX_SIZE_RE = re.compile(
-    r"\\(tiny|scriptsize|footnotesize|small|normalsize|large|Large|LARGE|huge|Huge)(?![A-Za-z])"
+    r"(?<!\\)((?:\\\\)*)\\(tiny|scriptsize|footnotesize|small|normalsize|large|Large|LARGE|huge|Huge)(?![A-Za-z])"
 )
 
 
@@ -694,8 +747,8 @@ def _extract_internal_size(tex: str) -> tuple[str, float]:
 
     def _repl(match: re.Match[str]) -> str:
         nonlocal mult
-        mult = _LATEX_SIZE_MULTS.get(match.group(1), 1.0)
-        return ""
+        mult = _LATEX_SIZE_MULTS.get(match.group(2), 1.0)
+        return match.group(1)
 
     cleaned = _LATEX_SIZE_RE.sub(_repl, tex)
     return cleaned.strip(), mult
@@ -705,7 +758,7 @@ _MATRIX_ENVS = frozenset({
     "bmatrix", "pmatrix", "vmatrix", "Bmatrix", "Vmatrix",
     "matrix", "smallmatrix", "cases", "array",
 })
-_TWO_ARG_CMDS = frozenset({r"\frac", r"\overset", r"\underset"})
+_TWO_ARG_CMDS = frozenset({r"\frac", r"\dfrac", r"\tfrac", r"\overset", r"\underset"})
 _OUTER_ALIGN_ENVS = frozenset({"aligned", "align", "align*", "eqnarray", "eqnarray*"})
 _OUTER_BLOCK_ENVS = _OUTER_ALIGN_ENVS | frozenset({"gathered", "gather", "gather*", "equation", "equation*"})
 
@@ -714,6 +767,10 @@ _FONT_OR_ACCENT_CMDS = (
     "dot", "ddot", "hat", "bar", "tilde", "vec", "overline", "underline", "sqrt",
 )
 _FONT_OR_ACCENT_SET = frozenset(_FONT_OR_ACCENT_CMDS)
+_SUP_SUB_ARG_CMDS = _FONT_OR_ACCENT_SET | frozenset({
+    "frac", "dfrac", "tfrac", "overset", "underset",
+    "text", "mbox", "hbox", "operatorname", "boxed",
+})
 _FONT_ACCENT_GROUP_RE = re.compile(
     r"(?<!\\)((?:\\\\)*)\\(" + "|".join(_FONT_OR_ACCENT_CMDS) + r")\s*\{"
 )
@@ -727,7 +784,7 @@ _STRIP_DELIM_SIZE_RE = re.compile(
     r"(?<!\\)((?:\\\\)*)\\(?:big|Big|bigg|Bigg)[lrm]?(?![A-Za-z])"
 )
 _SUP_SUB_CMD_RE = re.compile(r"([_^])\s*(\\[A-Za-z]+)")
-_ENV_TAG_RE = re.compile(r"\\(begin|end)\{([A-Za-z0-9*]+)\}")
+_ENV_TAG_RE = re.compile(r"(?<!\\)(?:\\\\)*\\(begin|end)\{([A-Za-z0-9*]+)\}")
 _BOXED_RE = re.compile(r"(?<!\\)((?:\\\\)*)\\boxed\s*\{")
 _FRAC_CMD_RE = re.compile(r"(?<!\\)((?:\\\\)*)\\frac(?![A-Za-z])")
 _COMMENT_RE = re.compile(r"(?<!\\)((?:\\\\)*)%[^\r\n]*")
@@ -775,13 +832,62 @@ def _extract_braced(s: str, open_idx: int) -> tuple[str, int] | None:
     return None
 
 
+def _extract_bracketed(s: str, open_idx: int) -> tuple[str, int] | None:
+    """Given s[open_idx] == '[', return (inner, idx_after_close)."""
+    if open_idx >= len(s) or s[open_idx] != "[":
+        return None
+    depth = 0
+    i = open_idx
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                return s[open_idx + 1:i], i + 1
+        i += 1
+    return None
+
+
+def _split_inline_math_in_text(s: str) -> list[tuple[bool, str]]:
+    """Split text content into (is_math, chunk) around unescaped $...$."""
+    parts: list[tuple[bool, str]] = []
+    pos = 0
+    n = len(s)
+    in_math = False
+    start = 0
+    while pos < n:
+        ch = s[pos]
+        if ch == "\\":
+            pos += 2
+            continue
+        if ch == "$":
+            parts.append((in_math, s[start:pos]))
+            in_math = not in_math
+            pos += 1
+            start = pos
+            continue
+        pos += 1
+    if start < n:
+        parts.append((False, s[start:n]) if in_math else (False, s[start:n]))
+    if in_math and len(parts) >= 1:
+        # Unclosed single `$` -> treat entire segment as literal escaped text
+        return [(False, s.replace("$", r"\$"))]
+    return [(is_m, txt) for is_m, txt in parts if txt]
+
+
 def _replace_cmd_with_text_arg(
     s: str,
     cmd: str,
     target_cmd: str = "mathrm",
     strip_cmd: bool = False,
 ) -> str:
-    """Replace \\cmd{...} handling nested braces; preserves boundary & internal spaces cleanly."""
+    """Replace \\cmd{...} handling nested braces, nested commands, and inline $...$."""
     pat = re.compile(r"(?<!\\)((?:\\\\)*)\\" + re.escape(cmd) + r"\s*\{")
     out: list[str] = []
     pos = 0
@@ -798,15 +904,24 @@ def _replace_cmd_with_text_arg(
             continue
         inner, end_idx = ext
         if not strip_cmd:
-            trimmed = inner.strip()
-            if not trimmed:
-                if inner:
-                    out.append(r"\ ")
-            else:
-                lead = r"\ " if inner[0].isspace() else ""
-                trail = r"\ " if inner[-1].isspace() else ""
-                spaced = re.sub(r"\s+", r"\\ ", trimmed)
-                out.append(f"{lead}\\{target_cmd}{{{spaced}}}{trail}")
+            flat_inner = _replace_cmd_with_text_arg(inner, cmd, target_cmd=target_cmd, strip_cmd=True)
+            rendered_pieces: list[str] = []
+            for is_math, piece in _split_inline_math_in_text(flat_inner):
+                if is_math:
+                    rendered_pieces.append(piece)
+                else:
+                    trimmed = piece.strip()
+                    if not trimmed:
+                        if piece:
+                            rendered_pieces.append(r"\ ")
+                    else:
+                        lead = r"\ " if piece[0].isspace() else ""
+                        trail = r"\ " if piece[-1].isspace() else ""
+                        spaced = re.sub(r"\s+", r"\\ ", trimmed)
+                        rendered_pieces.append(f"{lead}\\{target_cmd}{{{spaced}}}{trail}")
+            out.append("".join(rendered_pieces))
+        else:
+            out.append(_replace_cmd_with_text_arg(inner, cmd, target_cmd=target_cmd, strip_cmd=True))
         pos = end_idx
     return "".join(out)
 
@@ -835,9 +950,19 @@ def _read_tex_arg(s: str, pos: int) -> tuple[str, int] | None:
                     if a2:
                         return f"\\frac{{{a1[0]}}}{{{a2[0]}}}", a2[1]
             elif cmd in _FONT_OR_ACCENT_SET:
-                sub = _read_tex_arg(s, end)
+                scan_pos = end
+                root_prefix = ""
+                if cmd == "sqrt":
+                    while scan_pos < n and s[scan_pos].isspace():
+                        scan_pos += 1
+                    if scan_pos < n and s[scan_pos] == "[":
+                        opt = _extract_bracketed(s, scan_pos)
+                        if opt:
+                            root_prefix = f"[{opt[0]}]"
+                            scan_pos = opt[1]
+                sub = _read_tex_arg(s, scan_pos)
                 if sub:
-                    return f"\\{cmd}{{{sub[0]}}}", sub[1]
+                    return f"\\{cmd}{root_prefix}{{{sub[0]}}}", sub[1]
             return m.group(0), end
     return s[pos], pos + 1
 
@@ -855,16 +980,28 @@ def _brace_font_accents(s: str) -> str:
         out.append(s[pos:m.start()] + m.group(1))
         cmd = m.group(2)
         after = m.end()
+        root_prefix = ""
+        if cmd == "sqrt":
+            scan_pos = after
+            while scan_pos < len(s) and s[scan_pos].isspace():
+                scan_pos += 1
+            if scan_pos < len(s) and s[scan_pos] == "[":
+                opt = _extract_bracketed(s, scan_pos)
+                if opt:
+                    root_prefix = f"[{opt[0]}]"
+                    after = opt[1]
+                    while after < len(s) and s[after].isspace():
+                        after += 1
         if after < len(s) and s[after] == "{":
-            out.append(f"\\{cmd}{{")
+            out.append(f"\\{cmd}{root_prefix}{{")
             pos = after + 1
             continue
         arg = _read_tex_arg(s, after)
         if not arg:
-            out.append(f"\\{cmd}")
+            out.append(f"\\{cmd}{root_prefix}")
             pos = after
             continue
-        out.append(f"\\{cmd}{{{arg[0]}}}")
+        out.append(f"\\{cmd}{root_prefix}{{{arg[0]}}}")
         pos = arg[1]
     return "".join(out)
 
@@ -911,10 +1048,11 @@ def _brace_sup_sub_cmds(s: str) -> str:
         out.append(s[pos:m.start()])
         op = m.group(1)
         cmd = m.group(2)
+        cmd_name = cmd[1:]
         after = m.end()
         while after < n and s[after] == " ":
             after += 1
-        if after < n and s[after] == "{":
+        if cmd_name in _SUP_SUB_ARG_CMDS and after < n and s[after] == "{":
             ext1 = _extract_braced(s, after)
             if ext1:
                 inner1, end1 = ext1
@@ -1209,34 +1347,37 @@ def _render_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[
         if not expr_s:
             return None
         fig = Figure(figsize=(8.0, 2.0), dpi=dpi)
-        fig.patch.set_alpha(0.0)
-        canvas = FigureCanvasAgg(fig)
-        fig.text(
-            0.5,
-            0.5,
-            f"${expr_s}$",
-            fontsize=custom_fontsize or fontsize,
-            color=fg_hex,
-            ha="center",
-            va="center",
-            usetex=False,
-        )
-        buf = io.BytesIO()
-        canvas.print_figure(
-            buf,
-            format="png",
-            dpi=dpi,
-            facecolor="none",
-            edgecolor="none",
-            bbox_inches="tight",
-            pad_inches=0.05,
-        )
-        buf.seek(0)
-        sub = Image.open(buf).convert("RGBA")
-        bb = sub.getbbox()
-        if bb:
-            sub = sub.crop(bb)
-        return sub
+        try:
+            fig.patch.set_alpha(0.0)
+            canvas = FigureCanvasAgg(fig)
+            fig.text(
+                0.5,
+                0.5,
+                f"${expr_s}$",
+                fontsize=custom_fontsize or fontsize,
+                color=fg_hex,
+                ha="center",
+                va="center",
+                usetex=False,
+            )
+            buf = io.BytesIO()
+            canvas.print_figure(
+                buf,
+                format="png",
+                dpi=dpi,
+                facecolor="none",
+                edgecolor="none",
+                bbox_inches="tight",
+                pad_inches=0.05,
+            )
+            buf.seek(0)
+            sub = Image.open(buf).convert("RGBA")
+            bb = sub.getbbox()
+            if bb:
+                sub = sub.crop(bb)
+            return sub
+        finally:
+            fig.clear()
 
     def _apply_matrix_accent(img: t.Any, accent_cmd: str) -> t.Any:
         bar_pad = max(3, int(round(4 * scale)))
@@ -1339,6 +1480,7 @@ def _render_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[
         (r"\\left\s*\(\s*$", r"^\s*\\right\s*\)", "pmatrix"),
         (r"\\left\s*\|\s*$", r"^\s*\\right\s*\|", "vmatrix"),
         (r"\\left\s*\\\{\s*$", r"^\s*\\right\s*\\\}", "Bmatrix"),
+        (r"\\left\s*\\\{\s*$", r"^\s*\\right\s*\.", "cases"),
         (r"\\left\s*\\\|\s*$", r"^\s*\\right\s*\\\|", "Vmatrix"),
     )
 
@@ -1360,7 +1502,7 @@ def _render_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[
                         if pre is not None:
                             parts.append(pre)
                     box_inner, next_pos = ext
-                    inner_img = render_inline(box_inner)
+                    inner_img = render_tree(box_inner)
                     if inner_img is not None:
                         bpad = max(3, int(round(3 * scale)))
                         bw = max(1, int(round(1.2 * scale)))
@@ -1437,7 +1579,7 @@ def _render_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[
                     parts.append(mat_img)
                 pos = next_pos
             elif m and m.group(1) == "begin":
-                # Unwrap unexpected inner non-matrix env boundaries gracefully
+                # Delegate inner non-matrix block env gracefully to render_tree (handles \\ and &)
                 end_bounds = _find_matching_end(s, m.end(), m.group(2))
                 if not end_bounds:
                     tail = render_atom(s[pos:])
@@ -1449,7 +1591,7 @@ def _render_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[
                         pre = render_atom(s[pos:m.start()])
                         if pre is not None:
                             parts.append(pre)
-                    sub_img = render_inline(s[m.end():end_bounds[0]])
+                    sub_img = render_tree(s[m.start():end_bounds[1]])
                     if sub_img is not None:
                         parts.append(sub_img)
                     pos = end_bounds[1]
@@ -1465,12 +1607,15 @@ def _render_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[
     def render_tree(s: str) -> t.Any:
         cur = s.strip()
         outer_aligned = False
-        m = _ENV_TAG_RE.match(cur)
-        if m and m.group(1) == "begin" and m.group(2) in _OUTER_BLOCK_ENVS:
-            end_bounds = _find_matching_end(cur, m.end(), m.group(2))
-            if end_bounds and cur[end_bounds[1]:].strip() == "":
-                outer_aligned = m.group(2) in _OUTER_ALIGN_ENVS
-                cur = cur[m.end():end_bounds[0]].strip()
+        while True:
+            m = _ENV_TAG_RE.match(cur)
+            if m and m.group(1) == "begin" and m.group(2) in _OUTER_BLOCK_ENVS:
+                end_bounds = _find_matching_end(cur, m.end(), m.group(2))
+                if end_bounds and cur[end_bounds[1]:].strip() == "":
+                    outer_aligned = outer_aligned or (m.group(2) in _OUTER_ALIGN_ENVS)
+                    cur = cur[m.end():end_bounds[0]].strip()
+                    continue
+            break
 
         raw_rows = [
             _ROW_OPT_ARG_RE.sub("", r)
@@ -1533,19 +1678,24 @@ def _render_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[
     if content is None or content.width == 0 or content.height == 0:
         return {"key": key, "ok": False, "error": "empty math expression"}
 
+    pad_v = max(int(round(4 * scale)), int(round(sch * 0.16)))
     max_content_w = max(int(round(scw * 4)), int(round(max_cols * scw)) - int(round(8 * scale)))
+    max_content_h = max(int(round(sch)), int(round(120 * sch)) - pad_v * 2)
+    fit_ratio = 1.0
     if content.width > max_content_w and content.width > 0:
-        fit_ratio = max_content_w / float(content.width)
+        fit_ratio = min(fit_ratio, max_content_w / float(content.width))
+    if content.height > max_content_h and content.height > 0:
+        fit_ratio = min(fit_ratio, max_content_h / float(content.height))
+    if fit_ratio < 1.0:
         new_w = max(1, int(round(content.width * fit_ratio)))
         new_h = max(1, int(round(content.height * fit_ratio)))
         content = content.resize((new_w, new_h), _LANCZOS)
 
-    pad_v = max(int(round(4 * scale)), int(round(sch * 0.16)))
     cols = min(512, min(max_cols, max(1, int(math.ceil((content.width + 4.0 * scale) / scw)))))
     rows = min(120, max(1, int(math.ceil((content.height + pad_v * 2) / sch))))
 
-    px_w = max(1, int(round(cols * scw)))
-    px_h = max(1, int(round(rows * sch)))
+    px_w = max(1, min(8192, int(round(cols * scw))))
+    px_h = max(1, min(8192, int(round(rows * sch))))
     canvas_img = Image.new("RGBA", (px_w, px_h), (0, 0, 0, 0))
     paste_x = max(0, (px_w - content.width) // 2)
     paste_y = max(0, (px_h - content.height) // 2)
@@ -1677,7 +1827,10 @@ def _render_image(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict
 
     try:
         with Image.open(path) as im:
-            im_t = ImageOps.exif_transpose(im)
+            try:
+                im_t = ImageOps.exif_transpose(im)
+            except Exception:
+                im_t = im
             img = im_t.convert("RGBA") if im_t.mode not in ("RGB", "RGBA") else im_t.copy()
     except Exception as exc:
         return {"key": key, "ok": False, "error": f"failed to decode image: {exc}"}
@@ -1735,13 +1888,19 @@ def _handle_render_blocks(req: dict[str, t.Any]) -> dict[str, t.Any]:
         cell_h = float(req.get("cell_h") or 20.0)
     except (TypeError, ValueError):
         cell_h = 20.0
-    if cell_w <= 0:
+    if not math.isfinite(cell_w) or cell_w <= 0 or cell_w > 256.0:
         cell_w = 10.0
-    if cell_h <= 0:
+    if not math.isfinite(cell_h) or cell_h <= 0 or cell_h > 256.0:
         cell_h = 20.0
 
+    raw_blocks = req.get("blocks")
+    if raw_blocks is None:
+        raw_blocks = []
+    if not isinstance(raw_blocks, list):
+        return {"id": req_id, "event": "driver_error", "error": "'blocks' must be a JSON array"}
+
     results: list[dict[str, t.Any]] = []
-    for block in req.get("blocks") or []:
+    for block in raw_blocks:
         if not isinstance(block, dict):
             continue
         key = str(block.get("key") or "")
@@ -1772,11 +1931,39 @@ def _handle_render_blocks(req: dict[str, t.Any]) -> dict[str, t.Any]:
     return {"id": req_id, "event": "rendered_blocks", "results": results}
 
 
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 1:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))  # type: ignore[attr-defined]
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong()
+                if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):  # type: ignore[attr-defined]
+                    return code.value == 259
+                return True
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)  # type: ignore[attr-defined]
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+
+
 def _start_ppid_watchdog(orig_ppid: int) -> None:
     def _watch() -> None:
         while not _SHUTTING_DOWN.is_set():
             ppid = os.getppid()
-            if ppid != orig_ppid or ppid <= 1:
+            if orig_ppid > 1 and (ppid != orig_ppid or not _is_pid_alive(orig_ppid)):
                 os._exit(0)
             _SHUTTING_DOWN.wait(0.5)
 
@@ -1789,7 +1976,6 @@ def main() -> int:
     _start_ppid_watchdog(orig_ppid)
 
     def _on_signal(_signum: int, _frame: t.Any) -> None:
-        _SHUTTING_DOWN.set()
         os._exit(0)
 
     for sig_name in ("SIGHUP", "SIGTERM", "SIGINT"):
@@ -1800,9 +1986,17 @@ def main() -> int:
             except Exception:
                 pass
 
-    for raw in sys.stdin:
-        if _SHUTTING_DOWN.is_set():
-            break
+    stdin_buf = getattr(sys.stdin, "buffer", None)
+    while not _SHUTTING_DOWN.is_set():
+        if stdin_buf is not None:
+            raw_bytes = stdin_buf.readline()
+            if not raw_bytes:
+                break
+            raw = raw_bytes.decode("utf-8", errors="replace")
+        else:
+            raw = sys.stdin.readline()
+            if not raw:
+                break
         line = raw.strip()
         if not line:
             continue

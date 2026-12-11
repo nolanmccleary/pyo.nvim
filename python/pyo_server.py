@@ -16,6 +16,7 @@ import atexit
 import builtins
 import hashlib
 import json
+import math
 import os
 import queue
 import re
@@ -28,6 +29,7 @@ import threading
 import time
 import typing as t
 import uuid
+import warnings
 
 from jupyter_client import KernelManager, MultiKernelManager
 from jupyter_client.kernelspec import KernelSpecManager
@@ -55,9 +57,38 @@ _MUTATING_METHODS = frozenset(
 )
 
 
+def _json_sanitize(obj: t.Any, _seen: set[int] | None = None) -> t.Any:
+    if obj is None or isinstance(obj, (bool, int, str)):
+        return obj
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, (bytes, bytearray, memoryview)):
+        return bytes(obj).decode("utf-8", errors="replace")
+    if isinstance(obj, (dict, list, tuple, set, frozenset)):
+        seen = _seen if _seen is not None else set()
+        oid = id(obj)
+        if oid in seen:
+            return "[Circular]"
+        seen.add(oid)
+        try:
+            if isinstance(obj, dict):
+                return {str(k): _json_sanitize(v, seen) for k, v in obj.items()}
+            return [_json_sanitize(v, seen) for v in obj]
+        finally:
+            seen.discard(oid)
+    try:
+        return str(obj)
+    except Exception:
+        return "<unserializable>"
+
+
 def emit(payload: dict[str, t.Any]) -> None:
-    """Write a single JSON line to stdout thread-safely."""
-    line = json.dumps(payload, separators=(",", ":"), default=str)
+    """Write a single strict RFC 8259 JSON line to stdout thread-safely."""
+    line = json.dumps(
+        _json_sanitize(payload),
+        separators=(",", ":"),
+        allow_nan=False,
+    )
     with _STDOUT_LOCK:
         try:
             sys.stdout.write(line + "\n")
@@ -281,18 +312,30 @@ class _CellAnalyzer(ast.NodeVisitor):
                 return True
         return False
 
+    def _has_outer_global(self, name: str) -> bool:
+        return any(name in gs for gs in self._global_scopes)
+
     def _bind(self, name: str) -> None:
-        if len(self._scopes) == 1 or name in self._global_scopes[-1]:
+        if len(self._scopes) == 1:
             self.defs.add(name)
             self._scopes[0][1].add(name)
+        elif name in self._global_scopes[-1]:
+            self.mutates.add(name)
+            self._scopes[-1][1].add(name)
         else:
             self._scopes[-1][1].add(name)
 
     def _bind_non_comp(self, name: str) -> None:
-        if name in self._global_scopes[-1]:
-            self.defs.add(name)
-            self._scopes[0][1].add(name)
-            return
+        if self._has_outer_global(name):
+            for idx in range(len(self._scopes) - 1, -1, -1):
+                skind, scope = self._scopes[idx]
+                if skind != "comp" and name in self._global_scopes[idx]:
+                    if idx == 0:
+                        self.defs.add(name)
+                    else:
+                        self.mutates.add(name)
+                    scope.add(name)
+                    return
         for idx in range(len(self._scopes) - 1, -1, -1):
             skind, scope = self._scopes[idx]
             if skind != "comp":
@@ -325,6 +368,21 @@ class _CellAnalyzer(ast.NodeVisitor):
         elif isinstance(target, ast.Name):
             self._bind(target.id)
 
+    def _visit_del_target(self, target: ast.AST) -> None:
+        if isinstance(target, (ast.Attribute, ast.Subscript)):
+            self.visit(target)
+            if len(self._scopes) == 1:
+                rn = _root_name(target)
+                if rn and not self._is_bound(rn):
+                    self.mutates.add(rn)
+        elif isinstance(target, (ast.Tuple, ast.List, ast.Starred)):
+            for child in ast.iter_child_nodes(target):
+                self._visit_del_target(child)
+        elif isinstance(target, ast.Name):
+            self._use(target.id)
+            if len(self._scopes) == 1 and target.id not in self.defs:
+                self.mutates.add(target.id)
+
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
             bound = alias.asname or alias.name.split(".")[0]
@@ -355,10 +413,26 @@ class _CellAnalyzer(ast.NodeVisitor):
         for d in node.args.kw_defaults:
             if d is not None:
                 self.visit(d)
+
+        tp_names: set[str] = set()
+        for tp in getattr(node, "type_params", ()):
+            if hasattr(tp, "name"):
+                tp_names.add(tp.name)
+            for bound_attr in ("bound", "default_value"):
+                bval = getattr(tp, bound_attr, None)
+                if bval is not None:
+                    self._scopes.append(("comp", tp_names))
+                    self._global_scopes.append(set())
+                    self.visit(bval)
+                    self._global_scopes.pop()
+                    self._scopes.pop()
+
+        if tp_names:
+            self._scopes.append(("comp", tp_names))
+            self._global_scopes.append(set())
+
         if node.returns is not None:
             self.visit(node.returns)
-
-        self._bind(node.name)
 
         local: set[str] = set()
         for arg in (
@@ -378,6 +452,13 @@ class _CellAnalyzer(ast.NodeVisitor):
             if node.args.kwarg.annotation is not None:
                 self.visit(node.args.kwarg.annotation)
 
+        if tp_names:
+            self._global_scopes.pop()
+            self._scopes.pop()
+            local |= tp_names
+
+        self._bind(node.name)
+
         self._scopes.append(("func", local))
         self._global_scopes.append(set())
         for stmt in node.body:
@@ -388,14 +469,32 @@ class _CellAnalyzer(ast.NodeVisitor):
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         for dec in node.decorator_list:
             self.visit(dec)
+        tp_names: set[str] = set()
+        for tp in getattr(node, "type_params", ()):
+            if hasattr(tp, "name"):
+                tp_names.add(tp.name)
+            for bound_attr in ("bound", "default_value"):
+                bval = getattr(tp, bound_attr, None)
+                if bval is not None:
+                    self._scopes.append(("comp", tp_names))
+                    self._global_scopes.append(set())
+                    self.visit(bval)
+                    self._global_scopes.pop()
+                    self._scopes.pop()
+        if tp_names:
+            self._scopes.append(("comp", tp_names))
+            self._global_scopes.append(set())
         for base in node.bases:
             self.visit(base)
         for kw in node.keywords:
             self.visit(kw.value)
+        if tp_names:
+            self._global_scopes.pop()
+            self._scopes.pop()
 
         self._bind(node.name)
 
-        self._scopes.append(("class", set()))
+        self._scopes.append(("class", set(tp_names)))
         self._global_scopes.append(set())
         for stmt in node.body:
             self.visit(stmt)
@@ -427,12 +526,14 @@ class _CellAnalyzer(ast.NodeVisitor):
         self._scopes.pop()
 
     def _visit_comprehension(self, elt_nodes: list[ast.AST], generators: list[ast.comprehension]) -> None:
+        if generators:
+            self.visit(generators[0].iter)
         self._scopes.append(("comp", set()))
         self._global_scopes.append(set())
-        for gen in generators:
-            self.visit(gen.iter)
-            for name in _extract_target_names(gen.target):
-                self._scopes[-1][1].add(name)
+        for idx, gen in enumerate(generators):
+            if idx > 0:
+                self.visit(gen.iter)
+            self._visit_target(gen.target)
             for cond in gen.ifs:
                 self.visit(cond)
         for elt in elt_nodes:
@@ -462,10 +563,10 @@ class _CellAnalyzer(ast.NodeVisitor):
             self.visit(node.value)
         if node.annotation is not None:
             self.visit(node.annotation)
-        if isinstance(node.target, (ast.Attribute, ast.Subscript)):
+        if node.value is not None:
             self._visit_target(node.target)
-        elif node.value is not None:
-            self._visit_target(node.target)
+        elif isinstance(node.target, (ast.Attribute, ast.Subscript)):
+            self.visit(node.target)
 
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
         self.visit(node.value)
@@ -479,16 +580,7 @@ class _CellAnalyzer(ast.NodeVisitor):
 
     def visit_Delete(self, node: ast.Delete) -> None:
         for target in node.targets:
-            if isinstance(target, (ast.Attribute, ast.Subscript)):
-                self.visit(target)
-                if len(self._scopes) == 1:
-                    rn = _root_name(target)
-                    if rn and not self._is_bound(rn):
-                        self.mutates.add(rn)
-            elif isinstance(target, ast.Name):
-                self._use(target.id)
-                if len(self._scopes) == 1 and target.id not in self.defs:
-                    self.mutates.add(target.id)
+            self._visit_del_target(target)
 
     def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
         self.visit(node.value)
@@ -496,18 +588,18 @@ class _CellAnalyzer(ast.NodeVisitor):
             self._bind_non_comp(name)
 
     def visit_MatchAs(self, node: ast.MatchAs) -> None:
+        self.generic_visit(node)
         if node.name:
             self._bind(node.name)
-        self.generic_visit(node)
 
     def visit_MatchStar(self, node: ast.MatchStar) -> None:
         if node.name:
             self._bind(node.name)
 
     def visit_MatchMapping(self, node: ast.MatchMapping) -> None:
+        self.generic_visit(node)
         if node.rest:
             self._bind(node.rest)
-        self.generic_visit(node)
 
     def visit_TypeAlias(self, node: t.Any) -> None:
         if isinstance(getattr(node, "name", None), ast.Name):
@@ -516,8 +608,7 @@ class _CellAnalyzer(ast.NodeVisitor):
 
     def visit_For(self, node: ast.For) -> None:
         self.visit(node.iter)
-        for name in _extract_target_names(node.target):
-            self._bind(name)
+        self._visit_target(node.target)
         for stmt in node.body:
             self.visit(stmt)
         for stmt in node.orelse:
@@ -530,8 +621,7 @@ class _CellAnalyzer(ast.NodeVisitor):
         for item in node.items:
             self.visit(item.context_expr)
             if item.optional_vars is not None:
-                for name in _extract_target_names(item.optional_vars):
-                    self._bind(name)
+                self._visit_target(item.optional_vars)
         for stmt in node.body:
             self.visit(stmt)
 
@@ -541,8 +631,9 @@ class _CellAnalyzer(ast.NodeVisitor):
     def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
         if node.type is not None:
             self.visit(node.type)
+        # In Python 3, `except E as e:` deletes `e` on exit, so never add to module defs
         if node.name:
-            self._bind(node.name)
+            self._scopes[-1][1].add(node.name)
         for stmt in node.body:
             self.visit(stmt)
 
@@ -565,26 +656,29 @@ class _CellAnalyzer(ast.NodeVisitor):
 def analyze_cell_ast(code: str) -> tuple[set[str], set[str], set[str], bool]:
     """Return (defs, uses, mutates, has_star_import) for a Python cell."""
     try:
-        tree = ast.parse(code)
-    except SyntaxError:
-        try:
-            tree = ast.parse(sanitize_cell_for_ast(code))
-        except SyntaxError:
-            return set(), set(), set(), False
-    analyzer = _CellAnalyzer()
-    analyzer.visit(tree)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            try:
+                tree = ast.parse(code)
+            except (SyntaxError, ValueError, RecursionError):
+                tree = ast.parse(sanitize_cell_for_ast(code))
+        analyzer = _CellAnalyzer()
+        analyzer.visit(tree)
+    except (SyntaxError, ValueError, RecursionError):
+        return set(), set(), set(), False
     final_uses = analyzer.uses | (analyzer._func_uses - analyzer.defs)
     return analyzer.defs, final_uses, analyzer.mutates, analyzer.has_star_import
 
 
 def _code_hash(code: str) -> str:
-    return hashlib.sha256(code.encode("utf-8")).hexdigest()
+    return hashlib.sha256(code.encode("utf-8", errors="replace")).hexdigest()
 
 
 def resolve_execution_plan(
     all_cells: dict[int, str],
     targets: list[int],
     executed_hashes: dict[int, str],
+    cell_exec_seq: dict[int, int] | None = None,
 ) -> tuple[list[int], list[int]]:
     """Compute unexecuted/modified prerequisite cells for targets via AST analysis.
 
@@ -628,11 +722,12 @@ def resolve_execution_plan(
                     prereqs.add(d)
                     worklist.append(d)
                 for m in all_cells:
-                    if d < m < cur and sym in mutates_map.get(m, ()):
-                        deps_of_cur.add(m)
-                        direct_deps.setdefault(m, set()).add(d)
+                    if d < m <= cur and sym in mutates_map.get(m, ()):
+                        if m < cur:
+                            deps_of_cur.add(m)
+                            direct_deps.setdefault(m, set()).add(d)
                         mutator_owners.setdefault(m, set()).add(d)
-                        if m not in prereqs and m not in target_set:
+                        if m < cur and m not in prereqs and m not in target_set:
                             prereqs.add(m)
                             worklist.append(m)
                 for j in all_cells:
@@ -648,22 +743,44 @@ def resolve_execution_plan(
                         if j not in prereqs and j not in target_set:
                             prereqs.add(j)
                             worklist.append(j)
+                        for m in all_cells:
+                            if j < m <= cur and sym in mutates_map.get(m, ()):
+                                if m < cur:
+                                    deps_of_cur.add(m)
+                                    direct_deps.setdefault(m, set()).add(j)
+                                mutator_owners.setdefault(m, set()).add(j)
+                                if m < cur and m not in prereqs and m not in target_set:
+                                    prereqs.add(m)
+                                    worklist.append(m)
 
     directly_dirty = {
         p
         for p in (prereqs | target_set)
         if executed_hashes.get(p) != _code_hash(all_cells.get(p, ""))
     }
-    dirty: set[int] = set()
-    # If an upstream mutator was edited, its defining cell must reset cleanly too.
-    for m in list(directly_dirty):
-        for d in mutator_owners.get(m, ()):
-            if d in prereqs:
-                dirty.add(d)
+    dirty: set[int] = set(directly_dirty)
 
-    for p in sorted(prereqs):
-        if p in directly_dirty or any(u in dirty for u in direct_deps.get(p, ())):
-            dirty.add(p)
+    changed = True
+    while changed:
+        changed = False
+        for m in list(dirty):
+            for d in mutator_owners.get(m, ()):
+                if d in prereqs and d not in dirty:
+                    dirty.add(d)
+                    changed = True
+        for p in prereqs:
+            if p in dirty:
+                continue
+            deps = direct_deps.get(p, ())
+            if any(u in dirty for u in deps):
+                dirty.add(p)
+                changed = True
+            elif cell_exec_seq is not None and any(
+                cell_exec_seq.get(u, 0) > cell_exec_seq.get(p, 0)
+                for u in deps
+            ):
+                dirty.add(p)
+                changed = True
 
     needed_deps = sorted(dirty - target_set)
     is_ascending = len(set(targets)) == len(targets) and list(targets) == sorted(targets)
@@ -730,6 +847,9 @@ class NotebookKernelSession:
         self.output_comm_outputs: dict[str, list[dict[str, t.Any]]] = {}
         self.output_comm_pending_clear: dict[str, bool] = {}
         self.executed_hashes: dict[int, str] = {}
+        self.exec_seq_counter: int = 0
+        self.cell_exec_seq: dict[int, int] = {}
+        self.last_all_cells: dict[int, str] = {}
         self.exec_lock = threading.Lock()
         self.batch_lock = threading.Lock()
         self.iopub_thread = threading.Thread(
@@ -763,149 +883,174 @@ class NotebookKernelSession:
                 time.sleep(0.05)
                 continue
 
-            msg_type = msg.get("msg_type", "")
-            content = msg.get("content", {}) or {}
-            parent_id = (msg.get("parent_header") or {}).get("msg_id")
-
-            with self.lock:
-                cell_num = self.msg_to_cell.get(parent_id) if parent_id else None
-                idle_ev = self.idle_events.get(parent_id) if parent_id else None
-                ocid = self.output_msg_id_to_comm.get(parent_id) if parent_id else None
-
-            if msg_type == "status":
-                state = content.get("execution_state")
-                if state == "idle" and idle_ev is not None:
-                    idle_ev.set()
+            if not isinstance(msg, dict):
                 continue
+            try:
+                self._handle_iopub_msg(msg)
+            except Exception:
+                pass
 
-            if msg_type == "clear_output":
-                wait = bool(content.get("wait", False))
-                if ocid is not None:
-                    if wait:
-                        self.output_comm_pending_clear[ocid] = True
-                    else:
-                        self.output_comm_outputs[ocid] = []
-                        self.output_comm_pending_clear[ocid] = False
-                        self._emit_output_comm_update(ocid)
-                    continue
-                if cell_num is not None:
-                    emit(
-                        {
-                            "event": "cell_clear_output",
-                            "notebook": self.notebook_path,
-                            "cell_num": cell_num,
-                            "wait": wait,
-                        }
-                    )
-                continue
+    def _handle_iopub_msg(self, msg: dict[str, t.Any]) -> None:
+        msg_type = msg.get("msg_type", "")
+        content = msg.get("content")
+        if not isinstance(content, dict):
+            content = {}
+        parent_id = (msg.get("parent_header") or {}).get("msg_id")
 
-            if msg_type in ("stream", "display_data", "execute_result", "error"):
-                out = _normalize_output(msg_type, content)
-                if out is not None and ocid is not None:
-                    if self.output_comm_pending_clear.pop(ocid, False):
-                        self.output_comm_outputs[ocid] = []
-                    outs = self.output_comm_outputs.setdefault(ocid, [])
-                    if (
-                        out.get("output_type") == "stream"
-                        and outs
-                        and outs[-1].get("output_type") == "stream"
-                        and outs[-1].get("name") == out.get("name")
-                        and isinstance(outs[-1].get("text"), str)
-                        and isinstance(out.get("text"), str)
-                    ):
-                        outs[-1]["text"] += out["text"]
-                    else:
-                        outs.append(out)
+        with self.lock:
+            cell_num = self.msg_to_cell.get(parent_id) if parent_id else None
+            idle_ev = self.idle_events.get(parent_id) if parent_id else None
+            ocid = self.output_msg_id_to_comm.get(parent_id) if parent_id else None
+
+        if msg_type == "status":
+            state = content.get("execution_state")
+            if state == "idle" and idle_ev is not None:
+                idle_ev.set()
+            return
+
+        if msg_type == "clear_output":
+            wait = bool(content.get("wait", False))
+            if ocid is not None:
+                if wait:
+                    self.output_comm_pending_clear[ocid] = True
+                else:
+                    self.output_comm_outputs[ocid] = []
+                    self.output_comm_pending_clear[ocid] = False
                     self._emit_output_comm_update(ocid)
-                    continue
-                if out is not None and cell_num is not None:
-                    emit(
-                        {
-                            "event": "cell_output",
-                            "notebook": self.notebook_path,
-                            "cell_num": cell_num,
-                            "output": out,
-                        }
-                    )
-                continue
-
-            if msg_type == "comm_open":
-                data = content.get("data") or {}
-                cid = content.get("comm_id", "")
-                state = data.get("state") or {}
-                if state.get("_model_name") == "OutputModel" and cid:
-                    self.output_comm_outputs[cid] = list(state.get("outputs") or [])
+                return
+            if cell_num is not None:
                 emit(
                     {
-                        "event": "comm_open",
+                        "event": "cell_clear_output",
                         "notebook": self.notebook_path,
                         "cell_num": cell_num,
-                        "comm_id": cid,
-                        "target_name": content.get("target_name", ""),
-                        "state": state,
+                        "wait": wait,
                     }
                 )
-                continue
+            return
 
-            if msg_type == "comm_msg":
-                data = content.get("data") or {}
-                cid = content.get("comm_id", "")
-                state = data.get("state")
-                if isinstance(state, dict) and cid:
-                    if "outputs" in state:
-                        self.output_comm_outputs[cid] = list(state.get("outputs") or [])
-                    if "msg_id" in state:
-                        mid = state.get("msg_id")
-                        if isinstance(mid, str) and mid != "":
-                            with self.lock:
-                                self.output_msg_id_to_comm[mid] = cid
-                            self.output_comm_outputs.setdefault(cid, [])
-                        else:
-                            with self.lock:
-                                stale = [
-                                    k
-                                    for k, v in self.output_msg_id_to_comm.items()
-                                    if v == cid
-                                ]
-                                for k in stale:
-                                    self.output_msg_id_to_comm.pop(k, None)
-                            if self.output_comm_pending_clear.pop(cid, False):
-                                self.output_comm_outputs[cid] = []
-                            self._emit_output_comm_update(cid)
+        if msg_type in ("stream", "display_data", "execute_result", "error"):
+            out = _normalize_output(msg_type, content)
+            if out is not None and ocid is not None:
+                if self.output_comm_pending_clear.pop(ocid, False):
+                    self.output_comm_outputs[ocid] = []
+                outs = self.output_comm_outputs.setdefault(ocid, [])
+                if (
+                    out.get("output_type") == "stream"
+                    and outs
+                    and outs[-1].get("output_type") == "stream"
+                    and outs[-1].get("name") == out.get("name")
+                    and isinstance(outs[-1].get("text"), str)
+                    and isinstance(out.get("text"), str)
+                ):
+                    outs[-1]["text"] += out["text"]
+                else:
+                    outs.append(out)
+                self._emit_output_comm_update(ocid)
+                return
+            if out is not None and cell_num is not None:
                 emit(
                     {
-                        "event": "comm_msg",
+                        "event": "cell_output",
                         "notebook": self.notebook_path,
                         "cell_num": cell_num,
-                        "comm_id": cid,
-                        "method": data.get("method", "update"),
-                        "state": state,
-                        "content": data.get("content"),
+                        "output": out,
                     }
                 )
-                continue
+            return
 
-            if msg_type == "comm_close":
-                cid = content.get("comm_id", "")
-                with self.lock:
-                    stale = [
-                        k for k, v in self.output_msg_id_to_comm.items() if v == cid
-                    ]
-                    for k in stale:
-                        self.output_msg_id_to_comm.pop(k, None)
-                self.output_comm_outputs.pop(cid, None)
-                self.output_comm_pending_clear.pop(cid, None)
-                emit(
-                    {
-                        "event": "comm_close",
-                        "notebook": self.notebook_path,
-                        "comm_id": cid,
-                    }
-                )
+        if msg_type == "comm_open":
+            data = content.get("data")
+            if not isinstance(data, dict):
+                data = {}
+            cid = content.get("comm_id", "")
+            state = data.get("state")
+            if not isinstance(state, dict):
+                state = {}
+            if state.get("_model_name") == "OutputModel" and cid:
+                outs_raw = state.get("outputs")
+                self.output_comm_outputs[cid] = list(outs_raw) if isinstance(outs_raw, list) else []
+            emit(
+                {
+                    "event": "comm_open",
+                    "notebook": self.notebook_path,
+                    "cell_num": cell_num,
+                    "comm_id": cid,
+                    "target_name": content.get("target_name", ""),
+                    "state": state,
+                }
+            )
+            return
+
+        if msg_type == "comm_msg":
+            data = content.get("data")
+            if not isinstance(data, dict):
+                data = {}
+            cid = content.get("comm_id", "")
+            state = data.get("state")
+            if isinstance(state, dict) and cid:
+                if "outputs" in state:
+                    outs_raw = state.get("outputs")
+                    self.output_comm_outputs[cid] = list(outs_raw) if isinstance(outs_raw, list) else []
+                if "msg_id" in state:
+                    mid = state.get("msg_id")
+                    if isinstance(mid, str) and mid != "":
+                        with self.lock:
+                            self.output_msg_id_to_comm[mid] = cid
+                        self.output_comm_outputs.setdefault(cid, [])
+                    else:
+                        with self.lock:
+                            stale = [
+                                k
+                                for k, v in self.output_msg_id_to_comm.items()
+                                if v == cid
+                            ]
+                            for k in stale:
+                                self.output_msg_id_to_comm.pop(k, None)
+                        if self.output_comm_pending_clear.pop(cid, False):
+                            self.output_comm_outputs[cid] = []
+                        self._emit_output_comm_update(cid)
+            emit(
+                {
+                    "event": "comm_msg",
+                    "notebook": self.notebook_path,
+                    "cell_num": cell_num,
+                    "comm_id": cid,
+                    "method": data.get("method", "update"),
+                    "state": state if isinstance(state, dict) else {},
+                    "content": data.get("content"),
+                }
+            )
+            return
+
+        if msg_type == "comm_close":
+            cid = content.get("comm_id", "")
+            with self.lock:
+                stale = [
+                    k for k, v in self.output_msg_id_to_comm.items() if v == cid
+                ]
+                for k in stale:
+                    self.output_msg_id_to_comm.pop(k, None)
+            self.output_comm_outputs.pop(cid, None)
+            self.output_comm_pending_clear.pop(cid, None)
+            emit(
+                {
+                    "event": "comm_close",
+                    "notebook": self.notebook_path,
+                    "comm_id": cid,
+                }
+            )
 
     def execute_cell(self, req_id: t.Any, cell_num: int, code: str) -> str:
         """Execute code synchronously on this kernel and return final status ('ok'|'error')."""
         with self.exec_lock:
+            if (
+                _SHUTTING_DOWN.is_set()
+                or self.stop_event.is_set()
+                or self.restarting_event.is_set()
+            ):
+                return "error"
+
             t0 = time.monotonic()
             idle_ev = threading.Event()
             emit(
@@ -921,6 +1066,8 @@ class NotebookKernelSession:
             )
 
             with self.shell_lock:
+                if self.stop_event.is_set() or self.restarting_event.is_set():
+                    return "error"
                 with self.lock:
                     msg_id = self.client.execute(code, silent=False, store_history=True)
                     self.msg_to_cell[msg_id] = cell_num
@@ -955,6 +1102,14 @@ class NotebookKernelSession:
                         break
 
                 if reply is None:
+                    if not self.km.is_alive():
+                        reply_error = {
+                            "output_type": "error",
+                            "ename": "KernelDied",
+                            "evalue": "Jupyter kernel process terminated unexpectedly",
+                            "traceback": ["Jupyter kernel process terminated unexpectedly"],
+                        }
+                        break
                     time.sleep(0.01)
                     continue
 
@@ -965,7 +1120,11 @@ class NotebookKernelSession:
                     execution_count = rc.get("execution_count")
                     break
 
-            if not self.restarting_event.is_set() and not self.stop_event.is_set():
+            if (
+                not self.restarting_event.is_set()
+                and not self.stop_event.is_set()
+                and self.km.is_alive()
+            ):
                 idle_ev.wait(timeout=5.0)
             elapsed_ms = int((time.monotonic() - t0) * 1000)
 
@@ -975,8 +1134,11 @@ class NotebookKernelSession:
 
             if status == "ok":
                 self.executed_hashes[cell_num] = _code_hash(code)
+                self.exec_seq_counter += 1
+                self.cell_exec_seq[cell_num] = self.exec_seq_counter
             else:
                 self.executed_hashes.pop(cell_num, None)
+                self.cell_exec_seq.pop(cell_num, None)
 
             if reply_error is not None:
                 emit(
@@ -1042,7 +1204,8 @@ class NotebookKernelSession:
             self.iopub_thread.join(timeout=1.5)
 
 
-PYO_TMP_ROOT = os.path.join(tempfile.gettempdir(), "pyo.nvim")
+_TMP_TAG = f"pyo.nvim-{os.getuid()}" if hasattr(os, "getuid") else "pyo.nvim"
+PYO_TMP_ROOT = os.path.join(tempfile.gettempdir(), _TMP_TAG)
 
 
 def _is_pid_alive(pid: int) -> bool:
@@ -1130,6 +1293,7 @@ class PyoServer:
         self._shutdown_lock = threading.Lock()
         self._make_km_lock = threading.Lock()
         self._did_shutdown = False
+        self._in_shutdown = False
 
         self.mkm = MultiKernelManager(
             kernel_manager_factory=self._make_km,
@@ -1180,7 +1344,21 @@ class PyoServer:
             popen_kwargs["start_new_session"] = True
         proc = subprocess.Popen(cmd, **popen_kwargs)
         with self._proc_lock:
-            self._active_procs.add(proc)
+            if _SHUTTING_DOWN.is_set() or self._in_shutdown:
+                shutting_down = True
+            else:
+                shutting_down = False
+                self._active_procs.add(proc)
+        if shutting_down:
+            try:
+                if os.name != "nt" and hasattr(os, "killpg"):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                else:
+                    proc.kill()
+            except Exception:
+                proc.kill()
+            proc.wait()
+            raise RuntimeError("pyo server is shutting down")
         try:
             stdout, stderr = proc.communicate(timeout=timeout)
             return proc.returncode, stdout or "", stderr or ""
@@ -1197,6 +1375,73 @@ class PyoServer:
         finally:
             with self._proc_lock:
                 self._active_procs.discard(proc)
+
+    def _install_venv_deps(
+        self,
+        venv_dir: str,
+        venv_py: str,
+        req_file: str,
+        repo_root: str,
+        uv_bin: str | None,
+    ) -> None:
+        if uv_bin:
+            rc1, out1, err1 = self._run_tracked(
+                [uv_bin, "venv", "--python", sys.executable, venv_dir],
+                timeout=60,
+                cwd=repo_root,
+            )
+            if rc1 != 0:
+                raise RuntimeError(err1.strip() or out1.strip())
+            # Install -r requirements.txt alone first so --require-hashes files work cleanly.
+            rc2, out2, err2 = self._run_tracked(
+                [uv_bin, "pip", "install", "--python", venv_py, "-r", req_file],
+                timeout=600,
+                cwd=repo_root,
+            )
+            if rc2 != 0:
+                raise RuntimeError(err2.strip() or out2.strip())
+            rc_chk, _, _ = self._run_tracked(
+                [venv_py, "-c", "import ipykernel"],
+                timeout=30,
+                cwd=repo_root,
+            )
+            if rc_chk != 0:
+                rc3, out3, err3 = self._run_tracked(
+                    [uv_bin, "pip", "install", "--python", venv_py, "ipykernel"],
+                    timeout=300,
+                    cwd=repo_root,
+                )
+                if rc3 != 0:
+                    raise RuntimeError(err3.strip() or out3.strip())
+            return
+
+        rc1, out1, err1 = self._run_tracked(
+            [sys.executable, "-m", "venv", venv_dir],
+            timeout=60,
+            cwd=repo_root,
+        )
+        if rc1 != 0:
+            raise RuntimeError(err1.strip() or out1.strip())
+        rc2, out2, err2 = self._run_tracked(
+            [venv_py, "-m", "pip", "install", "-r", req_file],
+            timeout=600,
+            cwd=repo_root,
+        )
+        if rc2 != 0:
+            raise RuntimeError(err2.strip() or out2.strip())
+        rc_chk, _, _ = self._run_tracked(
+            [venv_py, "-c", "import ipykernel"],
+            timeout=30,
+            cwd=repo_root,
+        )
+        if rc_chk != 0:
+            rc3, out3, err3 = self._run_tracked(
+                [venv_py, "-m", "pip", "install", "ipykernel"],
+                timeout=300,
+                cwd=repo_root,
+            )
+            if rc3 != 0:
+                raise RuntimeError(err3.strip() or out3.strip())
 
     def _ensure_ephemeral_venv(
         self, repo_root: str, req_file: str, norm_nb: str
@@ -1227,44 +1472,16 @@ class PyoServer:
 
             try:
                 if uv_bin:
-                    rc1, out1, err1 = self._run_tracked(
-                        [uv_bin, "venv", "--python", sys.executable, venv_dir],
-                        timeout=60,
-                        cwd=repo_root,
-                    )
-                    if rc1 != 0:
-                        raise RuntimeError(err1.strip() or out1.strip())
-                    rc2, out2, err2 = self._run_tracked(
-                        [
-                            uv_bin,
-                            "pip",
-                            "install",
-                            "--python",
-                            venv_py,
-                            "ipykernel",
-                            "-r",
-                            req_file,
-                        ],
-                        timeout=600,
-                        cwd=repo_root,
-                    )
-                    if rc2 != 0:
-                        raise RuntimeError(err2.strip() or out2.strip())
+                    try:
+                        self._install_venv_deps(venv_dir, venv_py, req_file, repo_root, uv_bin)
+                    except Exception:
+                        if _SHUTTING_DOWN.is_set() or self._in_shutdown:
+                            raise
+                        shutil.rmtree(venv_dir, ignore_errors=True)
+                        os.makedirs(venv_dir, exist_ok=True)
+                        self._install_venv_deps(venv_dir, venv_py, req_file, repo_root, None)
                 else:
-                    rc1, out1, err1 = self._run_tracked(
-                        [sys.executable, "-m", "venv", venv_dir],
-                        timeout=60,
-                        cwd=repo_root,
-                    )
-                    if rc1 != 0:
-                        raise RuntimeError(err1.strip() or out1.strip())
-                    rc2, out2, err2 = self._run_tracked(
-                        [venv_py, "-m", "pip", "install", "ipykernel", "-r", req_file],
-                        timeout=600,
-                        cwd=repo_root,
-                    )
-                    if rc2 != 0:
-                        raise RuntimeError(err2.strip() or out2.strip())
+                    self._install_venv_deps(venv_dir, venv_py, req_file, repo_root, None)
 
                 if _SHUTTING_DOWN.is_set():
                     shutil.rmtree(venv_dir, ignore_errors=True)
@@ -1449,6 +1666,7 @@ class PyoServer:
         return self.ensure_session(norm, kernelspec)
 
     def shutdown_all(self) -> None:
+        self._in_shutdown = True
         with self._shutdown_lock:
             if self._did_shutdown:
                 return
@@ -1513,9 +1731,9 @@ def main() -> int:
     atexit.register(_cleanup)
 
     def _on_sig(_signum: int, _frame: t.Any) -> None:
-        if not _SHUTTING_DOWN.is_set():
-            _SHUTTING_DOWN.set()
-            raise _ShutdownSignal()
+        if _SERVER is not None and _SERVER._in_shutdown:
+            return
+        raise _ShutdownSignal()
 
     signal.signal(signal.SIGTERM, _on_sig)
     signal.signal(signal.SIGINT, _on_sig)
@@ -1530,7 +1748,7 @@ def main() -> int:
             if _SHUTTING_DOWN.is_set():
                 return
             cur_ppid = os.getppid()
-            if cur_ppid != initial_ppid or not _is_pid_alive(initial_ppid):
+            if cur_ppid != initial_ppid or (initial_ppid > 1 and not _is_pid_alive(initial_ppid)):
                 _cleanup()
                 os._exit(0)
 
@@ -1548,9 +1766,16 @@ def main() -> int:
 
     try:
         while not _SHUTTING_DOWN.is_set():
-            line = sys.stdin.readline()
-            if not line:
-                break
+            stdin_buf = getattr(sys.stdin, "buffer", None)
+            if stdin_buf is not None:
+                raw_bytes = stdin_buf.readline()
+                if not raw_bytes:
+                    break
+                line = raw_bytes.decode("utf-8", errors="replace")
+            else:
+                line = sys.stdin.readline()
+                if not line:
+                    break
             line = line.strip()
             if not line:
                 continue
@@ -1626,9 +1851,23 @@ def main() -> int:
                 threading.Thread(target=_run, daemon=True).start()
             elif cmd == "execute_batch":
                 notebook = str(req.get("notebook") or "")
+                if not notebook:
+                    emit({"id": req_id, "event": "server_error", "error": "Invalid batch payload: missing 'notebook'"})
+                    continue
+                raw_targets = req.get("targets")
+                if raw_targets is None:
+                    raw_targets = []
+                if not isinstance(raw_targets, list):
+                    emit({"id": req_id, "event": "server_error", "error": "Invalid batch payload: 'targets' must be a list"})
+                    continue
+                raw_all = req.get("all_cells")
+                if raw_all is None:
+                    raw_all = {}
+                if not isinstance(raw_all, dict):
+                    emit({"id": req_id, "event": "server_error", "error": "Invalid batch payload: 'all_cells' must be an object"})
+                    continue
                 try:
-                    targets = [int(x) for x in (req.get("targets") or [])]
-                    raw_all = req.get("all_cells") or {}
+                    targets = [int(x) for x in raw_targets]
                     all_cells = {int(k): str(v) for k, v in raw_all.items()}
                 except (TypeError, ValueError) as exc:
                     emit({"id": req_id, "event": "server_error", "error": f"Invalid batch payload: {exc}"})
@@ -1654,9 +1893,31 @@ def main() -> int:
                         sess = _SERVER.ensure_session(nb, ks)
                         with sess.batch_lock:
                             sess.interrupt_event.clear()
+                            if sess.last_all_cells:
+                                removed_or_changed = [
+                                    k for k, prev_src in sess.last_all_cells.items()
+                                    if k not in cells_map or cells_map.get(k) != prev_src
+                                ]
+                                if removed_or_changed and any(k not in cells_map for k in sess.last_all_cells):
+                                    min_k = min(removed_or_changed)
+                                    vanished_syms: set[str] = set()
+                                    for k in removed_or_changed:
+                                        d_v, _, m_v, _ = analyze_cell_ast(sess.last_all_cells[k])
+                                        vanished_syms |= d_v | m_v
+                                    for k in list(sess.executed_hashes):
+                                        if k >= min_k or k not in cells_map:
+                                            sess.executed_hashes.pop(k, None)
+                                            sess.cell_exec_seq.pop(k, None)
+                                        elif vanished_syms:
+                                            d_e, _, _, _ = analyze_cell_ast(cells_map.get(k, ""))
+                                            if d_e & vanished_syms:
+                                                sess.executed_hashes.pop(k, None)
+                                                sess.cell_exec_seq.pop(k, None)
+                            sess.last_all_cells = dict(cells_map)
+
                             if do_deps:
                                 deps, plan = resolve_execution_plan(
-                                    cells_map, tgts, sess.executed_hashes
+                                    cells_map, tgts, sess.executed_hashes, sess.cell_exec_seq
                                 )
                                 if deps:
                                     emit(

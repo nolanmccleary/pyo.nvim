@@ -256,6 +256,77 @@ class ServerUnitTests(unittest.TestCase):
                 if pipe is not None:
                     pipe.close()
 
+    def test_stale_seq_mutators_ast_globals_and_json_nan(self) -> None:
+        # 1. Re-running edited upstream cell 1 invalidates downstream cell 2 when target=3 runs
+        cells = {1: "x = 100\n", 2: "y = x + 1\n", 3: "print(y)\n"}
+        hashes = {k: srv._code_hash(v) for k, v in cells.items()}
+        seqs = {1: 4, 2: 2, 3: 3}
+        deps, plan = srv.resolve_execution_plan(cells, [3], hashes, cell_exec_seq=seqs)
+        self.assertEqual(deps, [2])
+        self.assertEqual(plan, [2, 3])
+
+        # 2. Dirty target cell 1 in targets=[1, 3] invalidates intermediate cell 2
+        cells_dirty_tgt = {1: "x = 99\n", 2: "y = x + 1\n", 3: "print(y)\n"}
+        hashes_dirty_tgt = {
+            1: srv._code_hash("x = 1\n"),
+            2: srv._code_hash("y = x + 1\n"),
+            3: srv._code_hash("print(y)\n"),
+        }
+        deps_dt, plan_dt = srv.resolve_execution_plan(cells_dirty_tgt, [1, 3], hashes_dirty_tgt)
+        self.assertEqual(deps_dt, [2])
+        self.assertEqual(plan_dt, [1, 2, 3])
+
+        # 3. Edited mutator IS the target -> defining cell resets first
+        mut_tgt = {1: "arr = [1]\n", 2: "arr.append(3)\n"}
+        mut_hashes = {1: srv._code_hash("arr = [1]\n"), 2: srv._code_hash("arr.append(2)\n")}
+        deps_mt, plan_mt = srv.resolve_execution_plan(mut_tgt, [2], mut_hashes)
+        self.assertEqual(deps_mt, [1])
+        self.assertEqual(plan_mt, [1, 2])
+
+        # 4. Transitively dirty mutator (1 edited -> 3 depends on 1 & mutates 2) -> defining cell 2 resets
+        trans_mut = {1: "a = 99\n", 2: "arr = [10]\n", 3: "arr.append(a)\n", 4: "print(arr)\n"}
+        tm_hashes = {
+            1: srv._code_hash("a = 1\n"),
+            2: srv._code_hash("arr = [10]\n"),
+            3: srv._code_hash("arr.append(a)\n"),
+        }
+        deps_tm, plan_tm = srv.resolve_execution_plan(trans_mut, [4], tm_hashes)
+        self.assertEqual(deps_tm, [1, 2, 3])
+        self.assertEqual(plan_tm, [1, 2, 3, 4])
+
+        # 5. AST: global inside uncalled func does not shadow cell 1; except as e not added to defs
+        g_cells = {1: "x = 10\n", 2: "def reset():\n global x\n x = 0\n", 3: "print(x)\n"}
+        deps_g, _ = srv.resolve_execution_plan(g_cells, [3], {})
+        self.assertIn(1, deps_g)
+
+        defs_exc, _, _, _ = srv.analyze_cell_ast("try:\n pass\nexcept Exception as err_var:\n pass\n")
+        self.assertNotIn("err_var", defs_exc)
+
+        # 6. Strict JSON sanitization for NaN / Infinity / cycles / sets / bytes
+        cyc_list: list = []
+        cyc_list.append(cyc_list)
+        sanitized = srv._json_sanitize({
+            "v": float("nan"),
+            "nested": [float("inf"), 1.5],
+            "cyc": cyc_list,
+            "s": {"a"},
+            "b": b"\xffhi",
+            "obj": object(),
+        })
+        self.assertIsNone(sanitized["v"])
+        self.assertIsNone(sanitized["nested"][0])
+        self.assertEqual(sanitized["nested"][1], 1.5)
+        self.assertEqual(sanitized["cyc"], ["[Circular]"])
+        self.assertEqual(sanitized["s"], ["a"])
+        self.assertEqual(sanitized["b"], "\ufffdhi")
+        dumped = json.dumps(sanitized, allow_nan=False)
+        self.assertNotIn("NaN", dumped)
+
+        # 7. Deep nesting and NUL bytes in AST analyzer must not raise RecursionError/ValueError
+        deep = "x = " + ("(" * 220) + "1" + (")" * 220)
+        self.assertEqual(srv.analyze_cell_ast(deep), (set(), set(), set(), False))
+        self.assertEqual(srv.analyze_cell_ast("x = '\x00'"), (set(), set(), set(), False))
+
 
 if __name__ == "__main__":
     unittest.main()

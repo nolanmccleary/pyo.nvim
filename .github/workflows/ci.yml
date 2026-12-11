@@ -31,7 +31,7 @@ jobs:
           version: stable
 
       - name: Validate Vim helptags
-        run: nvim --headless -u NONE -i NONE -c "helptags doc" -c "qa!"
+        run: nvim --headless -u NONE -i NONE -c "try | helptags doc | catch | cquit 1 | endtry" -c "qa!"
 
       - name: Run Python unit tests
         run: python -W default -m unittest discover -s tests -v

@@ -4,6 +4,7 @@
 
 local driver = require("pyo.driver")
 local graphics = require("pyo.graphics")
+local lsp_bridge = require("pyo.lsp")
 local markdown = require("pyo.markdown")
 local notebook = require("pyo.notebook")
 local render = require("pyo.render")
@@ -37,11 +38,19 @@ local function narrowest_win_for_buf(bufnr)
   return best_win
 end
 
+local function finite_num(v, fallback)
+  local n = tonumber(v)
+  if not n or n ~= n or math.abs(n) == math.huge then
+    return fallback
+  end
+  return n
+end
+
 function M.setup(opts)
   M.opts = opts or {}
   local l = M.opts.latex or {}
-  local min_s = tonumber(l.min_scale) or 0.5
-  local max_s = tonumber(l.max_scale) or 3.0
+  local min_s = finite_num(l.min_scale, 0.5)
+  local max_s = finite_num(l.max_scale, 3.0)
   if min_s <= 0 then
     min_s = 0.1
   end
@@ -50,7 +59,7 @@ function M.setup(opts)
   end
   latex_min_scale = min_s
   latex_max_scale = max_s
-  local def_s = tonumber(l.default_scale) or 1.0
+  local def_s = finite_num(l.default_scale, 1.0)
   latex_default_scale = math.max(min_s, math.min(max_s, def_s))
 
   for src_buf, st in pairs(states) do
@@ -123,12 +132,81 @@ function M.get_target_viewable()
 end
 
 local function find_cell_at_line(ranges, line_nr)
+  local last_before = 1
   for idx, r in ipairs(ranges or {}) do
     if line_nr >= r.start_line and line_nr <= r.end_line then
       return idx
     end
+    if line_nr >= r.start_line then
+      last_before = idx
+    end
   end
-  return 1
+  return last_before
+end
+
+local function save_win_wrap(state, win)
+  state.saved_wrap_by_win = state.saved_wrap_by_win or {}
+  if state.saved_wrap_by_win[win] == nil and vim.api.nvim_win_is_valid(win) then
+    state.saved_wrap_by_win[win] = vim.wo[win].wrap
+  end
+end
+
+local function restore_win_wrap(state, win)
+  if state and state.saved_wrap_by_win and state.saved_wrap_by_win[win] ~= nil then
+    if vim.api.nvim_win_is_valid(win) then
+      vim.wo[win].wrap = state.saved_wrap_by_win[win]
+    end
+    state.saved_wrap_by_win[win] = nil
+  end
+end
+
+local function prepare_src_buf_for_switch(src_buf)
+  if not vim.o.hidden and vim.bo[src_buf].bufhidden == "" then
+    vim.bo[src_buf].bufhidden = "hide"
+  end
+end
+
+local function safe_win_set_buf(win, target_buf)
+  if not vim.api.nvim_win_is_valid(win) or not vim.api.nvim_buf_is_valid(target_buf) then
+    return false, "pyo: invalid window or buffer"
+  end
+  if vim.wo[win].winfixbuf then
+    return false, "pyo: window has winfixbuf enabled"
+  end
+  local ok, err = pcall(vim.api.nvim_win_set_buf, win, target_buf)
+  if not ok then
+    return false, "pyo: failed to switch window buffer: " .. tostring(err)
+  end
+  return true, nil
+end
+
+local function atomic_write_file(filepath, content)
+  local uv = vim.uv or vim.loop
+  local target = (uv and uv.fs_realpath and uv.fs_realpath(filepath)) or filepath
+  local dir = vim.fn.fnamemodify(target, ":h")
+  if dir ~= "" and vim.fn.isdirectory(dir) ~= 1 then
+    local mk_ok, mk_err = pcall(vim.fn.mkdir, dir, "p")
+    if not mk_ok then
+      return false, tostring(mk_err)
+    end
+  end
+  local tmp_path = string.format("%s.pyo.tmp.%d.%d", target, vim.fn.getpid(), math.random(100000, 999999))
+  local f, err = io.open(tmp_path, "wb")
+  if not f then
+    return false, tostring(err)
+  end
+  local wok, werr = f:write(content)
+  local cok, cerr = f:close()
+  if not wok or not cok then
+    pcall(os.remove, tmp_path)
+    return false, tostring(werr or cerr or "write/close failed")
+  end
+  local rok, rerr = os.rename(tmp_path, target)
+  if not rok then
+    pcall(os.remove, tmp_path)
+    return false, tostring(rerr or "rename failed")
+  end
+  return true, nil
 end
 
 local function url_decode(s)
@@ -315,6 +393,11 @@ local function open_link(state, raw_url)
   if ext == "ipynb" or ext == "md" or ext == "markdown" then
     vim.cmd("normal! m'")
     local cur_win = vim.api.nvim_get_current_win()
+    if vim.wo[cur_win].winfixbuf then
+      vim.notify("pyo: current window has winfixbuf enabled", vim.log.levels.ERROR)
+      return
+    end
+    restore_win_wrap(state, cur_win)
     local target_src = vim.fn.bufadd(abs_path)
     vim.bo[target_src].buflisted = true
     pcall(vim.fn.bufload, target_src)
@@ -338,6 +421,12 @@ local function open_link(state, raw_url)
     return
   end
 
+  local cur_win = vim.api.nvim_get_current_win()
+  if vim.wo[cur_win].winfixbuf then
+    vim.notify("pyo: current window has winfixbuf enabled", vim.log.levels.ERROR)
+    return
+  end
+  restore_win_wrap(state, cur_win)
   vim.cmd("normal! m'")
   vim.cmd("edit " .. vim.fn.fnameescape(abs_path))
 end
@@ -671,6 +760,7 @@ local function attach_sync_autocmds(src_buf, state)
     end
     if state.kind == "ipynb" then
       M.sync_from_plaintext(src_buf)
+      lsp_bridge.sync(src_buf, false)
       render.render_plaintext_stubs(src_buf, state)
     end
     if preview_visible(state) then
@@ -684,6 +774,9 @@ local function attach_sync_autocmds(src_buf, state)
     callback = function()
       if states[src_buf] ~= state then
         return
+      end
+      if state.kind == "ipynb" then
+        lsp_bridge.schedule_sync(src_buf)
       end
       local need_work = (state.kind == "ipynb") or preview_visible(state)
       if not need_work then
@@ -749,13 +842,61 @@ function M.attach_markdown(bufnr, filepath)
   attach_sync_autocmds(bufnr, states[bufnr])
 end
 
+local function lock_failed_read_buf(bufnr)
+  M.on_buf_unload(bufnr)
+  vim.b[bufnr].pyo_read_failed = true
+  vim.bo[bufnr].modifiable = false
+  vim.bo[bufnr].readonly = true
+  vim.bo[bufnr].modified = false
+end
+
+local function convert_markdown_lines_to_nb(lines)
+  local nb = assert(notebook.parse_ipynb(""))
+  local has_headers = false
+  for _, l in ipairs(lines or {}) do
+    if notebook.match_cell_header(l) ~= nil then
+      has_headers = true
+      break
+    end
+  end
+  if has_headers then
+    local ranges = notebook.from_plaintext(nb, lines)
+    return nb, ranges
+  end
+  local md_src = table.concat(lines or {}, "\n")
+  if md_src ~= "" then
+    nb.cells = {
+      {
+        cell_type = "markdown",
+        code_num = nil,
+        metadata = vim.empty_dict(),
+        source = md_src,
+        outputs = {},
+        status = "idle",
+        extra = {},
+      },
+    }
+  end
+  local pt_lines, ranges = notebook.to_plaintext(nb)
+  return nb, ranges, pt_lines
+end
+
 function M.on_buf_read(bufnr, filepath)
+  local prev_ro = vim.bo[bufnr].readonly and (vim.b[bufnr].pyo_read_failed ~= true)
   vim.b[bufnr].pyo_read_failed = nil
   local raw = ""
-  if vim.fn.filereadable(filepath) == 1 then
+  local uv = vim.uv or vim.loop
+  local fstat = (uv and uv.fs_stat) and uv.fs_stat(filepath) or nil
+  local exists = (fstat ~= nil) or (vim.fn.filereadable(filepath) == 1)
+  if fstat and fstat.type == "directory" then
+    lock_failed_read_buf(bufnr)
+    vim.notify("pyo: cannot open directory as notebook: " .. filepath, vim.log.levels.ERROR)
+    return
+  end
+  if exists then
     local f, err = io.open(filepath, "rb")
     if not f then
-      vim.b[bufnr].pyo_read_failed = true
+      lock_failed_read_buf(bufnr)
       vim.notify("pyo: failed to read " .. filepath .. ": " .. tostring(err), vim.log.levels.ERROR)
       return
     end
@@ -765,7 +906,7 @@ function M.on_buf_read(bufnr, filepath)
 
   local nb, perr = notebook.parse_ipynb(raw)
   if not nb then
-    vim.b[bufnr].pyo_read_failed = true
+    lock_failed_read_buf(bufnr)
     vim.notify("pyo: " .. tostring(perr), vim.log.levels.ERROR)
     return
   end
@@ -792,6 +933,7 @@ function M.on_buf_read(bufnr, filepath)
     rendered_width = nil,
     rendered_cell_w = nil,
     rendered_cell_h = nil,
+    saved_wrap_by_win = {},
   }
   state.kind = "ipynb"
   state.bufnr = bufnr
@@ -812,7 +954,9 @@ function M.on_buf_read(bufnr, filepath)
   vim.bo[bufnr].readonly = false
   vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
   vim.bo[bufnr].undolevels = ul
+  vim.bo[bufnr].readonly = prev_ro
   vim.bo[bufnr].modified = false
+  lsp_bridge.attach(bufnr, filepath, lines)
   vim.bo[bufnr].filetype = "python"
 
   render.render_plaintext_stubs(bufnr, state)
@@ -821,6 +965,7 @@ function M.on_buf_read(bufnr, filepath)
   if preview_visible(state) then
     render_preview(bufnr, state, nil)
   end
+  vim.api.nvim_exec_autocmds("BufReadPost", { buffer = bufnr, modeline = false })
 end
 
 function M.on_buf_rename(bufnr, new_path)
@@ -828,17 +973,101 @@ function M.on_buf_rename(bufnr, new_path)
   if not state or not new_path or new_path == "" then
     return
   end
+  local ext = (new_path:match("%.([^./\\]+)$") or ""):lower()
+  if ext ~= "ipynb" and ext ~= "md" and ext ~= "markdown" then
+    M.on_buf_unload(bufnr)
+    return
+  end
+
   state.filepath = new_path
   state.norm_path = vim.fs.normalize(new_path)
+  if ext == "ipynb" then
+    if state.kind ~= "ipynb" then
+      local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+      local nb, ranges = convert_markdown_lines_to_nb(lines)
+      state.kind = "ipynb"
+      state.nb = nb
+      state.plaintext_ranges = ranges
+      state.pending_clear = state.pending_clear or {}
+      lsp_bridge.attach(bufnr, new_path, lines)
+      vim.bo[bufnr].filetype = "python"
+    else
+      lsp_bridge.rename(bufnr, new_path)
+    end
+  else
+    if state.kind == "ipynb" then
+      lsp_bridge.detach(bufnr)
+      state.nb = nil
+      state.plaintext_ranges = nil
+      state.preview_ranges = {}
+      state.kind = "markdown"
+      state.raw_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+      render.clear_all(bufnr)
+    end
+  end
+
   local pbuf = state.preview_buf
   if pbuf and vim.api.nvim_buf_is_valid(pbuf) then
     local pname = string.format("pyo://preview/%d/%s", bufnr, vim.fn.fnamemodify(new_path, ":t"))
     pcall(vim.api.nvim_buf_set_name, pbuf, pname)
+    attach_rendered_keymaps(pbuf, state.kind)
   end
 end
 
+local function canonical_path(path)
+  if type(path) ~= "string" or path == "" then
+    return ""
+  end
+  local abs = vim.fn.fnamemodify(path, ":p")
+  local uv = vim.uv or vim.loop
+  if uv and uv.fs_realpath then
+    local real = uv.fs_realpath(abs)
+    if real and real ~= "" then
+      return vim.fs.normalize(real)
+    end
+    local dir = vim.fn.fnamemodify(abs, ":h")
+    local tail = vim.fn.fnamemodify(abs, ":t")
+    local real_dir = (dir ~= "") and uv.fs_realpath(dir) or nil
+    if real_dir and real_dir ~= "" then
+      return vim.fs.normalize(real_dir .. "/" .. tail)
+    end
+  end
+  return vim.fs.normalize(abs)
+end
+
 function M.on_buf_write(bufnr, filepath)
+  if vim.b[bufnr].pyo_read_failed then
+    vim.notify("pyo: refusing to overwrite file after failed .ipynb read/parse", vim.log.levels.ERROR)
+    return
+  end
   local state = states[bufnr]
+  local buf_name = vim.api.nvim_buf_get_name(bufnr)
+  local buf_norm = (buf_name ~= "") and canonical_path(buf_name) or ""
+  local write_norm = canonical_path(filepath)
+  local is_copy_write = (buf_norm ~= "" and write_norm ~= buf_norm)
+
+  if is_copy_write then
+    local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+    local snap_nb
+    if state and state.kind == "ipynb" and state.nb then
+      snap_nb = vim.deepcopy(state.nb)
+      notebook.from_plaintext(snap_nb, lines)
+    elseif state and state.kind == "markdown" then
+      snap_nb = convert_markdown_lines_to_nb(lines)
+    else
+      snap_nb = assert(notebook.parse_ipynb(""))
+      notebook.from_plaintext(snap_nb, lines)
+    end
+    local json_text = notebook.serialize_ipynb(snap_nb)
+    local wok, werr = atomic_write_file(filepath, json_text)
+    if not wok then
+      vim.notify("pyo: failed writing " .. filepath .. ": " .. tostring(werr), vim.log.levels.ERROR)
+      return
+    end
+    vim.notify("pyo: wrote " .. vim.fn.fnamemodify(filepath, ":~:."), vim.log.levels.INFO)
+    return
+  end
+
   if not state then
     local nb = assert(notebook.parse_ipynb(""))
     local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
@@ -847,7 +1076,7 @@ function M.on_buf_write(bufnr, filepath)
       kind = "ipynb",
       bufnr = bufnr,
       filepath = filepath,
-      norm_path = vim.fs.normalize(filepath),
+      norm_path = write_norm,
       nb = nb,
       plaintext_ranges = ranges,
       preview_ranges = {},
@@ -862,13 +1091,22 @@ function M.on_buf_write(bufnr, filepath)
       math_count = 0,
       preview_buf = nil,
       render_gen = 0,
+      saved_wrap_by_win = {},
     }
     states[bufnr] = state
     last_editing_buf = bufnr
     install_toggle_keymap(bufnr)
     attach_sync_autocmds(bufnr, state)
+    lsp_bridge.attach(bufnr, filepath, lines)
+    if vim.bo[bufnr].filetype == "" then
+      vim.bo[bufnr].filetype = "python"
+    end
   elseif state.kind ~= "ipynb" then
-    return
+    M.on_buf_rename(bufnr, filepath)
+    state = states[bufnr]
+    if not state or state.kind ~= "ipynb" then
+      return
+    end
   else
     if filepath and filepath ~= "" and state.filepath ~= filepath then
       M.on_buf_rename(bufnr, filepath)
@@ -877,18 +1115,13 @@ function M.on_buf_write(bufnr, filepath)
   end
 
   local json_text = notebook.serialize_ipynb(state.nb)
-  local f, err = io.open(filepath, "wb")
-  if not f then
-    vim.notify("pyo: failed to write " .. filepath .. ": " .. tostring(err), vim.log.levels.ERROR)
-    return
-  end
-  local wok, werr = f:write(json_text)
-  f:close()
+  local wok, werr = atomic_write_file(filepath, json_text)
   if not wok then
     vim.notify("pyo: failed writing " .. filepath .. ": " .. tostring(werr), vim.log.levels.ERROR)
     return
   end
   vim.bo[bufnr].modified = false
+  vim.api.nvim_exec_autocmds("BufWritePost", { buffer = bufnr, modeline = false })
   vim.notify("pyo: wrote " .. vim.fn.fnamemodify(filepath, ":~:."), vim.log.levels.INFO)
 end
 
@@ -902,13 +1135,16 @@ function M.open_preview_in_win(src_buf, win, frag)
     return false
   end
   win = (win and vim.api.nvim_win_is_valid(win)) and win or vim.api.nvim_get_current_win()
+  prepare_src_buf_for_switch(src_buf)
   state.pending_anchor = (frag and frag ~= "") and frag or nil
   local pbuf = ensure_preview_buf(src_buf, state)
-  if state.saved_wrap == nil then
-    state.saved_wrap = vim.wo[win].wrap
-  end
+  save_win_wrap(state, win)
   state.graphics_cleared = false
-  vim.api.nvim_win_set_buf(win, pbuf)
+  local ok, serr = safe_win_set_buf(win, pbuf)
+  if not ok then
+    vim.notify(serr, vim.log.levels.ERROR)
+    return false
+  end
   vim.wo[win].wrap = false
   render_preview(src_buf, state, win)
   if frag and frag ~= "" then
@@ -926,10 +1162,15 @@ function M.toggle_view(bufnr)
 
   if not preview_to_source[cur] and not states[cur] then
     if bufnr and (preview_to_source[bufnr] or states[bufnr]) then
-      cur = bufnr
-      local bwin = vim.fn.bufwinid(cur)
+      local bwin = vim.fn.bufwinid(bufnr)
       if bwin ~= -1 then
+        cur = bufnr
         win = bwin
+      elseif vim.bo[cur].buftype == "" and not vim.wo[win].winfixbuf then
+        cur = bufnr
+      else
+        vim.notify("pyo: focus a normal window to toggle view", vim.log.levels.ERROR)
+        return
       end
     end
   end
@@ -947,11 +1188,12 @@ function M.toggle_view(bufnr)
     local ratio = (cur_line - 1) / math.max(1, old_total - 1)
     local target_cell_idx = (state.kind == "ipynb") and find_cell_at_line(state.preview_ranges, cur_line) or nil
 
-    vim.api.nvim_win_set_buf(win, src_buf)
-    if state.saved_wrap ~= nil then
-      vim.wo[win].wrap = state.saved_wrap
-      state.saved_wrap = nil
+    local ok, serr = safe_win_set_buf(win, src_buf)
+    if not ok then
+      vim.notify(serr, vim.log.levels.ERROR)
+      return
     end
+    restore_win_wrap(state, win)
 
     if #vim.fn.win_findbuf(cur) == 0 then
       state.graphics_cleared = true
@@ -971,6 +1213,7 @@ function M.toggle_view(bufnr)
     -- Current window is showing raw source -> switch THIS window to dedicated preview buffer
     local src_buf = cur
     local state = states[src_buf]
+    prepare_src_buf_for_switch(src_buf)
 
     local old_total = math.max(1, vim.api.nvim_buf_line_count(src_buf))
     local cur_line = vim.api.nvim_win_get_cursor(win)[1]
@@ -978,11 +1221,14 @@ function M.toggle_view(bufnr)
     local target_cell_idx = (state.kind == "ipynb") and find_cell_at_line(state.plaintext_ranges, cur_line) or nil
 
     local pbuf = ensure_preview_buf(src_buf, state)
-    if state.saved_wrap == nil then
-      state.saved_wrap = vim.wo[win].wrap
-    end
+    save_win_wrap(state, win)
     state.graphics_cleared = false
-    vim.api.nvim_win_set_buf(win, pbuf)
+    local ok, serr = safe_win_set_buf(win, pbuf)
+    if not ok then
+      restore_win_wrap(state, win)
+      vim.notify(serr, vim.log.levels.ERROR)
+      return
+    end
     vim.wo[win].wrap = false
 
     render_preview(src_buf, state, win)
@@ -1037,7 +1283,7 @@ local function rerender_visible_previews()
       local state = src_buf and states[src_buf]
       if state and not rendered_srcs[src_buf] then
         rendered_srcs[src_buf] = true
-        render_preview(src_buf, state, win)
+        render_preview(src_buf, state, nil)
       end
     end
   end
@@ -1080,13 +1326,21 @@ end
 
 --- Set session-wide default LaTeX scale and refresh visible previews.
 function M.set_latex_scale(size)
-  latex_default_scale = size
+  local clean = finite_num(size, nil)
+  if not clean then
+    return
+  end
+  latex_default_scale = math.max(latex_min_scale, math.min(latex_max_scale, clean))
   rerender_visible_previews()
 end
 
 --- Set per-block LaTeX scale override for numbered math block idx in src_buf.
 ---@return boolean, string|nil
 function M.set_latex_block_scale(src_buf, idx, size)
+  local clean = finite_num(size, nil)
+  if not clean then
+    return false, "pyo: invalid LaTeX scale"
+  end
   local state = states[src_buf]
   if not state then
     return false, "pyo: current file is not an .ipynb or markdown file"
@@ -1098,7 +1352,7 @@ function M.set_latex_block_scale(src_buf, idx, size)
   if idx < 1 or idx > total then
     return false, string.format("pyo: LaTeX block %d out of range (1..%d)", idx, total)
   end
-  state.latex_sizes[idx] = size
+  state.latex_sizes[idx] = math.max(latex_min_scale, math.min(latex_max_scale, clean))
   if preview_visible(state) then
     render_preview(src_buf, state, nil)
   end
@@ -1117,6 +1371,9 @@ function M.on_buf_unload(bufnr)
     return
   end
   stop_sync_timer(state)
+  if state.kind == "ipynb" then
+    lsp_bridge.detach(bufnr)
+  end
   pcall(vim.api.nvim_del_augroup_by_name, "PyoSync_" .. bufnr)
   if state.filepath and state.filepath ~= "" then
     widgets.clear_notebook(state.filepath)

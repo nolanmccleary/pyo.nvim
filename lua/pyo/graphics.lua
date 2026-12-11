@@ -129,7 +129,11 @@ local function tmux_outer_kitty_capable()
   end
   tmux_outer_checked = true
 
-  local client_info = vim.fn.system({ "tmux", "display-message", "-p", "#{client_termname}|#{client_termtype}" })
+  local pane = vim.env.TMUX_PANE
+  local msg_cmd = (pane and pane ~= "")
+    and { "tmux", "display-message", "-p", "-t", pane, "#{client_termname}|#{client_termtype}" }
+    or { "tmux", "display-message", "-p", "#{client_termname}|#{client_termtype}" }
+  local client_info = vim.fn.system(msg_cmd)
   if vim.v.shell_error == 0 and client_info then
     local lower = client_info:lower()
     if lower:find("kitty", 1, true) or lower:find("ghostty", 1, true) or lower:find("wezterm", 1, true) then
@@ -187,13 +191,26 @@ local function ensure_tmux_passthrough(readonly)
     and { "tmux", "show-options", "-pv", "-t", pane, "allow-passthrough" }
     or { "tmux", "show-options", "-pv", "allow-passthrough" }
   local val = vim.trim(vim.fn.system(check_cmd) or "")
-  if val == "on" or val == "all" then
-    tmux_passthrough_checked = true
-    tmux_passthrough_ok = true
-    return true
+  if vim.v.shell_error == 0 and val ~= "" then
+    if val == "on" or val == "all" then
+      tmux_passthrough_checked = true
+      tmux_passthrough_ok = true
+      return true
+    elseif val == "off" then
+      tmux_passthrough_checked = true
+      tmux_passthrough_ok = false
+      if not readonly and not warned_passthrough then
+        warned_passthrough = true
+        vim.notify(
+          "pyo: tmux pane allow-passthrough is off; figures will render as stubs",
+          vim.log.levels.WARN
+        )
+      end
+      return false
+    end
   end
   local gval = vim.trim(vim.fn.system({ "tmux", "show-options", "-gv", "allow-passthrough" }) or "")
-  if gval == "on" or gval == "all" then
+  if vim.v.shell_error == 0 and (gval == "on" or gval == "all") then
     tmux_passthrough_checked = true
     tmux_passthrough_ok = true
     return true
@@ -278,11 +295,14 @@ function M.tmux_passthrough_status()
       and { "tmux", "show-options", "-pv", "-t", pane, "allow-passthrough" }
       or { "tmux", "show-options", "-pv", "allow-passthrough" }
   ) or "")
-  if pval == "on" or pval == "all" then
+  if vim.v.shell_error == 0 and (pval == "on" or pval == "all" or pval == "off") then
     return pval
   end
   local gval = vim.trim(vim.fn.system({ "tmux", "show-options", "-gv", "allow-passthrough" }) or "")
-  return gval ~= "" and gval or "off"
+  if vim.v.shell_error == 0 and gval ~= "" then
+    return gval
+  end
+  return "off"
 end
 
 local function tiocgwinsz_request()
@@ -317,12 +337,11 @@ function M.refresh_cell_size()
   end
 
   if in_tmux() then
-    local out = vim.trim(vim.fn.system({
-      "tmux",
-      "display-message",
-      "-p",
-      "#{client_cell_width} #{client_cell_height}",
-    }) or "")
+    local pane = vim.env.TMUX_PANE
+    local msg_cmd = (pane and pane ~= "")
+      and { "tmux", "display-message", "-p", "-t", pane, "#{client_cell_width} #{client_cell_height}" }
+      or { "tmux", "display-message", "-p", "#{client_cell_width} #{client_cell_height}" }
+    local out = vim.trim(vim.fn.system(msg_cmd) or "")
     if vim.v.shell_error == 0 then
       local cw, ch = out:match("^(%d+)%s+(%d+)$")
       cw = tonumber(cw)
@@ -360,7 +379,8 @@ function M.png_dimensions(b64_data)
   if type(b64_data) ~= "string" or b64_data == "" then
     return nil, nil
   end
-  local prefix = b64_data:sub(1, 128):gsub("%s+", ""):sub(1, 48)
+  local trimmed = b64_data:gsub("^%s+", "")
+  local prefix = trimmed:sub(1, 128):gsub("%s+", ""):sub(1, 48)
   local rem = #prefix % 4
   if rem ~= 0 then
     prefix = prefix:sub(1, #prefix - rem)
@@ -372,13 +392,16 @@ function M.png_dimensions(b64_data)
   if not ok or not raw or #raw < 24 then
     return nil, nil
   end
-  if raw:sub(1, 4) ~= "\137PNG" then
+  if raw:sub(1, 8) ~= "\137PNG\r\n\26\n" or raw:sub(13, 16) ~= "IHDR" then
     return nil, nil
   end
   local b1, b2, b3, b4 = raw:byte(17, 20)
   local h1, h2, h3, h4 = raw:byte(21, 24)
   local w = ((b1 * 256 + b2) * 256 + b3) * 256 + b4
   local h = ((h1 * 256 + h2) * 256 + h3) * 256 + h4
+  if w <= 0 or h <= 0 then
+    return nil, nil
+  end
   return w, h
 end
 
@@ -454,8 +477,12 @@ local function ensure_session_tmp_dir()
   end
   local base = (vim.uv and vim.uv.os_tmpdir and vim.uv.os_tmpdir())
     or vim.fn.fnamemodify(vim.fn.tempname(), ":h")
-  session_tmp_dir = string.format("%s/pyo.nvim-img-%d", base:gsub("/+$", ""), vim.fn.getpid())
-  vim.fn.mkdir(session_tmp_dir, "p", 448) -- 0700 owner-only permissions
+  local cand = string.format("%s/pyo.nvim-img-%d", base:gsub("/+$", ""), vim.fn.getpid())
+  local ok = pcall(vim.fn.mkdir, cand, "p", 448) -- 0700 owner-only permissions
+  if not ok or vim.fn.isdirectory(cand) ~= 1 then
+    return nil
+  end
+  session_tmp_dir = cand
   return session_tmp_dir
 end
 
@@ -470,14 +497,20 @@ local function write_temp_png(key, clean_b64)
     return nil
   end
   local dir = ensure_session_tmp_dir()
+  if not dir then
+    return nil
+  end
   local path = string.format("%s/%s.png", dir, key:sub(1, 16))
   local f = io.open(path, "wb")
   if not f then
     return nil
   end
-  f:write(raw)
-  f:flush()
-  f:close()
+  local wok = f:write(raw)
+  local cok = f:close()
+  if not wok or not cok then
+    pcall(os.remove, path)
+    return nil
+  end
   temp_files[path] = true
   return path
 end
@@ -512,7 +545,7 @@ function M.build_direct_chunks(img_id, clean_b64)
 end
 
 local function transmit_with_grid(bufnr, clean, w, h, cols, rows)
-  if not has_tty_and_kitty() then
+  if not has_tty_and_kitty() or not w or not h or clean == "" then
     return {
       supported = false,
       width = w,
@@ -541,17 +574,26 @@ local function transmit_with_grid(bufnr, clean, w, h, cols, rows)
     next_img_id = 0x010101
   end
 
+  local function rollback_upload(tmp_path)
+    pcall(write_tty, string.format("\027_Ga=d,d=I,i=%d,q=2;\027\\", img_id))
+    if tmp_path then
+      temp_files[tmp_path] = nil
+      pcall(os.remove, tmp_path)
+    end
+    return {
+      supported = false,
+      width = w,
+      height = h,
+      cols = cols,
+      rows = rows,
+    }
+  end
+
   local tmp_path = nil
   if remote then
     for _, seq in ipairs(M.build_direct_chunks(img_id, clean)) do
       if not write_tty(seq) then
-        return {
-          supported = false,
-          width = w,
-          height = h,
-          cols = cols,
-          rows = rows,
-        }
+        return rollback_upload(nil)
       end
     end
   else
@@ -568,25 +610,13 @@ local function transmit_with_grid(bufnr, clean, w, h, cols, rows)
     local b64_path = vim.base64.encode(tmp_path)
     local transmit_seq = string.format("\027_Ga=t,t=f,f=100,i=%d,q=2;%s\027\\", img_id, b64_path)
     if not write_tty(transmit_seq) then
-      return {
-        supported = false,
-        width = w,
-        height = h,
-        cols = cols,
-        rows = rows,
-      }
+      return rollback_upload(tmp_path)
     end
   end
 
   local place_seq = string.format("\027_Ga=p,U=1,i=%d,c=%d,r=%d,q=2;\027\\", img_id, cols, rows)
   if not write_tty(place_seq) then
-    return {
-      supported = false,
-      width = w,
-      height = h,
-      cols = cols,
-      rows = rows,
-    }
+    return rollback_upload(tmp_path)
   end
 
   local hl = ensure_img_hl(img_id)
@@ -616,7 +646,10 @@ end
 ---@param max_rows integer
 ---@return table
 function M.transmit_png(bufnr, b64_data, max_cols, max_rows)
-  local clean = (b64_data or ""):gsub("%s+", "")
+  if type(b64_data) ~= "string" then
+    return { supported = false, cols = 4, rows = 1 }
+  end
+  local clean = b64_data:gsub("%s+", "")
   local w, h = M.png_dimensions(clean)
   local cols, rows = M.compute_grid(w, h, max_cols, max_rows)
   return transmit_with_grid(bufnr, clean, w, h, cols, rows)
@@ -629,7 +662,10 @@ end
 ---@param exact_rows integer
 ---@return table
 function M.transmit_png_exact(bufnr, b64_data, exact_cols, exact_rows)
-  local clean = (b64_data or ""):gsub("%s+", "")
+  if type(b64_data) ~= "string" then
+    return { supported = false, cols = 1, rows = 1 }
+  end
+  local clean = b64_data:gsub("%s+", "")
   local w, h = M.png_dimensions(clean)
   local cols = math.max(1, math.min(512, math.floor(exact_cols or 1)))
   local rows = math.max(1, math.min(127, math.floor(exact_rows or 1)))
@@ -747,6 +783,13 @@ end
 
 --- Remove all temp PNG files and session temp directory created during this Neovim session.
 function M.cleanup_all()
+  local all_ids = {}
+  for _, ids in pairs(buf_images) do
+    for img_id, _ in pairs(ids) do
+      all_ids[img_id] = true
+    end
+  end
+  evict_unused_ids(all_ids)
   for path, _ in pairs(temp_files) do
     pcall(os.remove, path)
   end

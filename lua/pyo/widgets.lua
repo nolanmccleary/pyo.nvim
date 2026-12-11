@@ -7,13 +7,26 @@ local M = {}
 -- notebook_path (norm) -> { [comm_id] = { model_name = str, state = table } }
 local stores = {}
 
+local function one_line(s)
+  if type(s) ~= "string" then
+    return ""
+  end
+  return (s:gsub("[%z\r\n]+", " "))
+end
+
 local function get_store(notebook_path)
+  if type(notebook_path) ~= "string" or notebook_path == "" then
+    return {}
+  end
   local key = vim.fs.normalize(notebook_path)
   stores[key] = stores[key] or {}
   return stores[key]
 end
 
 function M.clear_notebook(notebook_path)
+  if type(notebook_path) ~= "string" or notebook_path == "" then
+    return
+  end
   stores[vim.fs.normalize(notebook_path)] = nil
 end
 
@@ -71,17 +84,26 @@ local function strip_html(s)
   if type(s) ~= "string" then
     return ""
   end
-  return (s:gsub("<[^>]+>", ""):gsub("&nbsp;", " "):gsub("&lt;", "<"):gsub("&gt;", ">"):gsub("&amp;", "&"))
+  return (s:gsub("[%z\r]+", ""):gsub("<[^>]+>", ""):gsub("&nbsp;", " "):gsub("&lt;", "<"):gsub("&gt;", ">"):gsub("&amp;", "&"))
+end
+
+local function finite_num(v, default)
+  local n = tonumber(v)
+  if n == nil or n ~= n or math.abs(n) == math.huge then
+    return default
+  end
+  return n
 end
 
 local function format_num(val, is_float)
-  if type(val) ~= "number" then
-    return tostring(val or 0)
+  local n = finite_num(val, nil)
+  if n == nil then
+    return (type(val) == "number") and tostring(finite_num(val, 0)) or tostring(val or 0)
   end
   if not is_float then
-    return string.format("%d", math.floor(val + 0.5))
+    return string.format("%d", math.floor(n + 0.5))
   end
-  local s = string.format("%.4f", val)
+  local s = string.format("%.4f", n)
   s = s:gsub("0+$", ""):gsub("%.$", ".0")
   return s
 end
@@ -115,7 +137,7 @@ function M.summarize(notebook_path, comm_id, seen)
   end
   local mn = model.model_name
   local st = model.state or {}
-  local desc_s = type(st.description) == "string" and st.description or ""
+  local desc_s = type(st.description) == "string" and one_line(st.description) or ""
 
   if mn == "VBoxModel" or mn == "HBoxModel" then
     local parts = {}
@@ -128,6 +150,7 @@ function M.summarize(notebook_path, comm_id, seen)
         end
       end
     end
+    seen[comm_id] = nil
     return table.concat(parts, ", ")
   elseif mn == "IntSliderModel" or mn == "FloatSliderModel" then
     local desc = (desc_s ~= "") and (desc_s .. "=") or ""
@@ -137,13 +160,14 @@ function M.summarize(notebook_path, comm_id, seen)
   elseif mn == "DropdownModel" or mn == "ToggleButtonsModel" then
     local labels = type(st._options_labels) == "table" and st._options_labels or {}
     local idx = (tonumber(st.index) or 0) + 1
-    return string.format("%s(%s)", mn:gsub("Model$", ""), tostring(labels[idx] or ""))
+    return string.format("%s(%s)", mn:gsub("Model$", ""), one_line(tostring(labels[idx] or "")))
   elseif mn == "ButtonModel" then
     return string.format("Button(%s)", desc_s ~= "" and desc_s or "Click")
   elseif mn == "OutputModel" then
     local n = #(st.outputs or {})
     return n > 0 and string.format("Output(%d)", n) or ""
   end
+  seen[comm_id] = nil
   return mn:gsub("Model$", "")
 end
 
@@ -161,6 +185,7 @@ function M.render_widget(notebook_path, comm_id, ctx, seen)
 
   local model = M.get_model(notebook_path, comm_id)
   if not model then
+    seen[comm_id] = nil
     local line_idx = #ctx.lines + 1
     local text = "  [widget unavailable: " .. tostring(comm_id):sub(1, 8) .. "]"
     table.insert(ctx.lines, text)
@@ -178,10 +203,12 @@ function M.render_widget(notebook_path, comm_id, ctx, seen)
         M.render_widget(notebook_path, cid, ctx, seen)
       end
     end
+    seen[comm_id] = nil
     return
   end
 
   if mn == "OutputModel" then
+    seen[comm_id] = nil
     if type(ctx.render_outputs) == "function" then
       ctx.render_outputs(st.outputs or {})
     end
@@ -190,14 +217,18 @@ function M.render_widget(notebook_path, comm_id, ctx, seen)
 
   if mn == "IntSliderModel" or mn == "FloatSliderModel" then
     local is_float = (mn == "FloatSliderModel")
-    local min_v = tonumber(st.min) or 0
-    local max_v = tonumber(st.max) or 100
+    local min_v = finite_num(st.min, 0)
+    local max_v = finite_num(st.max, 100)
     if max_v <= min_v then
       max_v = min_v + 1
     end
-    local step = tonumber(st.step) or (is_float and 0.1 or 1)
-    local val = tonumber(st.value) or min_v
-    local desc = (type(st.description) == "string" and st.description ~= "") and st.description or "value"
+    local raw_step = finite_num(st.step, nil)
+    local step = (raw_step and raw_step > 0)
+      and raw_step
+      or (is_float and 0.1 or 1)
+    local val = finite_num(st.value, min_v)
+    local raw_desc = (type(st.description) == "string") and one_line(st.description) or ""
+    local desc = (raw_desc ~= "") and raw_desc or "value"
 
     local track_cells = math.max(16, math.min(28, (ctx.max_width or 72) - vim.fn.strdisplaywidth(desc) - 20))
     local ratio = math.max(0, math.min(1, (val - min_v) / (max_v - min_v)))
@@ -243,12 +274,14 @@ function M.render_widget(notebook_path, comm_id, ctx, seen)
       track_start_vcol = v_track_start,
       track_end_vcol = v_track_end,
     }
+    seen[comm_id] = nil
     return
   end
 
   if mn == "CheckboxModel" then
     local checked = (st.value == true)
-    local desc = (type(st.description) == "string" and st.description ~= "") and st.description or "checkbox"
+    local raw_desc = (type(st.description) == "string") and one_line(st.description) or ""
+    local desc = (raw_desc ~= "") and raw_desc or "checkbox"
     local box = checked and "[x]" or "[ ]"
     local full_line = string.format("  %s %s  (<CR>/<Space> toggle)", box, desc)
     local line_idx = #ctx.lines + 1
@@ -257,14 +290,16 @@ function M.render_widget(notebook_path, comm_id, ctx, seen)
     table.insert(ctx.hl_ops, { line = line_idx - 1, col = 6, end_col = 6 + #desc, hl = "PyoWidgetLabel" })
     table.insert(ctx.hl_ops, { line = line_idx - 1, col = 6 + #desc, end_col = #full_line, hl = "PyoStub" })
     ctx.widget_lines[line_idx] = { comm_id = comm_id, kind = "checkbox" }
+    seen[comm_id] = nil
     return
   end
 
   if mn == "DropdownModel" or mn == "ToggleButtonsModel" then
     local labels = type(st._options_labels) == "table" and st._options_labels or {}
     local idx0 = tonumber(st.index) or 0
-    local cur_label = tostring(labels[idx0 + 1] or "")
-    local desc = (type(st.description) == "string" and st.description ~= "") and (st.description .. "  ") or ""
+    local cur_label = one_line(tostring(labels[idx0 + 1] or ""))
+    local raw_desc = (type(st.description) == "string") and one_line(st.description) or ""
+    local desc = (raw_desc ~= "") and (raw_desc .. "  ") or ""
     local full_line = string.format("  %s◂ %s ▸  (h/l cycle)", desc, cur_label)
     local line_idx = #ctx.lines + 1
     table.insert(ctx.lines, full_line)
@@ -277,17 +312,20 @@ function M.render_widget(notebook_path, comm_id, ctx, seen)
       kind = "choice",
       count = #labels,
     }
+    seen[comm_id] = nil
     return
   end
 
   if mn == "ButtonModel" then
-    local desc = (type(st.description) == "string" and st.description ~= "") and st.description or "Button"
+    local raw_desc = (type(st.description) == "string") and one_line(st.description) or ""
+    local desc = (raw_desc ~= "") and raw_desc or "Button"
     local full_line = string.format("  [ %s ]  (<CR>/<Space> click)", desc)
     local line_idx = #ctx.lines + 1
     table.insert(ctx.lines, full_line)
     table.insert(ctx.hl_ops, { line = line_idx - 1, col = 2, end_col = 6 + #desc, hl = "PyoWidgetValue" })
     table.insert(ctx.hl_ops, { line = line_idx - 1, col = 6 + #desc, end_col = #full_line, hl = "PyoStub" })
     ctx.widget_lines[line_idx] = { comm_id = comm_id, kind = "button" }
+    seen[comm_id] = nil
     return
   end
 
@@ -299,8 +337,10 @@ function M.render_widget(notebook_path, comm_id, ctx, seen)
       table.insert(ctx.lines, fl)
       table.insert(ctx.hl_ops, { line = line_idx - 1, col = 2, end_col = #fl, hl = "PyoWidgetLabel" })
     end
+    seen[comm_id] = nil
     return
   end
+  seen[comm_id] = nil
 end
 
 --- Handle a user interaction on a rendered widget line.
@@ -361,6 +401,13 @@ function M.interact(notebook_path, widget_info, action, vcol)
   elseif kind == "choice" then
     local n = widget_info.count or 0
     if n <= 0 then
+      return nil, nil
+    end
+    if n == 1 then
+      if st.index == nil then
+        st.index = 0
+        return "update", { index = 0 }
+      end
       return nil, nil
     end
     local idx0 = tonumber(st.index) or 0

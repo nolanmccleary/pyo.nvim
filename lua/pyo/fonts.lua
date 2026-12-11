@@ -39,9 +39,12 @@ function M.reset()
 end
 
 function M.apply_entry(entry)
-  local math_fs = type(entry.mathtext_fontset) == "string" and entry.mathtext_fontset or default_cfg.mathtext_fontset or "cm"
+  local math_fs = (type(entry.mathtext_fontset) == "string" and entry.mathtext_fontset ~= "")
+    and entry.mathtext_fontset
+    or default_cfg.mathtext_fontset
+    or "cm"
   active = {
-    name = type(entry.name) == "string" and entry.name or "Computer Modern",
+    name = (type(entry.name) == "string" and entry.name ~= "") and entry.name or "Computer Modern",
     regular = type(entry.regular) == "string" and entry.regular or nil,
     bold = type(entry.bold) == "string" and entry.bold or nil,
     mathtext_fontset = math_fs,
@@ -52,19 +55,28 @@ end
 
 --- Select a font by exact or fuzzy/substring family name (or "reset"/"default").
 ---@param query string
----@param on_done function(ok: boolean, res_or_err: table|string)
+---@param on_done? function(ok: boolean, res_or_err: table|string)
 function M.select_by_name(query, on_done)
-  local q = vim.trim(query or "")
+  local function done(ok, res)
+    if type(on_done) == "function" then
+      on_done(ok, res)
+    end
+  end
+  local q = vim.trim(tostring(query or ""))
   local ql = q:lower()
+  if ql == "" then
+    done(false, "pyo: font query cannot be empty")
+    return
+  end
   if ql == "reset" or ql == "default" then
     M.reset()
-    on_done(true, active)
+    done(true, active)
     return
   end
 
   driver.list_fonts(function(fonts)
     if #fonts == 0 then
-      on_done(false, "pyo: no fonts discovered (check :checkhealth pyo)")
+      done(false, "pyo: no fonts discovered (check :checkhealth pyo)")
       return
     end
 
@@ -72,24 +84,24 @@ function M.select_by_name(query, on_done)
     local prefix = nil
     local substr = nil
     for _, entry in ipairs(fonts) do
-      local nl = (entry.name or ""):lower()
+      local nl = (type(entry.name) == "string") and entry.name:lower() or ""
       if nl == ql then
         exact = entry
         break
-      elseif not prefix and nl:sub(1, #ql) == ql then
+      elseif nl ~= "" and not prefix and nl:sub(1, #ql) == ql then
         prefix = entry
-      elseif not substr and nl:find(ql, 1, true) then
+      elseif nl ~= "" and not substr and nl:find(ql, 1, true) then
         substr = entry
       end
     end
 
     local chosen = exact or prefix or substr
     if not chosen then
-      on_done(false, "pyo: font not found: " .. q)
+      done(false, "pyo: font not found: " .. q)
       return
     end
     M.apply_entry(chosen)
-    on_done(true, active)
+    done(true, active)
   end)
 end
 
@@ -188,12 +200,12 @@ end
 
 local function open_builtin_fuzzy_picker(fonts, on_selected)
   local ui_w = math.max(20, vim.o.columns)
-  local ui_h = math.max(10, vim.o.lines)
+  local ui_h = math.max(1, vim.o.lines)
   local max_w = math.max(16, ui_w - 4)
   local win_w = math.min(max_w, math.max(math.min(46, max_w), math.floor(ui_w * 0.6)))
-  local max_h = math.max(3, ui_h - 6)
+  local max_h = math.max(1, ui_h - 6)
   local list_h = math.min(max_h, math.max(math.min(6, max_h), math.floor(ui_h * 0.45)))
-  local total_h = list_h + 3
+  local total_h = math.min(ui_h, list_h + 5)
   local start_row = math.max(0, math.floor((ui_h - total_h) / 2))
   local start_col = math.max(0, math.floor((ui_w - win_w) / 2))
 
@@ -279,8 +291,10 @@ local function open_builtin_fuzzy_picker(fonts, on_selected)
   local by_name = {}
   local all_names = {}
   for _, e in ipairs(fonts) do
-    table.insert(all_names, e.name)
-    by_name[e.name] = e
+    if type(e.name) == "string" and e.name ~= "" and not by_name[e.name] then
+      table.insert(all_names, e.name)
+      by_name[e.name] = e
+    end
   end
 
   local function update_filter()

@@ -17,7 +17,7 @@ function M.plugin_root()
     src = src:sub(2)
   end
   -- .../local/pyo.nvim/lua/pyo/server.lua -> .../local/pyo.nvim
-  return vim.fn.fnamemodify(src, ":h:h:h")
+  return vim.fn.fnamemodify(src, ":p:h:h:h")
 end
 
 function M.set_event_handler(fn)
@@ -88,11 +88,11 @@ end
 
 local function pump_batch(norm_path)
   if not M.running or batch_active[norm_path] ~= nil then
-    return
+    return true
   end
   local bq = batch_queues[norm_path]
   if not bq or #bq == 0 then
-    return
+    return true
   end
   local payload = table.remove(bq, 1)
   next_req_id = next_req_id + 1
@@ -100,7 +100,9 @@ local function pump_batch(norm_path)
   batch_active[norm_path] = payload.id
   if not send_json(payload) then
     batch_active[norm_path] = nil
+    return false
   end
+  return true
 end
 
 local function handle_line(line)
@@ -119,6 +121,15 @@ local function handle_line(line)
 
   if ev.event == "server_error" and ev.error then
     vim.notify("pyo server: " .. tostring(ev.error), vim.log.levels.ERROR)
+    if ev.id ~= nil then
+      for norm, aid in pairs(batch_active) do
+        if aid == ev.id then
+          batch_active[norm] = nil
+          pump_batch(norm)
+          break
+        end
+      end
+    end
   elseif ev.event == "server_warn" and ev.message then
     vim.notify(tostring(ev.message), vim.log.levels.WARN)
   elseif ev.event == "status_info" and ev.message then
@@ -158,6 +169,7 @@ function M.start(opts)
 
   M.python_path = py
   local job_stdout = ""
+  local job_stderr = ""
   local spawned_job = nil
   local job_opts = {
     detach = true,
@@ -184,20 +196,34 @@ function M.start(opts)
       end
     end,
     on_stderr = function(jid, data, _)
-      if not data or (spawned_job and jid ~= M.job_id) then
+      if not data or (spawned_job and M.job_id ~= jid) then
         return
       end
-      local msg = vim.trim(table.concat(data, "\n"))
-      if msg ~= "" then
-        vim.schedule(function()
-          vim.notify("pyo server stderr: " .. msg, vim.log.levels.WARN)
-        end)
+      for i, chunk in ipairs(data) do
+        if i == 1 then
+          job_stderr = job_stderr .. chunk
+        else
+          local completed = vim.trim(job_stderr)
+          job_stderr = chunk
+          if completed ~= "" then
+            vim.schedule(function()
+              if M.running and M.job_id == jid then
+                vim.notify("pyo server stderr: " .. completed, vim.log.levels.WARN)
+              end
+            end)
+          end
+        end
       end
     end,
     on_exit = function(jid, code, _)
       vim.schedule(function()
         if M.job_id ~= jid then
           return
+        end
+        local trailing_err = vim.trim(job_stderr)
+        job_stderr = ""
+        if M.running and trailing_err ~= "" then
+          vim.notify("pyo server stderr: " .. trailing_err, vim.log.levels.WARN)
         end
         local was_running = M.running
         M.running = false
@@ -245,7 +271,7 @@ function M.stop(opts)
   if not opts.detach_cleanup then
     if not opts.immediate then
       vim.wait(3000, function()
-        return not M.running
+        return M.job_id ~= jid
       end, 20)
     end
 
@@ -254,10 +280,12 @@ function M.stop(opts)
     end
   end
 
-  M.running = false
-  M.job_id = nil
-  batch_queues = {}
-  batch_active = {}
+  if M.job_id == jid or M.job_id == nil then
+    M.running = false
+    M.job_id = nil
+    batch_queues = {}
+    batch_active = {}
+  end
   if event_handler then
     event_handler({ event = "server_stopped" })
   end
@@ -283,7 +311,9 @@ function M.execute_batch(_bufnr, filepath, targets, all_cells, opts)
     stop_on_error = opts.stop_on_error ~= false,
     kernelspec = opts.kernelspec,
   })
-  pump_batch(norm)
+  if not pump_batch(norm) then
+    return false, "pyo: failed to send batch to Jupyter server"
+  end
   return true, nil
 end
 

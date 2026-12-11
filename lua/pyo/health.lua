@@ -4,6 +4,7 @@ local driver = require("pyo.driver")
 local fonts = require("pyo.fonts")
 local graphics = require("pyo.graphics")
 local install = require("pyo.install")
+local lsp_bridge = require("pyo.lsp")
 local server = require("pyo.server")
 
 local M = {}
@@ -27,13 +28,16 @@ function M.check()
       "-c",
       "import sys; print('%d.%d.%d %d' % (sys.version_info[:3] + (1 if sys.version_info >= (3, 10) else 0,)))",
     }) or "")
+    local py_exec_ok = (vim.v.shell_error == 0)
     local ver_str, py_ok = ver_out:match("^([^%s]+)%s+(%d+)$")
-    if py_ok == "1" then
+    if not py_exec_ok then
+      health.error(string.format("Python runtime failed (%s): %s", py, ver_out ~= "" and ver_out or "exit non-zero"))
+    elseif py_ok == "1" then
       health.ok(string.format("Python %s (>= 3.10 required): %s", ver_str, py))
     elseif ver_str then
       health.error(string.format("Python %s is too old (>= 3.10 required): %s", ver_str, py))
     else
-      health.ok("Python runtime: " .. py)
+      health.warn(string.format("Could not parse Python version for %s: %s", py, ver_out))
     end
 
     local reqs = {
@@ -123,6 +127,11 @@ function M.check()
     health.ok("Treesitter python parser available")
   else
     health.warn("Treesitter python parser not installed")
+  end
+  if lsp_bridge.is_enabled() then
+    health.ok("Virtual .py LSP bridge enabled for .ipynb buffers")
+  else
+    health.info("Virtual .py LSP bridge disabled via config (lsp.enabled = false)")
   end
 end
 

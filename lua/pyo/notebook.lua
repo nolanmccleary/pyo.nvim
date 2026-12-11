@@ -4,12 +4,13 @@
 local M = {}
 
 local function normalize_source(src)
+  local s = ""
   if type(src) == "string" then
-    return src
+    s = src
   elseif type(src) == "table" then
-    return table.concat(src, "")
+    s = table.concat(src, "")
   end
-  return ""
+  return (s:gsub("\r\n", "\n"):gsub("\r", "\n"))
 end
 
 local function detect_indent(raw_text)
@@ -20,6 +21,84 @@ local function detect_indent(raw_text)
     end
   end
   return " "
+end
+
+--- Match a percent-format cell header (`# %%`, `# %% [1]`, `# %% [markdown]`, etc.).
+--- Rejects Python/IPython magics commented out as `# %%timeit` or `# %%bash`.
+---@param line string
+---@return string|nil
+function M.match_cell_header(line)
+  if type(line) ~= "string" then
+    return nil
+  end
+  if line == "# %%" then
+    return ""
+  end
+  local rest = line:match("^# %%%%%s+(.*)$")
+  if rest ~= nil then
+    return rest
+  end
+  return line:match("^# %%%%(%[.*)$")
+end
+
+local function opt_number(v, default_val)
+  if type(v) == "number" then
+    return v
+  end
+  if v == nil or v == vim.NIL then
+    return default_val
+  end
+  return tonumber(v) or default_val
+end
+
+--- Scan a Python source line tracking triple-quoted string delimiters (''' or """).
+--- Ignores delimiters inside # comments or single/double short string literals.
+--- Returns the still-open triple delimiter at end of line, or nil.
+---@param line string
+---@param open_delim string|nil
+---@return string|nil
+function M.scan_python_triple(line, open_delim)
+  local i = 1
+  local n = #line
+  local delim = open_delim
+  local short_q = nil
+
+  while i <= n do
+    local ch = line:sub(i, i)
+    if delim then
+      if ch == "\\" then
+        i = i + 2
+      elseif line:sub(i, i + 2) == delim then
+        delim = nil
+        i = i + 3
+      else
+        i = i + 1
+      end
+    elseif short_q then
+      if ch == "\\" then
+        i = i + 2
+      elseif ch == short_q then
+        short_q = nil
+        i = i + 1
+      else
+        i = i + 1
+      end
+    else
+      if ch == "#" then
+        break
+      elseif line:sub(i, i + 2) == '"""' or line:sub(i, i + 2) == "'''" then
+        delim = line:sub(i, i + 2)
+        i = i + 3
+      elseif ch == '"' or ch == "'" then
+        short_q = ch
+        i = i + 1
+      else
+        i = i + 1
+      end
+    end
+  end
+
+  return delim
 end
 
 --- Parse raw .ipynb JSON text into an in-memory notebook table.
@@ -33,6 +112,7 @@ function M.parse_ipynb(raw_text)
       metadata = vim.empty_dict(),
       indent = " ",
       cells = {},
+      extra = {},
     }, nil
   end
 
@@ -40,19 +120,44 @@ function M.parse_ipynb(raw_text)
   if not ok or type(decoded) ~= "table" then
     return nil, "Failed to parse .ipynb JSON: " .. tostring(decoded)
   end
+  if decoded[1] ~= nil or raw_text:match("^%s*%[") ~= nil then
+    return nil, "Invalid .ipynb file: top-level JSON must be an object, not an array."
+  end
+
+  local nbformat_num = tonumber(decoded.nbformat)
+  if (nbformat_num and nbformat_num < 4) or (type(decoded.worksheets) == "table" and type(decoded.cells) ~= "table") then
+    return nil, string.format(
+      "Unsupported nbformat v%s notebook%s. Please upgrade this notebook to nbformat v4 first (e.g. `jupyter nbconvert --to notebook --nbformat 4 --inplace <file.ipynb>`).",
+      tostring(decoded.nbformat or "3"),
+      type(decoded.worksheets) == "table" and " (legacy 'worksheets' structure)" or ""
+    )
+  end
+
+  if decoded.cells ~= nil and type(decoded.cells) ~= "table" then
+    return nil, "Invalid .ipynb file: 'cells' must be a JSON array."
+  end
+
+  local extra = {}
+  for k, v in pairs(decoded) do
+    if k ~= "cells" and k ~= "metadata" and k ~= "nbformat" and k ~= "nbformat_minor" then
+      extra[k] = v
+    end
+  end
 
   local nb = {
-    nbformat = decoded.nbformat or 4,
-    nbformat_minor = decoded.nbformat_minor or 5,
+    nbformat = opt_number(decoded.nbformat, 4),
+    nbformat_minor = opt_number(decoded.nbformat_minor, 5),
     metadata = type(decoded.metadata) == "table" and decoded.metadata or vim.empty_dict(),
     indent = detect_indent(raw_text),
     cells = {},
+    extra = extra,
   }
 
   local raw_cells = type(decoded.cells) == "table" and decoded.cells or {}
   local code_num = 0
   for _, rc in ipairs(raw_cells) do
-    local ctype = rc.cell_type or "code"
+    if type(rc) == "table" then
+      local ctype = (type(rc.cell_type) == "string" and rc.cell_type ~= "") and rc.cell_type or "code"
     local num = nil
     if ctype == "code" then
       code_num = code_num + 1
@@ -64,12 +169,16 @@ function M.parse_ipynb(raw_text)
       exec_count = nil
     end
 
+    local norm_src = normalize_source(rc.source)
+    local had_trailing_nl = (norm_src:sub(-1) == "\n")
+    local body_src = had_trailing_nl and norm_src:sub(1, -2) or norm_src
     table.insert(nb.cells, {
       cell_type = ctype,
       code_num = num,
-      id = rc.id,
+      id = (type(rc.id) == "string" and rc.id ~= "") and rc.id or nil,
       metadata = type(rc.metadata) == "table" and rc.metadata or vim.empty_dict(),
-      source = normalize_source(rc.source),
+      source = body_src,
+      had_trailing_nl = had_trailing_nl,
       execution_count = exec_count,
       outputs = type(rc.outputs) == "table" and rc.outputs or {},
       status = "idle",
@@ -85,6 +194,7 @@ function M.parse_ipynb(raw_text)
         return ex
       end)(),
     })
+    end
   end
 
   return nb, nil
@@ -131,7 +241,7 @@ end
 ---@param max_code_cells integer
 ---@return integer[]|nil, string|nil
 function M.parse_range(arg, max_code_cells)
-  local s = vim.trim(arg or "")
+  local s = vim.trim(tostring(arg or ""))
   if s == "" then
     return nil, "pyo: :Jr requires a cell number or range (e.g. :Jr 1, :Jr 1-3, :Jr 3-1)"
   end
@@ -181,11 +291,7 @@ function M.to_plaintext(nb)
   for idx, cell in ipairs(nb.cells) do
     local start_line = #lines + 1
     local src = cell.source or ""
-    -- Strip single trailing newline so buffer lines match cleanly
-    if src:sub(-1) == "\n" then
-      src = src:sub(1, -2)
-    end
-    local body = (src == "") and {} or vim.split(src, "\n", { plain = true })
+    local body = (src == "" and not cell.had_trailing_nl) and {} or vim.split(src, "\n", { plain = true })
 
     if cell.cell_type == "code" then
       table.insert(lines, string.format("# %%%% [%d]", cell.code_num))
@@ -199,7 +305,21 @@ function M.to_plaintext(nb)
     else
       local tag = (cell.cell_type == "markdown") and "markdown" or "raw"
       table.insert(lines, string.format("# %%%% [%s]", tag))
-      if src:find('"""', 1, true) then
+      local has_dquote = src:find('"""', 1, true) ~= nil
+      local has_squote = src:find("'''", 1, true) ~= nil
+      if not has_dquote then
+        table.insert(lines, '"""')
+        for _, l in ipairs(body) do
+          table.insert(lines, l)
+        end
+        table.insert(lines, '"""')
+      elseif not has_squote then
+        table.insert(lines, "'''")
+        for _, l in ipairs(body) do
+          table.insert(lines, l)
+        end
+        table.insert(lines, "'''")
+      else
         if #body == 0 then
           table.insert(lines, "# ")
         else
@@ -207,12 +327,6 @@ function M.to_plaintext(nb)
             table.insert(lines, l == "" and "#" or ("# " .. l))
           end
         end
-      else
-        table.insert(lines, '"""')
-        for _, l in ipairs(body) do
-          table.insert(lines, l)
-        end
-        table.insert(lines, '"""')
       end
     end
 
@@ -230,7 +344,7 @@ function M.to_plaintext(nb)
   end
 
   if #lines == 0 then
-    lines = { "# %% [1]", "" }
+    lines = { "" }
   end
   return lines, ranges
 end
@@ -254,16 +368,24 @@ local function decode_noncode_body(raw_lines)
     table.insert(trimmed, raw_lines[i])
   end
 
-  -- Case 1: triple-quoted string block """ ... """
-  if #trimmed >= 2 and trimmed[1]:match('^%s*"""%s*$') and trimmed[#trimmed]:match('^%s*"""%s*$') then
-    local inner = {}
-    for i = 2, #trimmed - 1 do
-      table.insert(inner, trimmed[i])
+  -- Case 1: triple-quoted string block """ ... """ or ''' ... '''
+  if #trimmed >= 2 then
+    if trimmed[1]:match('^%s*"""%s*$') and trimmed[#trimmed]:match('^%s*"""%s*$') then
+      local inner = {}
+      for i = 2, #trimmed - 1 do
+        table.insert(inner, trimmed[i])
+      end
+      return table.concat(inner, "\n")
+    elseif trimmed[1]:match("^%s*'''%s*$") and trimmed[#trimmed]:match("^%s*'''%s*$") then
+      local inner = {}
+      for i = 2, #trimmed - 1 do
+        table.insert(inner, trimmed[i])
+      end
+      return table.concat(inner, "\n")
     end
-    return table.concat(inner, "\n")
   end
   if #trimmed == 1 then
-    local single = trimmed[1]:match('^%s*"""(.*)"""%s*$')
+    local single = trimmed[1]:match('^%s*"""(.*)"""%s*$') or trimmed[1]:match("^%s*'''(.*)'''%s*$")
     if single then
       return single
     end
@@ -289,16 +411,15 @@ local function decode_noncode_body(raw_lines)
   return table.concat(trimmed, "\n")
 end
 
-local function trim_trailing_blank_lines(arr)
+local function join_code_body(arr, strip_separator)
   local n = #arr
-  while n > 0 and arr[n] == "" do
+  if strip_separator and n > 0 and arr[n] == "" then
     n = n - 1
   end
-  local out = {}
-  for i = 1, n do
-    out[i] = arr[i]
+  if n == 0 then
+    return ""
   end
-  return table.concat(out, "\n")
+  return table.concat(arr, "\n", 1, n)
 end
 
 local _cell_id_seq = 0
@@ -342,7 +463,7 @@ function M.from_plaintext(nb, lines)
   local parsed = {}
   local current = nil
 
-  local function flush_current()
+  local function flush_current(has_next)
     if not current then
       return
     end
@@ -355,7 +476,7 @@ function M.from_plaintext(nb, lines)
       end
     end
     if current.cell_type == "code" then
-      src = trim_trailing_blank_lines(current.raw_lines)
+      src = join_code_body(current.raw_lines, has_next)
     else
       src = decode_noncode_body(current.raw_lines)
     end
@@ -369,10 +490,13 @@ function M.from_plaintext(nb, lines)
   end
 
   for lnum, line in ipairs(lines) do
-    local inside_triple = current and current.cell_type ~= "code" and current.in_triple
-    local rest = (not inside_triple) and line:match("^# %%%%%s*(.*)$") or nil
+    local inside_triple = current and (
+      (current.cell_type ~= "code" and current.in_triple ~= nil)
+      or (current.cell_type == "code" and current.py_triple ~= nil)
+    )
+    local rest = (not inside_triple) and M.match_cell_header(line) or nil
     if rest ~= nil then
-      flush_current()
+      flush_current(true)
       local lower = rest:lower()
       local ctype = "code"
       local hint_num = nil
@@ -392,7 +516,8 @@ function M.from_plaintext(nb, lines)
         raw_lines = {},
         start_line = lnum,
         body_start_offset = lnum,
-        in_triple = false,
+        in_triple = nil,
+        py_triple = nil,
       }
     else
       if not current then
@@ -403,16 +528,17 @@ function M.from_plaintext(nb, lines)
             raw_lines = { line },
             start_line = lnum,
             body_start_offset = lnum - 1,
-            in_triple = false,
+            in_triple = nil,
+            py_triple = M.scan_python_triple(line, nil),
           }
         end
       else
         if current.cell_type ~= "code" then
-          local trimmed_line = line:match('^%s*"""%s*$')
-          if trimmed_line then
-            if current.in_triple then
-              current.in_triple = false
-            else
+          local q3 = line:match('^%s*(""")%s*$') or line:match("^%s*(''')%s*$")
+          if q3 then
+            if current.in_triple == q3 then
+              current.in_triple = nil
+            elseif not current.in_triple then
               -- Only open triple-quote block before non-blank content starts
               local only_blank = true
               for _, prev_l in ipairs(current.raw_lines) do
@@ -422,16 +548,18 @@ function M.from_plaintext(nb, lines)
                 end
               end
               if only_blank then
-                current.in_triple = true
+                current.in_triple = q3
               end
             end
           end
+        else
+          current.py_triple = M.scan_python_triple(line, current.py_triple)
         end
         table.insert(current.raw_lines, line)
       end
     end
   end
-  flush_current()
+  flush_current(false)
 
   local matched = {}
   local used_old_code = {}
@@ -531,6 +659,9 @@ function M.from_plaintext(nb, lines)
       code_seq = code_seq + 1
       if prev then
         cell = prev
+        if item.source == "" and prev.source ~= "" then
+          cell.had_trailing_nl = false
+        end
         cell.source = item.source
       else
         cell = {
@@ -549,6 +680,9 @@ function M.from_plaintext(nb, lines)
     else
       if prev and prev.cell_type == item.cell_type then
         cell = prev
+        if item.source == "" and prev.source ~= "" then
+          cell.had_trailing_nl = false
+        end
         cell.source = item.source
       else
         cell = {
@@ -710,14 +844,27 @@ local function encode_value(val, indent_unit, level, key_hint, ordered_keys)
   return "{\n" .. table.concat(parts, ",\n") .. "\n" .. pad_out .. "}"
 end
 
-local function source_to_json_lines(src)
-  if not src or src == "" then
+local function source_to_json_lines(src, had_trailing_nl)
+  if type(src) == "table" then
+    local joined = {}
+    for _, item in ipairs(src) do
+      table.insert(joined, type(item) == "string" and item or tostring(item))
+    end
+    src = table.concat(joined)
+    if had_trailing_nl == nil and src:sub(-1) == "\n" then
+      had_trailing_nl = true
+      src = src:sub(1, -2)
+    end
+  elseif type(src) ~= "string" then
+    src = src and tostring(src) or nil
+  end
+  if not src or (src == "" and not had_trailing_nl) then
     return {}
   end
   local parts = vim.split(src, "\n", { plain = true })
   local out = {}
   for i = 1, #parts do
-    if i < #parts then
+    if i < #parts or had_trailing_nl then
       out[i] = parts[i] .. "\n"
     else
       out[i] = parts[i]
@@ -739,7 +886,7 @@ function M.serialize_ipynb(nb)
     local obj = {
       cell_type = cell.cell_type,
       metadata = cell.metadata or vim.empty_dict(),
-      source = source_to_json_lines(cell.source or ""),
+      source = source_to_json_lines(cell.source or "", cell.had_trailing_nl),
     }
     if cell.id ~= nil then
       obj.id = cell.id
@@ -777,6 +924,19 @@ function M.serialize_ipynb(nb)
   table.insert(root_parts, pad1 .. '"metadata": ' .. encode_value(nb.metadata or {}, indent_unit, 1, "metadata", nil))
   table.insert(root_parts, pad1 .. '"nbformat": ' .. tostring(nb.nbformat or 4))
   table.insert(root_parts, pad1 .. '"nbformat_minor": ' .. tostring(nb.nbformat_minor or 5))
+  if type(nb.extra) == "table" then
+    local extra_keys = {}
+    for k in pairs(nb.extra) do
+      table.insert(extra_keys, k)
+    end
+    table.sort(extra_keys)
+    for _, k in ipairs(extra_keys) do
+      table.insert(
+        root_parts,
+        pad1 .. vim.json.encode(tostring(k)) .. ": " .. encode_value(nb.extra[k], indent_unit, 1, k, nil)
+      )
+    end
+  end
 
   return "{\n" .. table.concat(root_parts, ",\n") .. "\n}\n"
 end
