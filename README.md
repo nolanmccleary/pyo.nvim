@@ -173,6 +173,7 @@ require("pyo").setup({
     headings = "auto",          -- "auto" | "graphics" | "text"
     math = true,
     inline_math = true,         -- render inline $...$ as 1-row transparent Kitty PNGs + Unicode fallback
+    disk_cache = true,          -- cache rendered headings/math on disk across sessions
     font_family = "Computer Modern",
     font = nil,                 -- optional path to regular TTF/OTF/TTC
     font_bold = nil,            -- optional path to bold TTF/OTF/TTC

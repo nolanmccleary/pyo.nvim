@@ -41,6 +41,7 @@ local defaults = {
     headings = "auto", -- "auto" | "graphics" | "text"
     math = true,
     inline_math = true,
+    disk_cache = true,
     font_family = "Computer Modern",
     font = nil,
     font_bold = nil,
@@ -171,6 +172,8 @@ function M.setup(opts)
   vim.api.nvim_create_autocmd("VimLeavePre", {
     group = aug,
     callback = function()
+      buffer.stop_prewarm_timer()
+      driver.mark_exiting()
       lsp_bridge.cleanup_all()
       driver.stop()
       graphics.cleanup_all()

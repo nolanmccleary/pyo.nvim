@@ -249,6 +249,9 @@ class DriverUnitTests(unittest.TestCase):
             self.assertEqual(len(rendered["results"]), 2)
             self.assertTrue(all(r["ok"] for r in rendered["results"]), rendered)
 
+            warmed = send_recv({"id": 14, "cmd": "warmup"})
+            self.assertEqual(warmed, {"id": 14, "event": "warmup_ok"})
+
             cleared = send_recv({"id": 13, "cmd": "clear_cache"})
             self.assertEqual(cleared, {"id": 13, "event": "cache_cleared"})
 

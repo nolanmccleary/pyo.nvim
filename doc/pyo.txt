@@ -184,6 +184,7 @@ Defaults passed to `require("pyo").setup(opts)`: >lua
       headings = "auto",          -- "auto" | "graphics" | "text"
       math = true,
       inline_math = true,         -- render inline $...$ via Kitty PNG + Unicode fallback
+      disk_cache = true,          -- cache rendered headings/math on disk across sessions
       font_family = "Computer Modern",
       font = nil,                 -- regular .ttf/.otf/.ttc override
       font_bold = nil,            -- bold .ttf/.otf/.ttc override

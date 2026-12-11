@@ -775,13 +775,16 @@ vim.lsp.config("fake_py_lsp", {
         return true, mid
       end,
       notify = function(method, params)
-        if method == "textDocument/didOpen" and params and params.textDocument then
-          backend_state.opened_uri = params.textDocument.uri
-          backend_state.latest_text = params.textDocument.text
-        elseif method == "textDocument/didChange" and params and params.contentChanges then
-          local last = params.contentChanges[#params.contentChanges]
-          if last and last.text ~= nil then
-            backend_state.latest_text = last.text
+        local uri = params and params.textDocument and params.textDocument.uri
+        if type(uri) == "string" and uri:find(".pyo_lsp_", 1, true) then
+          if method == "textDocument/didOpen" then
+            backend_state.opened_uri = uri
+            backend_state.latest_text = params.textDocument.text
+          elseif method == "textDocument/didChange" and params.contentChanges then
+            local last = params.contentChanges[#params.contentChanges]
+            if last and last.text ~= nil then
+              backend_state.latest_text = last.text
+            end
           end
         elseif method == "exit" and not closed then
           closed = true
@@ -873,7 +876,7 @@ assert_eq(cmp_res.items[1].label, "fake_sym")
 -- Publish diagnostics on both markdown line (0) and code line (#cur_lsp_lines - 1)
 local code_diag_line = #cur_lsp_lines - 1
 backend_state.dispatchers.notification("textDocument/publishDiagnostics", {
-  uri = backend_state.opened_uri,
+  uri = vim.uri_from_bufnr(vbuf),
   diagnostics = {
     {
       range = { start = { line = 0, character = 0 }, ["end"] = { line = 0, character = 3 } },
@@ -1529,6 +1532,182 @@ end)()
   srv_mod.execute_batch = orig_exec
   srv_mod.stop = orig_stop
   buf_mod.opts = orig_opts
+end)();
+
+-- ── Driver persistent disk cache, in-place widget patching & incremental diff ───────────────────────
+(function()
+  local driver_mod = require("pyo.driver")
+  local render_mod = require("pyo.render")
+  local widgets_mod = require("pyo.widgets")
+  local graphics_mod = require("pyo.graphics")
+
+  -- 1) In-place widget patching across duplicate slider lines + incremental render_buffer diff
+  local nb_path = tmp_dir .. "/perf_widget.ipynb"
+  local nb_json = vim.json.encode({
+    cells = {
+      {
+        cell_type = "markdown",
+        metadata = vim.empty_dict(),
+        source = { "# Title One\n", "\n", "Formula $x_1$ and text.\n" },
+      },
+      {
+        cell_type = "code",
+        metadata = vim.empty_dict(),
+        execution_count = 1,
+        outputs = {
+          {
+            output_type = "display_data",
+            data = {
+              ["application/vnd.jupyter.widget-view+json"] = { model_id = "sl_1" },
+            },
+            metadata = vim.empty_dict(),
+          },
+        },
+        source = { "interact(f, x=1)\n" },
+      },
+      {
+        cell_type = "code",
+        metadata = vim.empty_dict(),
+        execution_count = 2,
+        outputs = {
+          {
+            output_type = "display_data",
+            data = {
+              ["application/vnd.jupyter.widget-view+json"] = { model_id = "sl_1" },
+            },
+            metadata = vim.empty_dict(),
+          },
+          {
+            output_type = "stream",
+            name = "stdout",
+            text = "line A\n",
+          },
+        },
+        source = { "print('tail')\n" },
+      },
+    },
+    metadata = vim.empty_dict(),
+    nbformat = 4,
+    nbformat_minor = 5,
+  })
+  write_text(nb_path, nb_json)
+  local parsed_nb = assert(notebook.parse_ipynb(nb_json))
+  widgets_mod.handle_comm_open(nb_path, "sl_1", "jupyter.widget", {
+    _model_name = "FloatSliderModel",
+    description = "freq",
+    min = 0.0,
+    max = 10.0,
+    step = 0.5,
+    value = 2.0,
+  })
+
+  local pbuf = vim.api.nvim_create_buf(false, true)
+  local st = {
+    kind = "ipynb",
+    filepath = nb_path,
+    nb = parsed_nb,
+    preview_buf = pbuf,
+    pending_clear = {},
+    latex_sizes = {},
+  }
+  render_mod.render_buffer(pbuf, st, { max_width = 72 }, -1, 1.0)
+  local orig_line_count = vim.api.nvim_buf_line_count(pbuf)
+
+  local w_lines = {}
+  for lnr, winfo in pairs(st.widget_lines or {}) do
+    if winfo.comm_id == "sl_1" then
+      table.insert(w_lines, lnr)
+    end
+  end
+  assert_eq(#w_lines, 2, "Expected slider comm sl_1 on two rendered lines")
+
+  -- Update model value and patch in-place
+  widgets_mod.handle_comm_msg(nb_path, "sl_1", "update", { value = 7.5 }, nil)
+  assert_true(render_mod.patch_widget_lines(pbuf, st, "sl_1"), "patch_widget_lines must succeed")
+  for _, lnr in ipairs(w_lines) do
+    local txt = vim.api.nvim_buf_get_lines(pbuf, lnr - 1, lnr, false)[1]
+    assert_true(txt:find("7.5", 1, true) ~= nil, "Patched slider line must display 7.5: " .. tostring(txt))
+  end
+
+  -- Case A incremental diff (same line count: change 1 stream line)
+  parsed_nb.cells[3].outputs[2].text = "line B\n"
+  render_mod.render_buffer(pbuf, st, { max_width = 72 }, -1, 1.0)
+  assert_eq(vim.api.nvim_buf_line_count(pbuf), orig_line_count)
+  local all_lines_a = vim.api.nvim_buf_get_lines(pbuf, 0, -1, false)
+  assert_true(table.concat(all_lines_a, "\n"):find("line B", 1, true) ~= nil)
+
+  -- Case B incremental diff (growing then shrinking middle while preserving suffix border extmarks)
+  parsed_nb.cells[2].outputs[2] = { output_type = "stream", name = "stdout", text = "extra1\nextra2\nextra3\n" }
+  render_mod.render_buffer(pbuf, st, { max_width = 72 }, -1, 1.0)
+  assert_eq(vim.api.nvim_buf_line_count(pbuf), orig_line_count + 3)
+  local all_lines_b = vim.api.nvim_buf_get_lines(pbuf, 0, -1, false)
+  assert_true(all_lines_b[#all_lines_b]:find("line B", 1, true) ~= nil, "Suffix stream line preserved on grow")
+  local ns_render = vim.api.nvim_create_namespace("pyo_rendered")
+  local tail_marks = vim.api.nvim_buf_get_extmarks(pbuf, ns_render, { #all_lines_b - 1, 0 }, { #all_lines_b - 1, -1 }, {})
+  assert_true(#tail_marks >= 1, "Suffix extmarks must remain aligned after middle insertion")
+
+  parsed_nb.cells[2].outputs[2] = nil
+  render_mod.render_buffer(pbuf, st, { max_width = 72 }, -1, 1.0)
+  assert_eq(vim.api.nvim_buf_line_count(pbuf), orig_line_count)
+
+  widgets_mod.clear_notebook(nb_path)
+  vim.api.nvim_buf_delete(pbuf, { force = true })
+  render_mod.clear_render_caches()
+
+  -- 2) graphics.capture_ids + touch_id + is_id_alive
+  graphics_mod.setup({ graphics = "kitty", tmux_auto_passthrough = false })
+  graphics_mod._set_test_transport(function() return true end)
+  local gbuf = vim.api.nvim_create_buf(false, true)
+  graphics_mod.begin_render(gbuf)
+  local dummy_png_b64 = vim.base64.encode("\137PNG\r\n\26\n\0\0\0\13IHDR\0\0\0\4\0\0\0\4\8\6\0\0\0\169\241\158\126")
+  local cap_ids = graphics_mod.capture_ids(gbuf, function()
+    graphics_mod.transmit_png_exact(gbuf, dummy_png_b64, 4, 2, "0123456789abcdef")
+  end)
+  graphics_mod.end_render(gbuf)
+  assert_eq(#cap_ids, 1, "capture_ids must capture transmitted image ID")
+  assert_true(graphics_mod.is_id_alive(cap_ids[1]), "captured ID must be alive")
+  graphics_mod.clear_buffer(gbuf)
+  assert_true(not graphics_mod.is_id_alive(cap_ids[1]), "cleared ID must no longer report alive")
+  vim.api.nvim_buf_delete(gbuf, { force = true })
+
+  -- 3) Persistent disk cache integration test via pyo_driver
+  driver_mod.reset()
+  driver_mod.setup({
+    cache_dir = tmp_dir .. "/drv_cache_test",
+    driver = { enabled = true, disk_cache = true },
+  })
+  local spec = {
+    kind = "heading",
+    level = 1,
+    text = "Disk Cache Test",
+    max_cols = 40,
+    fg = "#e6e6e6",
+    accent = "#888888",
+    font_family = "Computer Modern",
+    line = 1,
+  }
+  spec.key = driver_mod.make_key(spec, 10, 20)
+  local ready = false
+  local ok_req = driver_mod.request_blocks({ spec }, 10, 20, function()
+    ready = true
+  end, { top_line = 1, bot_line = 20 })
+  assert_true(ok_req, "driver request_blocks must start and dispatch")
+  local got = vim.wait(8000, function() return ready end, 20)
+  assert_true(got, "driver must return heading render within timeout")
+  assert_true(driver_mod.get_cached(spec.key) ~= nil, "in-memory cache populated")
+
+  -- Wipe memory cache without deleting disk cache -> get_cached must hit disk!
+  driver_mod.clear_cache(false)
+  local from_disk = driver_mod.get_cached(spec.key)
+  assert_true(from_disk ~= nil and from_disk.ok and type(from_disk.png_b64) == "string", "get_cached must hit persistent disk cache after memory clear")
+
+  -- Subsequent request_blocks for disk-cached key must return false (0 Python calls!)
+  local re_req = driver_mod.request_blocks({ spec }, 10, 20, function() end)
+  assert_true(not re_req, "disk-cached key must not re-dispatch to Python driver")
+
+  driver_mod.clear_disk_cache()
+  driver_mod.clear_cache(false)
+  assert_true(driver_mod.get_cached(spec.key) == nil, "clear_disk_cache must remove persisted entry")
 end)()
 
 driver.stop()

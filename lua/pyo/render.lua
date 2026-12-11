@@ -14,6 +14,29 @@ local NS_STUBS = vim.api.nvim_create_namespace("pyo_plaintext_stubs")
 local NS_RENDER = vim.api.nvim_create_namespace("pyo_rendered")
 local NS_PLAINTEXT_HL = vim.api.nvim_create_namespace("pyo_plaintext_hl")
 
+local md_cell_cache = {}
+local md_cell_cache_order = {}
+local MAX_MD_CELL_CACHE = 256
+
+function M.clear_render_caches()
+  md_cell_cache = {}
+  md_cell_cache_order = {}
+  if type(markdown.clear_caches) == "function" then
+    markdown.clear_caches()
+  end
+end
+
+local function put_md_cell_cache(key, val)
+  if md_cell_cache[key] == nil then
+    table.insert(md_cell_cache_order, key)
+  end
+  md_cell_cache[key] = val
+  while #md_cell_cache_order > MAX_MD_CELL_CACHE do
+    local oldest = table.remove(md_cell_cache_order, 1)
+    md_cell_cache[oldest] = nil
+  end
+end
+
 function M.setup_highlights()
   local function set_default(name, opts)
     opts.default = true
@@ -563,23 +586,233 @@ function M.render_plaintext_stubs(bufnr, state)
   M.highlight_plaintext(bufnr)
 end
 
-local function apply_rendered_lines(bufnr, lines, hl_ops)
-  vim.bo[bufnr].modifiable = true
-  vim.bo[bufnr].readonly = false
-  vim.api.nvim_buf_clear_namespace(bufnr, NS_STUBS, 0, -1)
-  vim.api.nvim_buf_clear_namespace(bufnr, NS_RENDER, 0, -1)
-  vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
+local function group_hl_by_line(hl_ops)
+  local by_line = {}
+  for _, op in ipairs(hl_ops or {}) do
+    local l0 = op.line
+    if type(l0) == "number" and l0 >= 0 then
+      local list = by_line[l0]
+      if not list then
+        list = {}
+        by_line[l0] = list
+      end
+      table.insert(list, op)
+    end
+  end
+  return by_line
+end
 
-  for _, op in ipairs(hl_ops) do
-    pcall(vim.api.nvim_buf_set_extmark, bufnr, NS_RENDER, op.line, op.col, {
+local function hl_list_equal(a, b)
+  if a == b then
+    return true
+  end
+  local na = a and #a or 0
+  local nb = b and #b or 0
+  if na ~= nb then
+    return false
+  end
+  for i = 1, na do
+    local x, y = a[i], b[i]
+    if x.col ~= y.col
+      or x.end_col ~= y.end_col
+      or x.hl ~= y.hl
+      or (x.priority or 200) ~= (y.priority or 200) then
+      return false
+    end
+  end
+  return true
+end
+
+local function apply_line_extmarks(bufnr, l0, list)
+  if not list then
+    return
+  end
+  for _, op in ipairs(list) do
+    pcall(vim.api.nvim_buf_set_extmark, bufnr, NS_RENDER, l0, op.col, {
       end_col = op.end_col,
       hl_group = op.hl,
       priority = op.priority or 200,
     })
   end
+end
+
+local function apply_rendered_lines(bufnr, lines, hl_ops, state)
+  local hl_by_line = group_hl_by_line(hl_ops)
+  local n_new = #lines
+
+  vim.bo[bufnr].modifiable = true
+  vim.bo[bufnr].readonly = false
+
+  local prev_lines = state and state.prev_lines or nil
+  local prev_hl = state and state.prev_hl_by_line or nil
+  local can_diff = state ~= nil
+    and state.prev_buf == bufnr
+    and type(prev_lines) == "table"
+    and type(prev_hl) == "table"
+    and vim.api.nvim_buf_line_count(bufnr) == #prev_lines
+
+  if can_diff then
+    local n_old = #prev_lines
+    if n_new == n_old then
+      local i = 1
+      while i <= n_new do
+        local text_diff = (lines[i] ~= prev_lines[i])
+        local hl_diff = text_diff or not hl_list_equal(hl_by_line[i - 1], prev_hl[i - 1])
+        if text_diff or hl_diff then
+          local run_start = i
+          local has_text_diff = text_diff
+          while i <= n_new do
+            local td = (lines[i] ~= prev_lines[i])
+            local hd = td or not hl_list_equal(hl_by_line[i - 1], prev_hl[i - 1])
+            if not td and not hd then
+              break
+            end
+            if td then
+              has_text_diff = true
+            end
+            i = i + 1
+          end
+          local run_end = i - 1
+          local s0 = run_start - 1
+          local e0 = run_end
+          vim.api.nvim_buf_clear_namespace(bufnr, NS_RENDER, s0, e0)
+          if has_text_diff then
+            local slice = {}
+            for k = run_start, run_end do
+              table.insert(slice, lines[k])
+            end
+            vim.api.nvim_buf_set_lines(bufnr, s0, e0, false, slice)
+          end
+          for l0 = s0, e0 - 1 do
+            apply_line_extmarks(bufnr, l0, hl_by_line[l0])
+          end
+        else
+          i = i + 1
+        end
+      end
+    else
+      local p = 0
+      local min_n = math.min(n_old, n_new)
+      while p < min_n
+        and lines[p + 1] == prev_lines[p + 1]
+        and hl_list_equal(hl_by_line[p], prev_hl[p]) do
+        p = p + 1
+      end
+      local s = 0
+      local max_s = min_n - p
+      while s < max_s
+        and lines[n_new - s] == prev_lines[n_old - s]
+        and hl_list_equal(hl_by_line[n_new - 1 - s], prev_hl[n_old - 1 - s]) do
+        s = s + 1
+      end
+      local old_end = n_old - s
+      local new_end = n_new - s
+      if p < old_end or p < new_end then
+        vim.api.nvim_buf_clear_namespace(bufnr, NS_RENDER, p, old_end)
+        local slice = {}
+        for k = p + 1, new_end do
+          table.insert(slice, lines[k])
+        end
+        vim.api.nvim_buf_set_lines(bufnr, p, old_end, false, slice)
+        for l0 = p, new_end - 1 do
+          apply_line_extmarks(bufnr, l0, hl_by_line[l0])
+        end
+      end
+    end
+  else
+    vim.api.nvim_buf_clear_namespace(bufnr, NS_STUBS, 0, -1)
+    vim.api.nvim_buf_clear_namespace(bufnr, NS_RENDER, 0, -1)
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
+    for l0, list in pairs(hl_by_line) do
+      apply_line_extmarks(bufnr, l0, list)
+    end
+  end
 
   vim.bo[bufnr].modifiable = false
   vim.bo[bufnr].readonly = true
+
+  if state then
+    state.prev_buf = bufnr
+    state.prev_lines = lines
+    state.prev_hl_by_line = hl_by_line
+  end
+end
+
+--- Fast in-place patch for single-line interactive widgets (sliders/checkboxes/dropdowns/buttons).
+--- Returns true if all lines belonging to comm_id were patched without a full re-render.
+---@param bufnr integer
+---@param state table
+---@param comm_id string
+---@return boolean
+function M.patch_widget_lines(bufnr, state, comm_id)
+  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) or not state or not state.widget_lines then
+    return false
+  end
+  if type(comm_id) ~= "string" or comm_id == "" then
+    return false
+  end
+
+  local target_lines = {}
+  for lnr, winfo in pairs(state.widget_lines) do
+    if type(winfo) == "table" and winfo.comm_id == comm_id then
+      table.insert(target_lines, lnr)
+    end
+  end
+  if #target_lines == 0 then
+    return false
+  end
+  table.sort(target_lines)
+
+  local full_line, rel_hl_ops, new_winfo = widgets.format_widget_line(
+    state.filepath,
+    comm_id,
+    state.rendered_width or 80
+  )
+  if not full_line or not new_winfo then
+    return false
+  end
+
+  local line_count = vim.api.nvim_buf_line_count(bufnr)
+  for _, lnr in ipairs(target_lines) do
+    if lnr < 1 or lnr > line_count then
+      return false
+    end
+  end
+
+  vim.bo[bufnr].modifiable = true
+  vim.bo[bufnr].readonly = false
+  for _, lnr in ipairs(target_lines) do
+    local l0 = lnr - 1
+    vim.api.nvim_buf_set_lines(bufnr, l0, lnr, false, { full_line })
+    vim.api.nvim_buf_clear_namespace(bufnr, NS_RENDER, l0, lnr)
+    local new_line_ops = {}
+    for _, op in ipairs(rel_hl_ops or {}) do
+      local entry = {
+        line = l0,
+        col = op.col,
+        end_col = op.end_col,
+        hl = op.hl,
+        priority = op.priority or 200,
+      }
+      table.insert(new_line_ops, entry)
+      pcall(vim.api.nvim_buf_set_extmark, bufnr, NS_RENDER, l0, op.col, {
+        end_col = op.end_col,
+        hl_group = op.hl,
+        priority = op.priority or 200,
+      })
+    end
+    state.widget_lines[lnr] = new_winfo
+    if state.prev_buf == bufnr and type(state.prev_lines) == "table" then
+      state.prev_lines[lnr] = full_line
+    end
+    if state.prev_buf == bufnr and type(state.prev_hl_by_line) == "table" then
+      state.prev_hl_by_line[l0] = new_line_ops
+    end
+  end
+  vim.bo[bufnr].modifiable = false
+  vim.bo[bufnr].readonly = true
+  vim.bo[bufnr].modified = false
+  return true
 end
 
 local function wrap_plain_line(s, max_w)
@@ -728,7 +961,7 @@ function M.render_markdown_buffer(bufnr, state, opts, target_win, latex_default_
     lines = { "(empty markdown file)" }
   end
 
-  apply_rendered_lines(bufnr, lines, hl_ops)
+  apply_rendered_lines(bufnr, lines, hl_ops, state)
   graphics.end_render(bufnr)
   state.link_lines = link_lines
   state.link_spans = link_spans
@@ -839,6 +1072,36 @@ function M.render_buffer(bufnr, state, opts, target_win, latex_default_scale)
   end
 
   local nb = state.nb
+  local ov_parts = {}
+  for k, v in pairs(dctx.latex_overrides or {}) do
+    table.insert(ov_parts, tostring(k) .. "=" .. tostring(v))
+  end
+  table.sort(ov_parts)
+  local dctx_sig = table.concat({
+    tostring(box_width),
+    tostring(max_img_rows),
+    tostring(dctx.cell_w),
+    tostring(dctx.cell_h),
+    tostring(dctx.use_driver_headings),
+    tostring(dctx.use_driver_math),
+    tostring(dctx.use_driver_inline_math),
+    tostring(dctx.use_driver_images),
+    tostring(dctx.heading_fg[1] or ""),
+    tostring(dctx.heading_fg[2] or ""),
+    tostring(dctx.heading_fg[3] or ""),
+    tostring(dctx.heading_accent[1] or ""),
+    tostring(dctx.heading_accent[2] or ""),
+    tostring(dctx.heading_accent[3] or ""),
+    tostring(dctx.math_fg or ""),
+    tostring(dctx.font_family or ""),
+    tostring(dctx.font_bold or ""),
+    tostring(dctx.font_regular or ""),
+    tostring(dctx.mathtext_fontset or ""),
+    tostring(dctx.latex_base_factor),
+    tostring(dctx.latex_default_scale),
+    table.concat(ov_parts, ","),
+  }, "\31")
+
   for idx, cell in ipairs(nb.cells) do
     local start_line = #lines + 1
 
@@ -878,36 +1141,124 @@ function M.render_buffer(bufnr, state, opts, target_win, latex_default_scale)
       if src:sub(-1) == "\n" then
         src = src:sub(1, -2)
       end
-      local md_lines = (src == "") and {} or vim.split(src, "\n", { plain = true })
-      markdown.render(md_lines, {
-        bufnr = bufnr,
-        base_dir = base_dir,
-        width = box_width,
-        max_image_rows = max_img_rows,
-        lines = lines,
-        hl_ops = hl_ops,
-        link_lines = link_lines,
-        link_spans = link_spans,
-        anchors = anchors,
-        cell_w = dctx.cell_w,
-        cell_h = dctx.cell_h,
-        use_driver_headings = dctx.use_driver_headings,
-        use_driver_math = dctx.use_driver_math,
-        use_driver_inline_math = dctx.use_driver_inline_math,
-        use_driver_images = dctx.use_driver_images,
-        heading_fg = dctx.heading_fg,
-        heading_accent = dctx.heading_accent,
-        math_fg = dctx.math_fg,
-        font_family = dctx.font_family,
-        font_bold = dctx.font_bold,
-        font_regular = dctx.font_regular,
-        mathtext_fontset = dctx.mathtext_fontset,
-        latex_base_factor = dctx.latex_base_factor,
-        latex_default_scale = dctx.latex_default_scale,
-        latex_overrides = dctx.latex_overrides,
-        math_counter = math_counter,
-        pending_driver_blocks = dctx.pending_driver_blocks,
-      })
+      local md_key = dctx_sig .. "\0" .. tostring(math_counter.count) .. "\0" .. base_dir .. "\0" .. src
+      local cached_cell = md_cell_cache[md_key]
+      local cache_valid = false
+      if cached_cell then
+        cache_valid = true
+        for _, id in ipairs(cached_cell.img_ids or {}) do
+          if not graphics.is_id_alive(id) then
+            cache_valid = false
+            break
+          end
+        end
+      end
+
+      if cache_valid then
+        local line_offset = #lines
+        for _, ln in ipairs(cached_cell.lines) do
+          table.insert(lines, ln)
+        end
+        for _, op in ipairs(cached_cell.hl_ops) do
+          table.insert(hl_ops, {
+            line = op.line + line_offset,
+            col = op.col,
+            end_col = op.end_col,
+            hl = op.hl,
+            priority = op.priority,
+          })
+        end
+        for rel_ln, url in pairs(cached_cell.link_lines) do
+          link_lines[rel_ln + line_offset] = url
+        end
+        for rel_ln, spans in pairs(cached_cell.link_spans) do
+          link_spans[rel_ln + line_offset] = spans
+        end
+        for anc, rel_ln in pairs(cached_cell.anchors) do
+          anchors[anc] = anchors[anc] or (rel_ln + line_offset)
+        end
+        for _, id in ipairs(cached_cell.img_ids or {}) do
+          graphics.touch_id(bufnr, id)
+        end
+        math_counter.count = math_counter.count + (cached_cell.math_delta or 0)
+      else
+        local md_lines = (src == "") and {} or vim.split(src, "\n", { plain = true })
+        local cell_lines = {}
+        local cell_hl_ops = {}
+        local cell_link_lines = {}
+        local cell_link_spans = {}
+        local cell_anchors = {}
+        local line_offset = #lines
+        local pending_before = #dctx.pending_driver_blocks
+        local math_before = math_counter.count
+
+        local used_ids = graphics.capture_ids(bufnr, function()
+          markdown.render(md_lines, {
+            bufnr = bufnr,
+            base_dir = base_dir,
+            base_line_offset = line_offset,
+            width = box_width,
+            max_image_rows = max_img_rows,
+            lines = cell_lines,
+            hl_ops = cell_hl_ops,
+            link_lines = cell_link_lines,
+            link_spans = cell_link_spans,
+            anchors = cell_anchors,
+            cell_w = dctx.cell_w,
+            cell_h = dctx.cell_h,
+            use_driver_headings = dctx.use_driver_headings,
+            use_driver_math = dctx.use_driver_math,
+            use_driver_inline_math = dctx.use_driver_inline_math,
+            use_driver_images = dctx.use_driver_images,
+            heading_fg = dctx.heading_fg,
+            heading_accent = dctx.heading_accent,
+            math_fg = dctx.math_fg,
+            font_family = dctx.font_family,
+            font_bold = dctx.font_bold,
+            font_regular = dctx.font_regular,
+            mathtext_fontset = dctx.mathtext_fontset,
+            latex_base_factor = dctx.latex_base_factor,
+            latex_default_scale = dctx.latex_default_scale,
+            latex_overrides = dctx.latex_overrides,
+            math_counter = math_counter,
+            pending_driver_blocks = dctx.pending_driver_blocks,
+          })
+        end)
+
+        for _, ln in ipairs(cell_lines) do
+          table.insert(lines, ln)
+        end
+        for _, op in ipairs(cell_hl_ops) do
+          table.insert(hl_ops, {
+            line = op.line + line_offset,
+            col = op.col,
+            end_col = op.end_col,
+            hl = op.hl,
+            priority = op.priority,
+          })
+        end
+        for rel_ln, url in pairs(cell_link_lines) do
+          link_lines[rel_ln + line_offset] = url
+        end
+        for rel_ln, spans in pairs(cell_link_spans) do
+          link_spans[rel_ln + line_offset] = spans
+        end
+        for anc, rel_ln in pairs(cell_anchors) do
+          anchors[anc] = anchors[anc] or (rel_ln + line_offset)
+        end
+
+        if #dctx.pending_driver_blocks == pending_before then
+          put_md_cell_cache(md_key, {
+            lines = cell_lines,
+            hl_ops = cell_hl_ops,
+            link_lines = cell_link_lines,
+            link_spans = cell_link_spans,
+            anchors = cell_anchors,
+            img_ids = used_ids,
+            math_delta = math_counter.count - math_before,
+          })
+        end
+      end
     else
       markdown.render_code_box(
         cell.source or "",
@@ -937,7 +1288,7 @@ function M.render_buffer(bufnr, state, opts, target_win, latex_default_scale)
     lines = { "(empty notebook)" }
   end
 
-  apply_rendered_lines(bufnr, lines, hl_ops)
+  apply_rendered_lines(bufnr, lines, hl_ops, state)
   graphics.end_render(bufnr)
   state.preview_ranges = cell_ranges
   state.widget_lines = widget_lines

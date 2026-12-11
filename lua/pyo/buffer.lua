@@ -19,6 +19,7 @@ local install_toggle_keymap
 local states = {} -- src_buf -> state
 local preview_to_source = {} -- preview_buf -> src_buf
 local last_editing_buf = nil
+local prewarm_timer = nil
 local latex_default_scale = 1.0
 local latex_min_scale = 0.5
 local latex_max_scale = 3.0
@@ -88,6 +89,36 @@ local function preview_visible(state)
     and #vim.fn.win_findbuf(pbuf) > 0
 end
 
+function M.stop_prewarm_timer()
+  if prewarm_timer then
+    pcall(function()
+      prewarm_timer:stop()
+      prewarm_timer:close()
+    end)
+    prewarm_timer = nil
+  end
+end
+
+local function schedule_driver_prewarm()
+  if (M.opts.driver or {}).enabled == false then
+    return
+  end
+  M.stop_prewarm_timer()
+  local uv = vim.uv or vim.loop
+  local timer = uv and uv.new_timer()
+  if timer then
+    prewarm_timer = timer
+    timer:start(80, 0, vim.schedule_wrap(function()
+      if prewarm_timer == timer then
+        M.stop_prewarm_timer()
+      end
+      driver.prewarm()
+    end))
+  else
+    driver.prewarm()
+  end
+end
+
 function M.track_enter(bufnr)
   if not vim.api.nvim_buf_is_valid(bufnr) then
     return
@@ -95,6 +126,11 @@ function M.track_enter(bufnr)
   local src = preview_to_source[bufnr] or bufnr
   if states[src] ~= nil or vim.bo[bufnr].buftype == "" then
     last_editing_buf = src
+  end
+  local st = states[bufnr]
+  if st and st.stubs_dirty and st.kind == "ipynb" then
+    st.stubs_dirty = false
+    render.render_plaintext_stubs(bufnr, st)
   end
 end
 
@@ -441,11 +477,46 @@ function M.sync_from_plaintext(src_buf)
   state.plaintext_ranges = notebook.from_plaintext(state.nb, lines)
 end
 
+local function stop_preview_timer(state)
+  if state and state.preview_timer then
+    pcall(function()
+      state.preview_timer:stop()
+      state.preview_timer:close()
+    end)
+    state.preview_timer = nil
+  end
+end
+
+local function stop_widget_timer(state, comm_id)
+  local entry = state and state.widget_timers and state.widget_timers[comm_id]
+  if entry then
+    pcall(function()
+      if entry.timer then
+        entry.timer:stop()
+        entry.timer:close()
+      end
+    end)
+    state.widget_timers[comm_id] = nil
+  end
+end
+
+local function stop_widget_timers(state)
+  if not state or not state.widget_timers then
+    return
+  end
+  for cid, _ in pairs(state.widget_timers) do
+    stop_widget_timer(state, cid)
+  end
+end
+
+local schedule_preview_render
+
 --- Re-render the dedicated preview buffer for src_buf and dispatch async driver blocks if needed.
 ---@param src_buf integer
 ---@param state table
 ---@param target_win? integer
-local function render_preview(src_buf, state, target_win)
+---@param opts? table { sync_plaintext?: boolean }
+local function render_preview(src_buf, state, target_win, opts)
   if not vim.api.nvim_buf_is_valid(src_buf) then
     return
   end
@@ -453,22 +524,28 @@ local function render_preview(src_buf, state, target_win)
   if not pbuf or not vim.api.nvim_buf_is_valid(pbuf) then
     return
   end
+  opts = opts or {}
 
   local pwin = (target_win and vim.api.nvim_win_is_valid(target_win) and vim.api.nvim_win_get_buf(target_win) == pbuf)
     and target_win
     or narrowest_win_for_buf(pbuf)
 
   local view = nil
-  if pwin ~= -1 then
+  local viewport = nil
+  if pwin ~= -1 and vim.api.nvim_win_is_valid(pwin) then
     view = vim.api.nvim_win_call(pwin, vim.fn.winsaveview)
+    local top_l = (view and view.topline) or 1
+    viewport = {
+      top_line = top_l,
+      bot_line = top_l + vim.api.nvim_win_get_height(pwin),
+    }
   end
 
   state.render_gen = (state.render_gen or 0) + 1
-  local gen = state.render_gen
 
   if state.kind == "markdown" then
     state.raw_lines = vim.api.nvim_buf_get_lines(src_buf, 0, -1, false)
-  else
+  elseif opts.sync_plaintext ~= false then
     M.sync_from_plaintext(src_buf)
   end
 
@@ -487,14 +564,14 @@ local function render_preview(src_buf, state, target_win)
       if not vim.api.nvim_buf_is_valid(src_buf) then
         return
       end
-      if states[src_buf] ~= state or state.render_gen ~= gen or state.preview_buf ~= pbuf then
+      if states[src_buf] ~= state or state.preview_buf ~= pbuf then
         return
       end
       if not preview_visible(state) then
         return
       end
-      render_preview(src_buf, state, nil)
-    end)
+      schedule_preview_render(src_buf, state, { sync_plaintext = false })
+    end, viewport)
   end
 
   if pwin ~= -1 and vim.api.nvim_win_is_valid(pwin) then
@@ -516,6 +593,47 @@ local function render_preview(src_buf, state, target_win)
   end
 end
 
+schedule_preview_render = function(src_buf, state, opts)
+  if not vim.api.nvim_buf_is_valid(src_buf) or states[src_buf] ~= state then
+    return
+  end
+  if opts and opts.sync_plaintext == true then
+    state.pending_sync_plaintext = true
+  end
+  if state.preview_timer then
+    return
+  end
+  local uv = vim.uv or vim.loop
+  local timer = uv and uv.new_timer()
+  if not timer then
+    local sync_pt = state.pending_sync_plaintext == true
+    state.pending_sync_plaintext = false
+    vim.schedule(function()
+      if vim.api.nvim_buf_is_valid(src_buf) and states[src_buf] == state and preview_visible(state) then
+        render_preview(src_buf, state, nil, { sync_plaintext = sync_pt })
+      end
+    end)
+    return
+  end
+  state.preview_timer = timer
+  timer:start(16, 0, vim.schedule_wrap(function()
+    if state.preview_timer == timer then
+      stop_preview_timer(state)
+    else
+      pcall(function()
+        timer:stop()
+        timer:close()
+      end)
+      return
+    end
+    local sync_pt = state.pending_sync_plaintext == true
+    state.pending_sync_plaintext = false
+    if vim.api.nvim_buf_is_valid(src_buf) and states[src_buf] == state and preview_visible(state) then
+      render_preview(src_buf, state, nil, { sync_plaintext = sync_pt })
+    end
+  end))
+end
+
 local function trigger_widget_action(preview_buf, action, vcol, target_line)
   local src_buf = preview_to_source[preview_buf]
   local state = src_buf and states[src_buf]
@@ -531,10 +649,41 @@ local function trigger_widget_action(preview_buf, action, vcol, target_line)
   if not method then
     return true
   end
-  render_preview(src_buf, state, nil)
+  if not render.patch_widget_lines(state.preview_buf, state, winfo.comm_id) then
+    render_preview(src_buf, state, nil, { sync_plaintext = false })
+  end
   if method == "update" then
-    server.send_comm_update(state.filepath, winfo.comm_id, payload)
+    local is_key_slider = (winfo.kind == "slider")
+      and (action == "inc" or action == "dec" or action == "inc_big" or action == "dec_big")
+    if is_key_slider then
+      state.widget_timers = state.widget_timers or {}
+      local slot = state.widget_timers[winfo.comm_id]
+      if slot then
+        slot.payload = payload
+      else
+        local uv = vim.uv or vim.loop
+        local timer = uv and uv.new_timer()
+        if not timer then
+          server.send_comm_update(state.filepath, winfo.comm_id, payload)
+        else
+          slot = { timer = timer, payload = payload }
+          state.widget_timers[winfo.comm_id] = slot
+          timer:start(30, 0, vim.schedule_wrap(function()
+            local cur_slot = state.widget_timers and state.widget_timers[winfo.comm_id]
+            local final_payload = cur_slot and cur_slot.payload or payload
+            stop_widget_timer(state, winfo.comm_id)
+            if states[src_buf] == state then
+              server.send_comm_update(state.filepath, winfo.comm_id, final_payload)
+            end
+          end))
+        end
+      end
+    else
+      stop_widget_timer(state, winfo.comm_id)
+      server.send_comm_update(state.filepath, winfo.comm_id, payload)
+    end
   elseif method == "custom" then
+    stop_widget_timer(state, winfo.comm_id)
     server.send_comm_custom(state.filepath, winfo.comm_id, payload)
   end
   return true
@@ -765,7 +914,7 @@ local function attach_sync_autocmds(src_buf, state)
       render.render_plaintext_stubs(src_buf, state)
     end
     if preview_visible(state) then
-      render_preview(src_buf, state, nil)
+      render_preview(src_buf, state, nil, { sync_plaintext = state.kind ~= "ipynb" })
     end
   end
 
@@ -842,6 +991,7 @@ function M.attach_markdown(bufnr, filepath)
   last_editing_buf = bufnr
   install_toggle_keymap(bufnr)
   attach_sync_autocmds(bufnr, states[bufnr])
+  schedule_driver_prewarm()
 end
 
 local function lock_failed_read_buf(bufnr)
@@ -974,6 +1124,7 @@ function M.on_buf_read(bufnr, filepath)
       silent = server.running,
     }))
   end
+  schedule_driver_prewarm()
 end
 
 function M.on_buf_rename(bufnr, new_path)
@@ -1207,6 +1358,10 @@ function M.toggle_view(bufnr)
       state.graphics_cleared = true
       graphics.clear_buffer(cur)
     end
+    if state.stubs_dirty and state.kind == "ipynb" then
+      state.stubs_dirty = false
+      render.render_plaintext_stubs(src_buf, state)
+    end
 
     if state.kind == "ipynb" and target_cell_idx and state.plaintext_ranges[target_cell_idx] then
       local r = state.plaintext_ranges[target_cell_idx]
@@ -1369,7 +1524,8 @@ end
 
 --- Clear cached rendered headings/math and re-render visible previews on theme change.
 function M.on_colorscheme()
-  driver.clear_cache()
+  render.clear_render_caches()
+  driver.clear_cache(false)
   rerender_visible_previews()
 end
 
@@ -1379,6 +1535,8 @@ function M.on_buf_unload(bufnr)
     return
   end
   stop_sync_timer(state)
+  stop_preview_timer(state)
+  stop_widget_timers(state)
   if state.kind == "ipynb" then
     lsp_bridge.detach(bufnr)
   end
@@ -1499,9 +1657,16 @@ function M.on_server_event(ev)
     local model = widgets.handle_comm_msg(ev.notebook, ev.comm_id, ev.method, ev.state, ev.content)
     if model then
       for _, entry in ipairs(find_buffers_for_notebook(ev.notebook)) do
-        render.render_plaintext_stubs(entry.bufnr, entry.state)
+        if vim.fn.bufwinid(entry.bufnr) ~= -1 then
+          entry.state.stubs_dirty = false
+          render.render_plaintext_stubs(entry.bufnr, entry.state)
+        else
+          entry.state.stubs_dirty = true
+        end
         if preview_visible(entry.state) then
-          render_preview(entry.bufnr, entry.state, nil)
+          if model.model_name == "OutputModel" or not render.patch_widget_lines(entry.state.preview_buf, entry.state, ev.comm_id) then
+            schedule_preview_render(entry.bufnr, entry.state, { sync_plaintext = false })
+          end
         end
       end
     end
@@ -1569,9 +1734,14 @@ function M.on_server_event(ev)
       end
 
       if updated then
-        render.render_plaintext_stubs(src_buf, st)
+        if vim.fn.bufwinid(src_buf) ~= -1 then
+          st.stubs_dirty = false
+          render.render_plaintext_stubs(src_buf, st)
+        else
+          st.stubs_dirty = true
+        end
         if preview_visible(st) then
-          render_preview(src_buf, st, nil)
+          schedule_preview_render(src_buf, st, { sync_plaintext = false })
         end
       end
     end

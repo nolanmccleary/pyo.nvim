@@ -182,6 +182,125 @@ function M.summarize(notebook_path, comm_id, seen)
   return mn:gsub("Model$", "")
 end
 
+--- Format a single-line interactive widget without appending to any buffer ctx.
+--- Returns (full_line, rel_hl_ops, widget_info) or nil for container/multi-line widgets.
+---@param notebook_path string
+---@param comm_id string
+---@param max_width? integer
+---@return string|nil, table[]|nil, table|nil
+function M.format_widget_line(notebook_path, comm_id, max_width)
+  local model = M.get_model(notebook_path, comm_id)
+  if not model then
+    return nil, nil, nil
+  end
+  local mn = model.model_name
+  local st = model.state or {}
+
+  if mn == "IntSliderModel" or mn == "FloatSliderModel" then
+    local is_float = (mn == "FloatSliderModel")
+    local min_v = finite_num(st.min, 0)
+    local max_v = finite_num(st.max, 100)
+    if max_v <= min_v then
+      max_v = min_v + 1
+    end
+    local raw_step = finite_num(st.step, nil)
+    local step = (raw_step and raw_step > 0)
+      and raw_step
+      or (is_float and 0.1 or 1)
+    local val = finite_num(st.value, min_v)
+    local raw_desc = (type(st.description) == "string") and one_line(st.description) or ""
+    local desc = (raw_desc ~= "") and raw_desc or "value"
+
+    local track_cells = math.max(16, math.min(28, (max_width or 72) - vim.fn.strdisplaywidth(desc) - 20))
+    local ratio = math.max(0, math.min(1, (val - min_v) / (max_v - min_v)))
+    local thumb_pos = math.floor(ratio * (track_cells - 1) + 0.5)
+
+    local prefix = "  " .. desc .. "  ["
+    local fill_str = string.rep("━", thumb_pos)
+    local thumb_str = "●"
+    local rest_str = string.rep("─", track_cells - 1 - thumb_pos)
+    local val_str = format_num(val, is_float)
+    local suffix = "]  " .. val_str .. "  (h/l, -/+, click)"
+    local full_line = prefix .. fill_str .. thumb_str .. rest_str .. suffix
+
+    local b_prefix = #prefix
+    local b_fill_end = b_prefix + #fill_str
+    local b_thumb_end = b_fill_end + #thumb_str
+    local b_track_end = b_thumb_end + #rest_str
+    local b_val_start = b_track_end + 3
+    local b_val_end = b_val_start + #val_str
+
+    local hl_ops = {
+      { col = 2, end_col = 2 + #desc, hl = "PyoWidgetLabel" },
+    }
+    if b_fill_end > b_prefix then
+      table.insert(hl_ops, { col = b_prefix, end_col = b_fill_end, hl = "PyoWidgetFill" })
+    end
+    table.insert(hl_ops, { col = b_fill_end, end_col = b_thumb_end, hl = "PyoWidgetThumb" })
+    if b_track_end > b_thumb_end then
+      table.insert(hl_ops, { col = b_thumb_end, end_col = b_track_end, hl = "PyoWidgetTrack" })
+    end
+    table.insert(hl_ops, { col = b_val_start, end_col = b_val_end, hl = "PyoWidgetValue" })
+    table.insert(hl_ops, { col = b_val_end, end_col = #full_line, hl = "PyoStub" })
+
+    local v_track_start = vim.fn.strdisplaywidth(prefix) + 1
+    local v_track_end = v_track_start + track_cells - 1
+    local winfo = {
+      comm_id = comm_id,
+      kind = "slider",
+      min = min_v,
+      max = max_v,
+      step = step,
+      is_float = is_float,
+      track_start_vcol = v_track_start,
+      track_end_vcol = v_track_end,
+    }
+    return full_line, hl_ops, winfo
+  elseif mn == "CheckboxModel" then
+    local checked = (st.value == true)
+    local raw_desc = (type(st.description) == "string") and one_line(st.description) or ""
+    local desc = (raw_desc ~= "") and raw_desc or "checkbox"
+    local box = checked and "[x]" or "[ ]"
+    local full_line = string.format("  %s %s  (<CR>/<Space> toggle)", box, desc)
+    local hl_ops = {
+      { col = 2, end_col = 5, hl = checked and "PyoWidgetThumb" or "PyoWidgetTrack" },
+      { col = 6, end_col = 6 + #desc, hl = "PyoWidgetLabel" },
+      { col = 6 + #desc, end_col = #full_line, hl = "PyoStub" },
+    }
+    return full_line, hl_ops, { comm_id = comm_id, kind = "checkbox" }
+  elseif mn == "DropdownModel" or mn == "ToggleButtonsModel" then
+    local labels = type(st._options_labels) == "table" and st._options_labels or {}
+    local idx0 = tonumber(st.index) or 0
+    local cur_label = one_line(tostring(labels[idx0 + 1] or ""))
+    local raw_desc = (type(st.description) == "string") and one_line(st.description) or ""
+    local desc = (raw_desc ~= "") and (raw_desc .. "  ") or ""
+    local full_line = string.format("  %s◂ %s ▸  (h/l cycle)", desc, cur_label)
+    local b_val = 2 + #desc
+    local val_end = b_val + #"◂ " + #cur_label + #" ▸"
+    local hl_ops = {
+      { col = 2, end_col = b_val, hl = "PyoWidgetLabel" },
+      { col = b_val, end_col = val_end, hl = "PyoWidgetValue" },
+      { col = val_end, end_col = #full_line, hl = "PyoStub" },
+    }
+    return full_line, hl_ops, {
+      comm_id = comm_id,
+      kind = "choice",
+      count = #labels,
+    }
+  elseif mn == "ButtonModel" then
+    local raw_desc = (type(st.description) == "string") and one_line(st.description) or ""
+    local desc = (raw_desc ~= "") and raw_desc or "Button"
+    local full_line = string.format("  [ %s ]  (<CR>/<Space> click)", desc)
+    local hl_ops = {
+      { col = 2, end_col = 6 + #desc, hl = "PyoWidgetValue" },
+      { col = 6 + #desc, end_col = #full_line, hl = "PyoStub" },
+    }
+    return full_line, hl_ops, { comm_id = comm_id, kind = "button" }
+  end
+
+  return nil, nil, nil
+end
+
 --- Render a widget (and its children) into rendered-buffer lines.
 ---@param notebook_path string
 ---@param comm_id string
@@ -226,116 +345,14 @@ function M.render_widget(notebook_path, comm_id, ctx, seen)
     return
   end
 
-  if mn == "IntSliderModel" or mn == "FloatSliderModel" then
-    local is_float = (mn == "FloatSliderModel")
-    local min_v = finite_num(st.min, 0)
-    local max_v = finite_num(st.max, 100)
-    if max_v <= min_v then
-      max_v = min_v + 1
+  local full_line, line_hl_ops, winfo = M.format_widget_line(notebook_path, comm_id, ctx.max_width)
+  if full_line then
+    local line_idx = #ctx.lines + 1
+    table.insert(ctx.lines, full_line)
+    for _, op in ipairs(line_hl_ops or {}) do
+      table.insert(ctx.hl_ops, { line = line_idx - 1, col = op.col, end_col = op.end_col, hl = op.hl })
     end
-    local raw_step = finite_num(st.step, nil)
-    local step = (raw_step and raw_step > 0)
-      and raw_step
-      or (is_float and 0.1 or 1)
-    local val = finite_num(st.value, min_v)
-    local raw_desc = (type(st.description) == "string") and one_line(st.description) or ""
-    local desc = (raw_desc ~= "") and raw_desc or "value"
-
-    local track_cells = math.max(16, math.min(28, (ctx.max_width or 72) - vim.fn.strdisplaywidth(desc) - 20))
-    local ratio = math.max(0, math.min(1, (val - min_v) / (max_v - min_v)))
-    local thumb_pos = math.floor(ratio * (track_cells - 1) + 0.5)
-
-    local prefix = "  " .. desc .. "  ["
-    local fill_str = string.rep("━", thumb_pos)
-    local thumb_str = "●"
-    local rest_str = string.rep("─", track_cells - 1 - thumb_pos)
-    local suffix = "]  " .. format_num(val, is_float) .. "  (h/l, -/+, click)"
-    local full_line = prefix .. fill_str .. thumb_str .. rest_str .. suffix
-
-    local line_idx = #ctx.lines + 1
-    table.insert(ctx.lines, full_line)
-
-    local b_prefix = #prefix
-    local b_fill_end = b_prefix + #fill_str
-    local b_thumb_end = b_fill_end + #thumb_str
-    local b_track_end = b_thumb_end + #rest_str
-    local b_val_start = b_track_end + 3
-    local b_val_end = b_val_start + #format_num(val, is_float)
-
-    table.insert(ctx.hl_ops, { line = line_idx - 1, col = 2, end_col = 2 + #desc, hl = "PyoWidgetLabel" })
-    if b_fill_end > b_prefix then
-      table.insert(ctx.hl_ops, { line = line_idx - 1, col = b_prefix, end_col = b_fill_end, hl = "PyoWidgetFill" })
-    end
-    table.insert(ctx.hl_ops, { line = line_idx - 1, col = b_fill_end, end_col = b_thumb_end, hl = "PyoWidgetThumb" })
-    if b_track_end > b_thumb_end then
-      table.insert(ctx.hl_ops, { line = line_idx - 1, col = b_thumb_end, end_col = b_track_end, hl = "PyoWidgetTrack" })
-    end
-    table.insert(ctx.hl_ops, { line = line_idx - 1, col = b_val_start, end_col = b_val_end, hl = "PyoWidgetValue" })
-    table.insert(ctx.hl_ops, { line = line_idx - 1, col = b_val_end, end_col = #full_line, hl = "PyoStub" })
-
-    local v_track_start = vim.fn.strdisplaywidth(prefix) + 1
-    local v_track_end = v_track_start + track_cells - 1
-    ctx.widget_lines[line_idx] = {
-      comm_id = comm_id,
-      kind = "slider",
-      min = min_v,
-      max = max_v,
-      step = step,
-      is_float = is_float,
-      track_start_vcol = v_track_start,
-      track_end_vcol = v_track_end,
-    }
-    seen[comm_id] = nil
-    return
-  end
-
-  if mn == "CheckboxModel" then
-    local checked = (st.value == true)
-    local raw_desc = (type(st.description) == "string") and one_line(st.description) or ""
-    local desc = (raw_desc ~= "") and raw_desc or "checkbox"
-    local box = checked and "[x]" or "[ ]"
-    local full_line = string.format("  %s %s  (<CR>/<Space> toggle)", box, desc)
-    local line_idx = #ctx.lines + 1
-    table.insert(ctx.lines, full_line)
-    table.insert(ctx.hl_ops, { line = line_idx - 1, col = 2, end_col = 5, hl = checked and "PyoWidgetThumb" or "PyoWidgetTrack" })
-    table.insert(ctx.hl_ops, { line = line_idx - 1, col = 6, end_col = 6 + #desc, hl = "PyoWidgetLabel" })
-    table.insert(ctx.hl_ops, { line = line_idx - 1, col = 6 + #desc, end_col = #full_line, hl = "PyoStub" })
-    ctx.widget_lines[line_idx] = { comm_id = comm_id, kind = "checkbox" }
-    seen[comm_id] = nil
-    return
-  end
-
-  if mn == "DropdownModel" or mn == "ToggleButtonsModel" then
-    local labels = type(st._options_labels) == "table" and st._options_labels or {}
-    local idx0 = tonumber(st.index) or 0
-    local cur_label = one_line(tostring(labels[idx0 + 1] or ""))
-    local raw_desc = (type(st.description) == "string") and one_line(st.description) or ""
-    local desc = (raw_desc ~= "") and (raw_desc .. "  ") or ""
-    local full_line = string.format("  %s◂ %s ▸  (h/l cycle)", desc, cur_label)
-    local line_idx = #ctx.lines + 1
-    table.insert(ctx.lines, full_line)
-    local b_val = 2 + #desc
-    table.insert(ctx.hl_ops, { line = line_idx - 1, col = 2, end_col = b_val, hl = "PyoWidgetLabel" })
-    table.insert(ctx.hl_ops, { line = line_idx - 1, col = b_val, end_col = b_val + #"◂ " + #cur_label + #" ▸", hl = "PyoWidgetValue" })
-    table.insert(ctx.hl_ops, { line = line_idx - 1, col = b_val + #"◂ " + #cur_label + #" ▸", end_col = #full_line, hl = "PyoStub" })
-    ctx.widget_lines[line_idx] = {
-      comm_id = comm_id,
-      kind = "choice",
-      count = #labels,
-    }
-    seen[comm_id] = nil
-    return
-  end
-
-  if mn == "ButtonModel" then
-    local raw_desc = (type(st.description) == "string") and one_line(st.description) or ""
-    local desc = (raw_desc ~= "") and raw_desc or "Button"
-    local full_line = string.format("  [ %s ]  (<CR>/<Space> click)", desc)
-    local line_idx = #ctx.lines + 1
-    table.insert(ctx.lines, full_line)
-    table.insert(ctx.hl_ops, { line = line_idx - 1, col = 2, end_col = 6 + #desc, hl = "PyoWidgetValue" })
-    table.insert(ctx.hl_ops, { line = line_idx - 1, col = 6 + #desc, end_col = #full_line, hl = "PyoStub" })
-    ctx.widget_lines[line_idx] = { comm_id = comm_id, kind = "button" }
+    ctx.widget_lines[line_idx] = winfo
     seen[comm_id] = nil
     return
   end

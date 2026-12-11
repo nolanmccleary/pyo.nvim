@@ -726,7 +726,7 @@ function M.parse_inline(text, ref_defs, depth, inline_ctx)
           spec.key = driver.make_key(spec, inline_ctx.cell_w, inline_ctx.cell_h)
           local cached = driver.get_cached(spec.key)
           if cached and cached.ok and cached.png_b64 then
-            local img = graphics.transmit_png_exact(inline_ctx.bufnr, cached.png_b64, cached.cols, cached.rows)
+            local img = graphics.transmit_png_exact(inline_ctx.bufnr, cached.png_b64, cached.cols, cached.rows, spec.key)
             if img.supported then
               local plines = graphics.placeholder_lines(img)
               local pl = plines[1] or ""
@@ -740,6 +740,7 @@ function M.parse_inline(text, ref_defs, depth, inline_ctx)
               end
             end
           elseif cached == nil and inline_ctx.pending_driver_blocks then
+            spec.line = (inline_ctx.base_line_offset or 0) + (inline_ctx.lines and #inline_ctx.lines or 0) + 1
             table.insert(inline_ctx.pending_driver_blocks, spec)
           end
         end
@@ -1197,6 +1198,26 @@ local function wrap_styled(parsed, width, first_prefix, cont_prefix, prefix_hl, 
   end
 end
 
+local code_box_cache = {}
+local code_box_cache_order = {}
+local MAX_CODE_BOX_CACHE = 256
+
+function M.clear_caches()
+  code_box_cache = {}
+  code_box_cache_order = {}
+end
+
+local function put_code_box_cache(key, val)
+  if code_box_cache[key] == nil then
+    table.insert(code_box_cache_order, key)
+  end
+  code_box_cache[key] = val
+  while #code_box_cache_order > MAX_CODE_BOX_CACHE do
+    local oldest = table.remove(code_box_cache_order, 1)
+    code_box_cache[oldest] = nil
+  end
+end
+
 --- Render a responsive boxed code block with wrapped lines & Treesitter highlighting.
 function M.render_code_box(code_src, lang, header_left, header_right, status_hl, width, ctx)
   width = math.max(24, width or 80)
@@ -1237,111 +1258,136 @@ function M.render_code_box(code_src, lang, header_left, header_right, status_hl,
   if src:sub(-1) == "\n" then
     src = src:sub(1, -2)
   end
-  local code_lines = (src == "") and { "" } or vim.split(src, "\n", { plain = true })
 
-  -- Collect Treesitter highlight spans per source row (0-indexed)
-  local per_row_hls = {}
   local raw_lang = (lang or ""):match("^(%S+)") or ""
   local ts_lang = (raw_lang ~= "" and raw_lang ~= "text")
     and ((vim.treesitter.language.get_lang and vim.treesitter.language.get_lang(raw_lang)) or raw_lang)
     or ""
-  if src ~= "" and ts_lang:match("^[A-Za-z0-9_+%-]+$") ~= nil then
-    local ok_p, parser = pcall(vim.treesitter.get_string_parser, src, ts_lang)
-    local ok_q, query = pcall(vim.treesitter.query.get, ts_lang, "highlights")
-    if ok_p and parser and ok_q and query then
-      local ok_parse, trees = pcall(parser.parse, parser)
-      if ok_parse and trees and trees[1] then
-        local root = trees[1]:root()
-        pcall(function()
-          for id, node in query:iter_captures(root, src, 0, -1) do
-            local hl_group = "@" .. query.captures[id] .. "." .. ts_lang
-            local sr, sc, er, ec = node:range()
-            for row = sr, er do
-              local cl = code_lines[row + 1] or ""
-              local s_col = (row == sr) and sc or 0
-              local e_col = (row == er) and ec or #cl
-              if e_col > s_col then
-                per_row_hls[row] = per_row_hls[row] or {}
-                table.insert(per_row_hls[row], { col = s_col, end_col = e_col, hl = hl_group })
+
+  local body_key = ts_lang .. "\0" .. tostring(width) .. "\0" .. src
+  local cached = code_box_cache[body_key]
+  if not cached then
+    local code_lines = (src == "") and { "" } or vim.split(src, "\n", { plain = true })
+
+    -- Collect Treesitter highlight spans per source row (0-indexed)
+    local per_row_hls = {}
+    if src ~= "" and ts_lang:match("^[A-Za-z0-9_+%-]+$") ~= nil then
+      local ok_p, parser = pcall(vim.treesitter.get_string_parser, src, ts_lang)
+      local ok_q, query = pcall(vim.treesitter.query.get, ts_lang, "highlights")
+      if ok_p and parser and ok_q and query then
+        local ok_parse, trees = pcall(parser.parse, parser)
+        if ok_parse and trees and trees[1] then
+          local root = trees[1]:root()
+          pcall(function()
+            for id, node in query:iter_captures(root, src, 0, -1) do
+              local hl_group = "@" .. query.captures[id] .. "." .. ts_lang
+              local sr, sc, er, ec = node:range()
+              for row = sr, er do
+                local cl = code_lines[row + 1] or ""
+                local s_col = (row == sr) and sc or 0
+                local e_col = (row == er) and ec or #cl
+                if e_col > s_col then
+                  per_row_hls[row] = per_row_hls[row] or {}
+                  table.insert(per_row_hls[row], { col = s_col, end_col = e_col, hl = hl_group })
+                end
               end
             end
-          end
-        end)
+          end)
+        end
       end
     end
+
+    local body_lines = {}
+    local rel_hl_ops = {}
+    local first_pref = "│ "
+    local cont_pref = "│ ↪ "
+    local max_w1 = math.max(8, width - strw(first_pref))
+    local max_w2 = math.max(8, width - strw(cont_pref))
+
+    for row1, cl in ipairs(code_lines) do
+      local row0 = row1 - 1
+      local chars = utf8_chars(cl)
+      if #chars == 0 then
+        local rel_l = #body_lines
+        table.insert(body_lines, first_pref)
+        table.insert(rel_hl_ops, { line = rel_l, col = 0, end_col = #first_pref, hl = "PyoBoxBorder", priority = 200 })
+      else
+        local idx = 1
+        local first_seg = true
+        while idx <= #chars do
+          local pref = first_seg and first_pref or cont_pref
+          local max_w = first_seg and max_w1 or max_w2
+          local seg_bs = chars[idx].bs
+          local w = 0
+          local end_idx = idx - 1
+          local last_space_idx = nil
+
+          local scan = idx
+          while scan <= #chars do
+            local c = chars[scan]
+            if w + c.w > max_w then
+              break
+            end
+            w = w + c.w
+            end_idx = scan
+            if c.ch == " " or c.ch == "\t" then
+              last_space_idx = scan
+            end
+            scan = scan + 1
+          end
+
+          if scan <= #chars and last_space_idx and last_space_idx > idx then
+            end_idx = last_space_idx
+          elseif end_idx < idx then
+            end_idx = idx
+          end
+
+          local seg_be = chars[end_idx].be
+          local slice = cl:sub(seg_bs + 1, seg_be)
+          local rel_l = #body_lines
+          table.insert(body_lines, pref .. slice)
+          table.insert(rel_hl_ops, { line = rel_l, col = 0, end_col = #"│ ", hl = "PyoBoxBorder", priority = 200 })
+          if not first_seg then
+            table.insert(rel_hl_ops, { line = rel_l, col = #"│ ", end_col = #pref, hl = "PyoWrapMarker", priority = 200 })
+          end
+
+          local pbytes = #pref
+          for _, cap in ipairs(per_row_hls[row0] or {}) do
+            local ov_s = math.max(seg_bs, cap.col)
+            local ov_e = math.min(seg_be, cap.end_col)
+            if ov_e > ov_s then
+              table.insert(rel_hl_ops, {
+                line = rel_l,
+                col = pbytes + (ov_s - seg_bs),
+                end_col = pbytes + (ov_e - seg_bs),
+                hl = cap.hl,
+                priority = 200,
+              })
+            end
+          end
+
+          idx = end_idx + 1
+          first_seg = false
+        end
+      end
+    end
+
+    cached = { lines = body_lines, hl_ops = rel_hl_ops }
+    put_code_box_cache(body_key, cached)
   end
 
-  local first_pref = "│ "
-  local cont_pref = "│ ↪ "
-  local max_w1 = math.max(8, width - strw(first_pref))
-  local max_w2 = math.max(8, width - strw(cont_pref))
-
-  for row1, cl in ipairs(code_lines) do
-    local row0 = row1 - 1
-    local chars = utf8_chars(cl)
-    if #chars == 0 then
-      local lidx = #ctx.lines + 1
-      table.insert(ctx.lines, first_pref)
-      table.insert(ctx.hl_ops, { line = lidx - 1, col = 0, end_col = #first_pref, hl = "PyoBoxBorder", priority = 200 })
-    else
-      local idx = 1
-      local first_seg = true
-      while idx <= #chars do
-        local pref = first_seg and first_pref or cont_pref
-        local max_w = first_seg and max_w1 or max_w2
-        local seg_bs = chars[idx].bs
-        local w = 0
-        local end_idx = idx - 1
-        local last_space_idx = nil
-
-        local scan = idx
-        while scan <= #chars do
-          local c = chars[scan]
-          if w + c.w > max_w then
-            break
-          end
-          w = w + c.w
-          end_idx = scan
-          if c.ch == " " or c.ch == "\t" then
-            last_space_idx = scan
-          end
-          scan = scan + 1
-        end
-
-        if scan <= #chars and last_space_idx and last_space_idx > idx then
-          end_idx = last_space_idx
-        elseif end_idx < idx then
-          end_idx = idx
-        end
-
-        local seg_be = chars[end_idx].be
-        local slice = cl:sub(seg_bs + 1, seg_be)
-        local lidx = #ctx.lines + 1
-        table.insert(ctx.lines, pref .. slice)
-        table.insert(ctx.hl_ops, { line = lidx - 1, col = 0, end_col = #"│ ", hl = "PyoBoxBorder", priority = 200 })
-        if not first_seg then
-          table.insert(ctx.hl_ops, { line = lidx - 1, col = #"│ ", end_col = #pref, hl = "PyoWrapMarker", priority = 200 })
-        end
-
-        local pbytes = #pref
-        for _, cap in ipairs(per_row_hls[row0] or {}) do
-          local ov_s = math.max(seg_bs, cap.col)
-          local ov_e = math.min(seg_be, cap.end_col)
-          if ov_e > ov_s then
-            table.insert(ctx.hl_ops, {
-              line = lidx - 1,
-              col = pbytes + (ov_s - seg_bs),
-              end_col = pbytes + (ov_e - seg_bs),
-              hl = cap.hl,
-              priority = 200,
-            })
-          end
-        end
-
-        idx = end_idx + 1
-        first_seg = false
-      end
-    end
+  local base_line0 = #ctx.lines
+  for _, bl in ipairs(cached.lines) do
+    table.insert(ctx.lines, bl)
+  end
+  for _, op in ipairs(cached.hl_ops) do
+    table.insert(ctx.hl_ops, {
+      line = base_line0 + op.line,
+      col = op.col,
+      end_col = op.end_col,
+      hl = op.hl,
+      priority = op.priority,
+    })
   end
 
   local bot = "╰" .. string.rep("─", math.max(2, width - 2)) .. "╯"
@@ -1634,7 +1680,7 @@ local function render_image_block(alt, src, width, ctx)
       spec.key = driver.make_key(spec, ctx.cell_w, ctx.cell_h)
       local cached = driver.get_cached(spec.key)
       if cached and cached.ok and cached.png_b64 then
-        local img = graphics.transmit_png_exact(ctx.bufnr, cached.png_b64, cached.cols, cached.rows)
+        local img = graphics.transmit_png_exact(ctx.bufnr, cached.png_b64, cached.cols, cached.rows, spec.key)
         if img.supported then
           for _, pl in ipairs(graphics.placeholder_lines(img)) do
             local lidx = #ctx.lines + 1
@@ -1645,6 +1691,7 @@ local function render_image_block(alt, src, width, ctx)
           return
         end
       elseif cached == nil and ctx.pending_driver_blocks then
+        spec.line = (ctx.base_line_offset or 0) + #ctx.lines + 1
         table.insert(ctx.pending_driver_blocks, spec)
       end
     end
@@ -1707,7 +1754,7 @@ local function render_math_block(tex_body, width, ctx)
     spec.key = driver.make_key(spec, ctx.cell_w, ctx.cell_h)
     local cached = driver.get_cached(spec.key)
     if cached and cached.ok and cached.png_b64 then
-      local img = graphics.transmit_png_exact(ctx.bufnr, cached.png_b64, cached.cols, cached.rows)
+      local img = graphics.transmit_png_exact(ctx.bufnr, cached.png_b64, cached.cols, cached.rows, spec.key)
       if img.supported then
         for r_idx, pl in ipairs(graphics.placeholder_lines(img)) do
           local lidx = #ctx.lines + 1
@@ -1722,6 +1769,7 @@ local function render_math_block(tex_body, width, ctx)
         return
       end
     elseif cached == nil and ctx.pending_driver_blocks then
+      spec.line = (ctx.base_line_offset or 0) + #ctx.lines + 1
       table.insert(ctx.pending_driver_blocks, spec)
     end
   end
@@ -2272,7 +2320,7 @@ function M.render(raw_lines, ctx)
         spec.key = driver.make_key(spec, ctx.cell_w, ctx.cell_h)
         local cached = driver.get_cached(spec.key)
         if cached and cached.ok and cached.png_b64 then
-          local img = graphics.transmit_png_exact(ctx.bufnr, cached.png_b64, cached.cols, cached.rows)
+          local img = graphics.transmit_png_exact(ctx.bufnr, cached.png_b64, cached.cols, cached.rows, spec.key)
           if img.supported then
             for _, pl in ipairs(graphics.placeholder_lines(img)) do
               local lidx = #ctx.lines + 1
@@ -2290,6 +2338,7 @@ function M.render(raw_lines, ctx)
             rendered_img = true
           end
         elseif cached == nil and ctx.pending_driver_blocks then
+          spec.line = (ctx.base_line_offset or 0) + #ctx.lines + 1
           table.insert(ctx.pending_driver_blocks, spec)
         end
       end

@@ -37,6 +37,10 @@ except Exception:
 
 _MATPLOTLIB_CHECKED = False
 _MATPLOTLIB_MODS: tuple[t.Any, t.Any, t.Any] | None = None
+_MATHTEXT_CHECKED = False
+_MATHTEXT_MODS: tuple[t.Any, t.Any, t.Any, t.Any] | None = None
+_MPL_LOCK = threading.Lock()
+_FONT_PROP_CACHE: dict[float, t.Any] = {}
 
 _STDOUT_LOCK = threading.Lock()
 _SHUTTING_DOWN = threading.Event()
@@ -121,18 +125,105 @@ def _lazy_matplotlib() -> tuple[t.Any, t.Any, t.Any] | None:
     global _MATPLOTLIB_CHECKED, _MATPLOTLIB_MODS
     if _MATPLOTLIB_CHECKED:
         return _MATPLOTLIB_MODS
-    _MATPLOTLIB_CHECKED = True
-    try:
-        import matplotlib
+    with _MPL_LOCK:
+        if _MATPLOTLIB_CHECKED:
+            return _MATPLOTLIB_MODS
+        _MATPLOTLIB_CHECKED = True
+        try:
+            import matplotlib
 
-        matplotlib.use("Agg")
-        from matplotlib.backends.backend_agg import FigureCanvasAgg
-        from matplotlib.figure import Figure
+            matplotlib.use("Agg")
+            from matplotlib.backends.backend_agg import FigureCanvasAgg
+            from matplotlib.figure import Figure
 
-        _MATPLOTLIB_MODS = (matplotlib, Figure, FigureCanvasAgg)
-    except Exception:
-        _MATPLOTLIB_MODS = None
+            _MATPLOTLIB_MODS = (matplotlib, Figure, FigureCanvasAgg)
+        except Exception:
+            _MATPLOTLIB_MODS = None
     return _MATPLOTLIB_MODS
+
+
+def _lazy_mathtext() -> tuple[t.Any, t.Any, t.Any, t.Any] | None:
+    """Lazy-init reusable MathTextParser('agg'), FontProperties, and optional numpy."""
+    global _MATHTEXT_CHECKED, _MATHTEXT_MODS
+    if _MATHTEXT_CHECKED:
+        return _MATHTEXT_MODS
+    mods = _lazy_matplotlib()
+    if mods is None:
+        _MATHTEXT_CHECKED = True
+        _MATHTEXT_MODS = None
+        return None
+    matplotlib = mods[0]
+    with _MPL_LOCK:
+        if _MATHTEXT_CHECKED:
+            return _MATHTEXT_MODS
+        _MATHTEXT_CHECKED = True
+        try:
+            from matplotlib.font_manager import FontProperties
+            from matplotlib.mathtext import MathTextParser
+
+            try:
+                import numpy as np
+            except Exception:
+                np = None  # type: ignore[assignment]
+
+            _MATHTEXT_MODS = (matplotlib, MathTextParser("agg"), FontProperties, np)
+        except Exception:
+            _MATHTEXT_MODS = None
+    return _MATHTEXT_MODS
+
+
+def _render_mathtext_atom(
+    expr_s: str,
+    dpi: float,
+    fontsize: float,
+    fg_rgb: tuple[int, int, int],
+) -> t.Any:
+    """Rasterize a single TeX expression directly to a tight RGBA Image without Figure overhead."""
+    mt_mods = _lazy_mathtext()
+    if mt_mods is None:
+        return None
+    _, parser, FontProperties, np = mt_mods
+    fsize = round(float(fontsize), 2)
+    prop = _FONT_PROP_CACHE.get(fsize)
+    if prop is None:
+        prop = FontProperties(size=fsize)
+        _FONT_PROP_CACHE[fsize] = prop
+
+    parsed = parser.parse(f"${expr_s}$", dpi=dpi, prop=prop)
+    raw_img = parsed.image if hasattr(parsed, "image") else parsed[0]
+
+    if np is not None:
+        arr = np.asarray(raw_img, dtype=np.uint8)
+        if arr.size == 0:
+            return None
+        rows = np.any(arr, axis=1)
+        if not rows.any():
+            return None
+        cols = np.any(arr, axis=0)
+        r0 = int(np.argmax(rows))
+        r1 = int(len(rows) - 1 - np.argmax(rows[::-1]))
+        c0 = int(np.argmax(cols))
+        c1 = int(len(cols) - 1 - np.argmax(cols[::-1]))
+        alpha = arr[r0 : r1 + 1, c0 : c1 + 1]
+        rgba = np.empty((alpha.shape[0], alpha.shape[1], 4), dtype=np.uint8)
+        rgba[..., 0] = fg_rgb[0]
+        rgba[..., 1] = fg_rgb[1]
+        rgba[..., 2] = fg_rgb[2]
+        rgba[..., 3] = alpha
+        return Image.fromarray(rgba, mode="RGBA")
+
+    w_raw = int(getattr(raw_img, "get_width", lambda: 0)())
+    h_raw = int(getattr(raw_img, "get_height", lambda: 0)())
+    if w_raw <= 0 or h_raw <= 0:
+        return None
+    alpha_img = Image.frombytes("L", (w_raw, h_raw), bytes(raw_img.as_str()))
+    bb = alpha_img.getbbox()
+    if not bb:
+        return None
+    alpha_img = alpha_img.crop(bb)
+    out = Image.new("RGBA", alpha_img.size, (fg_rgb[0], fg_rgb[1], fg_rgb[2], 0))
+    out.putalpha(alpha_img)
+    return out
 
 
 def _has_matplotlib() -> bool:
@@ -611,7 +702,7 @@ def _wrap_text_px(text: str, primary: t.Any, fallback: t.Any, max_px_w: float) -
 
 def _encode_png_b64(img: t.Any) -> str:
     buf = io.BytesIO()
-    img.save(buf, format="PNG", optimize=False)
+    img.save(buf, format="PNG", optimize=False, compress_level=1)
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
@@ -1513,11 +1604,11 @@ def _render_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[
     if not _HAS_PIL:
         return {"key": key, "ok": False, "error": "Pillow is not installed"}
 
-    mods = _lazy_matplotlib()
-    if mods is None:
+    mt_mods = _lazy_mathtext()
+    if mt_mods is None:
         return {"key": key, "ok": False, "error": "matplotlib is not installed"}
 
-    matplotlib, Figure, FigureCanvasAgg = mods
+    matplotlib = mt_mods[0]
     raw_tex = str(block.get("tex", "") or "")
     cleaned_tex, internal_mult = _extract_internal_size(raw_tex)
     norm_tex = _normalize_tex(cleaned_tex)
@@ -1550,38 +1641,7 @@ def _render_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[
         expr_s = re.sub(r"(?<!\\)((?:\\\\)*)\\&", r"\1&", expr_s)
         if not expr_s:
             return None
-        fig = Figure(figsize=(8.0, 2.0), dpi=dpi)
-        try:
-            fig.patch.set_alpha(0.0)
-            canvas = FigureCanvasAgg(fig)
-            fig.text(
-                0.5,
-                0.5,
-                f"${expr_s}$",
-                fontsize=custom_fontsize or fontsize,
-                color=fg_hex,
-                ha="center",
-                va="center",
-                usetex=False,
-            )
-            buf = io.BytesIO()
-            canvas.print_figure(
-                buf,
-                format="png",
-                dpi=dpi,
-                facecolor="none",
-                edgecolor="none",
-                bbox_inches="tight",
-                pad_inches=0.05,
-            )
-            buf.seek(0)
-            sub = Image.open(buf).convert("RGBA")
-            bb = sub.getbbox()
-            if bb:
-                sub = sub.crop(bb)
-            return sub
-        finally:
-            fig.clear()
+        return _render_mathtext_atom(expr_s, dpi, custom_fontsize or fontsize, fg_rgb)
 
     def _apply_matrix_accent(img: t.Any, accent_cmd: str) -> t.Any:
         bar_pad = max(3, int(round(4 * scale)))
@@ -1885,8 +1945,9 @@ def _render_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[
         return _vstack_images(row_imgs, row_gap, align="center")
 
     try:
-        with matplotlib.rc_context({"mathtext.fontset": mathtext_fontset}):
-            content = render_tree(norm_tex)
+        with _MPL_LOCK:
+            with matplotlib.rc_context({"mathtext.fontset": mathtext_fontset}):
+                content = render_tree(norm_tex)
     except Exception as exc:
         return {"key": key, "ok": False, "error": str(exc)}
 
@@ -1933,16 +1994,11 @@ def _render_inline_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -
     if not _HAS_PIL:
         return {"key": key, "ok": False, "error": "Pillow is not installed"}
 
-    mods = _lazy_matplotlib()
-    if mods is None:
+    mt_mods = _lazy_mathtext()
+    if mt_mods is None:
         return {"key": key, "ok": False, "error": "matplotlib is not installed"}
 
-    matplotlib, _, _ = mods
-    try:
-        from matplotlib.font_manager import FontProperties
-        from matplotlib.mathtext import math_to_image
-    except Exception as exc:
-        return {"key": key, "ok": False, "error": str(exc)}
+    matplotlib = mt_mods[0]
 
     raw_tex = str(block.get("tex", "") or "")
     cleaned_tex, _ = _extract_internal_size(raw_tex)
@@ -1967,35 +2023,15 @@ def _render_inline_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -
     target_px = max(10.0 * scale, sch * 0.88)
     fontsize = target_px * 72.0 / dpi
 
-    buf = io.BytesIO()
     try:
-        with matplotlib.rc_context({
-            "mathtext.fontset": mathtext_fontset,
-            "text.color": "black",
-            "figure.facecolor": "white",
-            "savefig.facecolor": "white",
-            "savefig.transparent": False,
-        }):
-            math_to_image(
-                f"${norm_tex}$",
-                buf,
-                dpi=dpi,
-                format="png",
-                prop=FontProperties(size=fontsize),
-            )
+        with _MPL_LOCK:
+            with matplotlib.rc_context({"mathtext.fontset": mathtext_fontset}):
+                content = _render_mathtext_atom(norm_tex, dpi, fontsize, fg_rgb)
     except Exception as exc:
         return {"key": key, "ok": False, "error": str(exc)}
 
-    buf.seek(0)
-    raw = Image.open(buf).convert("L")
-    inv = ImageOps.invert(raw)
-    bb = inv.getbbox()
-    if not bb:
+    if content is None or content.width == 0 or content.height == 0:
         return {"key": key, "ok": False, "error": "empty inline math output"}
-    inv = inv.crop(bb)
-
-    content = Image.new("RGBA", inv.size, (fg_rgb[0], fg_rgb[1], fg_rgb[2], 0))
-    content.putalpha(inv)
 
     max_h = max(4, int(round(sch * 0.94)))
     max_w = max(int(round(scw)), int(round(max_cols * scw)) - max(2, int(round(2 * scale))))
@@ -2148,6 +2184,24 @@ def _handle_render_blocks(req: dict[str, t.Any]) -> dict[str, t.Any]:
     return {"id": req_id, "event": "rendered_blocks", "results": results}
 
 
+def _handle_warmup(req: dict[str, t.Any]) -> dict[str, t.Any]:
+    """Start background matplotlib/mathtext initialization so first render has zero import/font stall."""
+    def _warm() -> None:
+        mt_mods = _lazy_mathtext()
+        if mt_mods is None:
+            return
+        matplotlib = mt_mods[0]
+        try:
+            with _MPL_LOCK:
+                with matplotlib.rc_context({"mathtext.fontset": "cm"}):
+                    _render_mathtext_atom("x", 288.0, 12.0, (230, 230, 230))
+        except Exception:
+            pass
+
+    threading.Thread(target=_warm, daemon=True).start()
+    return {"id": req.get("id"), "event": "warmup_ok"}
+
+
 def _is_pid_alive(pid: int) -> bool:
     if pid <= 1:
         return False
@@ -2247,6 +2301,8 @@ def main() -> int:
             emit({"id": req.get("id"), "event": "cache_cleared"})
         elif cmd == "list_fonts":
             emit({"id": req.get("id"), "event": "fonts_list", "fonts": _list_fonts()})
+        elif cmd == "warmup":
+            emit(_handle_warmup(req))
         elif cmd == "render_blocks":
             emit(_handle_render_blocks(req))
         else:

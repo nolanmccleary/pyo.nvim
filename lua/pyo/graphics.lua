@@ -43,8 +43,11 @@ function M._set_test_transport(fn)
 end
 local next_img_id = 0x010101
 local hash_cache = {} -- key -> entry
+local b64_meta_cache = setmetatable({}, { __mode = "k" }) -- raw b64 str -> { clean, w, h, base_hash? }
 local buf_images = {} -- bufnr -> { img_id = true }
 local active_render_ids = {} -- bufnr -> { img_id = true }
+local capture_stack = {} -- bufnr -> { img_id = true }
+local img_hl_defined = {} -- img_id -> hl_name
 local temp_files = {} -- tmp_path -> true
 local session_tmp_dir = nil
 
@@ -470,8 +473,13 @@ local function write_tty(seq)
 end
 
 local function ensure_img_hl(img_id)
+  local existing = img_hl_defined[img_id]
+  if existing then
+    return existing
+  end
   local hl = string.format("PyoImg_%06x", img_id)
   vim.api.nvim_set_hl(0, hl, { fg = string.format("#%06x", img_id) })
+  img_hl_defined[img_id] = hl
   return hl
 end
 
@@ -495,7 +503,7 @@ function M.get_session_tmp_dir()
   return ensure_session_tmp_dir()
 end
 
-local function write_temp_png(key, clean_b64)
+local function write_temp_png(file_tag, clean_b64)
   local ok, raw = pcall(vim.base64.decode, clean_b64)
   if not ok or not raw or raw == "" then
     return nil
@@ -504,7 +512,7 @@ local function write_temp_png(key, clean_b64)
   if not dir then
     return nil
   end
-  local path = string.format("%s/%s.png", dir, key:sub(1, 16))
+  local path = string.format("%s/%s.png", dir, file_tag:sub(1, 16))
   local f = io.open(path, "wb")
   if not f then
     return nil
@@ -548,7 +556,21 @@ function M.build_direct_chunks(img_id, clean_b64)
   return chunks
 end
 
-local function transmit_with_grid(bufnr, clean, w, h, cols, rows)
+local function get_b64_meta(b64_data, need_hash)
+  local meta = b64_meta_cache[b64_data]
+  if not meta then
+    local clean = (b64_data:find("[%s%z]") ~= nil) and b64_data:gsub("[%s%z]+", "") or b64_data
+    local w, h = M.png_dimensions(clean)
+    meta = { clean = clean, w = w, h = h }
+    b64_meta_cache[b64_data] = meta
+  end
+  if need_hash and meta.base_hash == nil and meta.w and meta.h and meta.clean ~= "" then
+    meta.base_hash = vim.fn.sha256(meta.clean)
+  end
+  return meta
+end
+
+local function transmit_with_grid(bufnr, clean, w, h, cols, rows, base_key)
   if not has_tty_and_kitty() or not w or not h or clean == "" then
     return {
       supported = false,
@@ -560,13 +582,16 @@ local function transmit_with_grid(bufnr, clean, w, h, cols, rows)
   end
 
   local remote = M.is_remote()
-  local key = vim.fn.sha256(clean .. ":" .. cols .. "x" .. rows .. (remote and ":d" or ":f"))
+  local key = string.format("%s:%dx%d:%s", base_key or vim.fn.sha256(clean), cols, rows, remote and "d" or "f")
   local cached = hash_cache[key]
   if cached then
     buf_images[bufnr] = buf_images[bufnr] or {}
     buf_images[bufnr][cached.id] = true
     if active_render_ids[bufnr] then
       active_render_ids[bufnr][cached.id] = true
+    end
+    if capture_stack[bufnr] then
+      capture_stack[bufnr][cached.id] = true
     end
     ensure_img_hl(cached.id)
     return cached
@@ -594,14 +619,19 @@ local function transmit_with_grid(bufnr, clean, w, h, cols, rows)
   end
 
   local tmp_path = nil
+  local place_seq = string.format("\027_Ga=p,U=1,i=%d,c=%d,r=%d,q=2;\027\\", img_id, cols, rows)
   if remote then
     for _, seq in ipairs(M.build_direct_chunks(img_id, clean)) do
       if not write_tty(seq) then
         return rollback_upload(nil)
       end
     end
+    if not write_tty(place_seq) then
+      return rollback_upload(nil)
+    end
   else
-    tmp_path = write_temp_png(key, clean)
+    local file_tag = vim.fn.sha256(key):sub(1, 16)
+    tmp_path = write_temp_png(file_tag, clean)
     if not tmp_path then
       return {
         supported = false,
@@ -613,14 +643,9 @@ local function transmit_with_grid(bufnr, clean, w, h, cols, rows)
     end
     local b64_path = vim.base64.encode(tmp_path)
     local transmit_seq = string.format("\027_Ga=t,t=f,f=100,i=%d,q=2;%s\027\\", img_id, b64_path)
-    if not write_tty(transmit_seq) then
+    if not write_tty(transmit_seq .. place_seq) then
       return rollback_upload(tmp_path)
     end
-  end
-
-  local place_seq = string.format("\027_Ga=p,U=1,i=%d,c=%d,r=%d,q=2;\027\\", img_id, cols, rows)
-  if not write_tty(place_seq) then
-    return rollback_upload(tmp_path)
   end
 
   local hl = ensure_img_hl(img_id)
@@ -640,6 +665,9 @@ local function transmit_with_grid(bufnr, clean, w, h, cols, rows)
   if active_render_ids[bufnr] then
     active_render_ids[bufnr][img_id] = true
   end
+  if capture_stack[bufnr] then
+    capture_stack[bufnr][img_id] = true
+  end
   return entry
 end
 
@@ -653,10 +681,9 @@ function M.transmit_png(bufnr, b64_data, max_cols, max_rows)
   if type(b64_data) ~= "string" then
     return { supported = false, cols = 4, rows = 1 }
   end
-  local clean = b64_data:gsub("%s+", "")
-  local w, h = M.png_dimensions(clean)
-  local cols, rows = M.compute_grid(w, h, max_cols, max_rows)
-  return transmit_with_grid(bufnr, clean, w, h, cols, rows)
+  local meta = get_b64_meta(b64_data, true)
+  local cols, rows = M.compute_grid(meta.w, meta.h, max_cols, max_rows)
+  return transmit_with_grid(bufnr, meta.clean, meta.w, meta.h, cols, rows, meta.base_hash)
 end
 
 --- Transmit base64 PNG pre-rendered at exact terminal cell dimensions (cols x rows).
@@ -664,16 +691,17 @@ end
 ---@param b64_data string
 ---@param exact_cols integer
 ---@param exact_rows integer
+---@param stable_key? string Optional pre-hashed content key (avoids sha256 on base64 PNGs)
 ---@return table
-function M.transmit_png_exact(bufnr, b64_data, exact_cols, exact_rows)
+function M.transmit_png_exact(bufnr, b64_data, exact_cols, exact_rows, stable_key)
   if type(b64_data) ~= "string" then
     return { supported = false, cols = 1, rows = 1 }
   end
-  local clean = b64_data:gsub("%s+", "")
-  local w, h = M.png_dimensions(clean)
+  local use_stable = (type(stable_key) == "string" and stable_key ~= "")
+  local meta = get_b64_meta(b64_data, not use_stable)
   local cols = math.max(1, math.min(512, math.floor(exact_cols or 1)))
   local rows = math.max(1, math.min(127, math.floor(exact_rows or 1)))
-  return transmit_with_grid(bufnr, clean, w, h, cols, rows)
+  return transmit_with_grid(bufnr, meta.clean, meta.w, meta.h, cols, rows, use_stable and stable_key or meta.base_hash)
 end
 
 local function id_used_by_other_buf(img_id, exclude_bufnr)
@@ -690,9 +718,16 @@ local function evict_unused_ids(evict)
     return
   end
   if has_tty_and_kitty() then
+    local seqs = {}
     for img_id, _ in pairs(evict) do
-      write_tty(string.format("\027_Ga=d,d=I,i=%d,q=2\027\\", img_id))
+      table.insert(seqs, string.format("\027_Ga=d,d=I,i=%d,q=2\027\\", img_id))
     end
+    if #seqs > 0 then
+      write_tty(table.concat(seqs))
+    end
+  end
+  for img_id, _ in pairs(evict) do
+    img_hl_defined[img_id] = nil
   end
   for k, v in pairs(hash_cache) do
     if evict[v.id] then
@@ -705,6 +740,51 @@ local function evict_unused_ids(evict)
   end
 end
 M._evict_unused_ids = evict_unused_ids
+
+function M.is_id_alive(img_id)
+  return type(img_id) == "number" and img_hl_defined[img_id] ~= nil
+end
+
+--- Keep an image ID marked active during cached-cell render passes.
+---@param bufnr integer
+---@param img_id integer
+function M.touch_id(bufnr, img_id)
+  if not bufnr or type(img_id) ~= "number" then
+    return
+  end
+  buf_images[bufnr] = buf_images[bufnr] or {}
+  buf_images[bufnr][img_id] = true
+  if active_render_ids[bufnr] then
+    active_render_ids[bufnr][img_id] = true
+  end
+  if capture_stack[bufnr] then
+    capture_stack[bufnr][img_id] = true
+  end
+  ensure_img_hl(img_id)
+end
+
+--- Run fn() and return an array of image IDs transmitted or touched for bufnr.
+---@param bufnr integer
+---@param fn function
+---@return integer[]
+function M.capture_ids(bufnr, fn)
+  local prev = capture_stack[bufnr]
+  local bucket = {}
+  capture_stack[bufnr] = bucket
+  local ok, err = pcall(fn)
+  capture_stack[bufnr] = prev
+  if not ok then
+    error(err)
+  end
+  local ids = {}
+  for id, _ in pairs(bucket) do
+    if prev then
+      prev[id] = true
+    end
+    table.insert(ids, id)
+  end
+  return ids
+end
 
 --- Begin tracking image IDs used during the current render pass for flicker-free pruning.
 function M.begin_render(bufnr)

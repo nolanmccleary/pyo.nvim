@@ -15,6 +15,7 @@ from __future__ import annotations
 import ast
 import atexit
 import builtins
+from collections import OrderedDict
 import hashlib
 import json
 import math
@@ -869,6 +870,12 @@ class NotebookKernelSession:
         self.output_msg_id_to_comm: dict[str, str] = {}
         self.output_comm_outputs: dict[str, list[dict[str, t.Any]]] = {}
         self.output_comm_pending_clear: dict[str, bool] = {}
+        self.output_comm_capturing: set[str] = set()
+        self.output_comm_dirty: dict[str, bool] = {}
+        self._comm_busy: bool = False
+        self._active_comm_msg_id: str | None = None
+        self._active_comm_ts: float = 0.0
+        self._pending_comm_updates: OrderedDict[str, dict[str, t.Any]] = OrderedDict()
         self.executed_hashes: dict[int, str] = {}
         self.exec_seq_counter: int = 0
         self.cell_exec_seq: dict[int, int] = {}
@@ -968,10 +975,23 @@ class NotebookKernelSession:
             idle_ev = self.idle_events.get(parent_id) if parent_id else None
             ocid = self.output_msg_id_to_comm.get(parent_id) if parent_id else None
 
+        next_comm_update: tuple[str, dict[str, t.Any]] | None = None
         if msg_type == "status":
             state = content.get("execution_state")
-            if state == "idle" and idle_ev is not None:
-                idle_ev.set()
+            if state == "idle":
+                if idle_ev is not None:
+                    idle_ev.set()
+                with self.lock:
+                    if self._comm_busy and (
+                        (parent_id is not None and parent_id == self._active_comm_msg_id)
+                        or (self._active_comm_msg_id is None and parent_id is not None)
+                    ):
+                        self._comm_busy = False
+                        self._active_comm_msg_id = None
+                        if self._pending_comm_updates:
+                            next_comm_update = self._pending_comm_updates.popitem(last=False)
+            if next_comm_update is not None:
+                self._dispatch_comm_update(next_comm_update[0], next_comm_update[1])
             return
 
         if msg_type == "clear_output":
@@ -982,7 +1002,10 @@ class NotebookKernelSession:
                 else:
                     self.output_comm_outputs[ocid] = []
                     self.output_comm_pending_clear[ocid] = False
-                    self._emit_output_comm_update(ocid)
+                    if ocid in self.output_comm_capturing:
+                        self.output_comm_dirty[ocid] = True
+                    else:
+                        self._emit_output_comm_update(ocid)
                 return
             if cell_num is not None:
                 emit(
@@ -1018,7 +1041,10 @@ class NotebookKernelSession:
                     outs[-1]["text"] += out["text"]
                 else:
                     outs.append(out)
-                self._emit_output_comm_update(ocid)
+                if ocid in self.output_comm_capturing:
+                    self.output_comm_dirty[ocid] = True
+                else:
+                    self._emit_output_comm_update(ocid)
                 return
             if out is not None and cell_num is not None:
                 emit(
@@ -1069,8 +1095,10 @@ class NotebookKernelSession:
                     if isinstance(mid, str) and mid != "":
                         with self.lock:
                             self.output_msg_id_to_comm[mid] = cid
+                        self.output_comm_capturing.add(cid)
                         self.output_comm_outputs.setdefault(cid, [])
                     else:
+                        self.output_comm_capturing.discard(cid)
                         with self.lock:
                             stale = [
                                 k
@@ -1081,7 +1109,11 @@ class NotebookKernelSession:
                                 self.output_msg_id_to_comm.pop(k, None)
                         if self.output_comm_pending_clear.pop(cid, False):
                             self.output_comm_outputs[cid] = []
-                        self._emit_output_comm_update(cid)
+                            self.output_comm_dirty[cid] = True
+                        if self.output_comm_dirty.pop(cid, False):
+                            self._emit_output_comm_update(cid)
+                    if set(state.keys()) <= {"msg_id"}:
+                        return
             emit(
                 {
                     "event": "comm_msg",
@@ -1105,6 +1137,8 @@ class NotebookKernelSession:
                     self.output_msg_id_to_comm.pop(k, None)
             self.output_comm_outputs.pop(cid, None)
             self.output_comm_pending_clear.pop(cid, None)
+            self.output_comm_capturing.discard(cid)
+            self.output_comm_dirty.pop(cid, None)
             emit(
                 {
                     "event": "comm_close",
@@ -1237,17 +1271,48 @@ class NotebookKernelSession:
             )
             return status
 
-    def send_comm_update(self, comm_id: str, state: dict[str, t.Any]) -> None:
-        if self.stop_event.is_set() or self.restarting_event.is_set():
-            return
-        data = {"method": "update", "state": state, "buffer_paths": []}
+    def _dispatch_comm_update(self, comm_id: str, state: dict[str, t.Any]) -> None:
         with self.shell_lock:
             if self.stop_event.is_set() or self.restarting_event.is_set():
                 return
-            msg = self.client.session.msg(
-                "comm_msg", content={"comm_id": comm_id, "data": data}
-            )
+            with self.lock:
+                now = time.monotonic()
+                if self._comm_busy and (now - self._active_comm_ts) < 5.0:
+                    cur = self._pending_comm_updates.get(comm_id)
+                    if cur is None:
+                        self._pending_comm_updates[comm_id] = dict(state)
+                    else:
+                        cur.update(state)
+                        self._pending_comm_updates.move_to_end(comm_id)
+                    return
+                data = {"method": "update", "state": state, "buffer_paths": []}
+                msg = self.client.session.msg(
+                    "comm_msg", content={"comm_id": comm_id, "data": data}
+                )
+                msg_id = (
+                    (msg.get("header") or {}).get("msg_id")
+                    if isinstance(msg, dict)
+                    else None
+                )
+                self._comm_busy = True
+                self._active_comm_msg_id = msg_id
+                self._active_comm_ts = now
             self.client.shell_channel.send(msg)
+
+    def send_comm_update(self, comm_id: str, state: dict[str, t.Any]) -> None:
+        if self.stop_event.is_set() or self.restarting_event.is_set():
+            return
+        with self.lock:
+            now = time.monotonic()
+            if self._comm_busy and (now - self._active_comm_ts) < 5.0:
+                cur = self._pending_comm_updates.get(comm_id)
+                if cur is None:
+                    self._pending_comm_updates[comm_id] = dict(state)
+                else:
+                    cur.update(state)
+                    self._pending_comm_updates.move_to_end(comm_id)
+                return
+        self._dispatch_comm_update(comm_id, state)
 
     def send_comm_custom(self, comm_id: str, content: dict[str, t.Any]) -> None:
         if self.stop_event.is_set() or self.restarting_event.is_set():
@@ -1263,10 +1328,18 @@ class NotebookKernelSession:
 
     def interrupt(self) -> None:
         self.interrupt_event.set()
+        with self.lock:
+            self._pending_comm_updates.clear()
+            self._comm_busy = False
+            self._active_comm_msg_id = None
         self.km.interrupt_kernel()
 
     def close(self) -> None:
         self.stop_event.set()
+        with self.lock:
+            self._pending_comm_updates.clear()
+            self._comm_busy = False
+            self._active_comm_msg_id = None
         try:
             self.client.stop_channels()
         except Exception:

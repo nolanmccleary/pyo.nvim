@@ -538,6 +538,113 @@ class ServerUnitTests(unittest.TestCase):
             finally:
                 srv3.shutdown_all()
 
+    def test_comm_update_coalescing_and_output_model_batching(self) -> None:
+        class FakeChannel:
+            def __init__(self) -> None:
+                self.sent: list[dict[str, object]] = []
+
+            def send(self, msg: dict[str, object]) -> None:
+                self.sent.append(msg)
+
+        class FakeSession:
+            def __init__(self) -> None:
+                self._seq = 0
+
+            def msg(self, msg_type: str, content: dict[str, object]) -> dict[str, object]:
+                self._seq += 1
+                return {
+                    "header": {"msg_id": f"m{self._seq}", "msg_type": msg_type},
+                    "content": content,
+                }
+
+        class FakeClient:
+            def __init__(self) -> None:
+                self.session = FakeSession()
+                self.shell_channel = FakeChannel()
+
+            def get_iopub_msg(self, timeout: float = 0.2) -> dict[str, object]:
+                raise srv.queue.Empty
+
+            def stop_channels(self) -> None:
+                pass
+
+        class FakeKM:
+            def is_alive(self) -> bool:
+                return True
+
+        client = FakeClient()
+        sess = srv.NotebookKernelSession("/tmp/fake.ipynb", "k1", FakeKM(), client)  # type: ignore[arg-type]
+        try:
+            # 1) Rapid slider comm_updates coalesce in-flight until idle arrives
+            for v in (1, 2, 3, 4, 5):
+                sess.send_comm_update("slider1", {"value": v})
+            self.assertEqual(len(client.shell_channel.sent), 1)
+            first_msg = client.shell_channel.sent[0]
+            self.assertEqual(first_msg["content"]["data"]["state"], {"value": 1})
+            first_id = first_msg["header"]["msg_id"]
+
+            # Unrelated status idle does NOT release comm busy slot
+            sess._handle_iopub_msg({"msg_type": "status", "parent_header": {"msg_id": "other"}, "content": {"execution_state": "idle"}})
+            self.assertEqual(len(client.shell_channel.sent), 1)
+
+            # Matching idle releases and immediately sends only the coalesced latest value (5)
+            sess._handle_iopub_msg({"msg_type": "status", "parent_header": {"msg_id": first_id}, "content": {"execution_state": "idle"}})
+            self.assertEqual(len(client.shell_channel.sent), 2)
+            second_msg = client.shell_channel.sent[1]
+            self.assertEqual(second_msg["content"]["data"]["state"], {"value": 5})
+            second_id = second_msg["header"]["msg_id"]
+            sess._handle_iopub_msg({"msg_type": "status", "parent_header": {"msg_id": second_id}, "content": {"execution_state": "idle"}})
+            self.assertFalse(sess._comm_busy)
+
+            # 2) OutputModel capturing emits ONCE on msg_id=="" and suppresses raw msg_id comm_msgs
+            emitted: list[dict[str, object]] = []
+            orig_emit = srv.emit
+            srv.emit = lambda ev: emitted.append(ev)
+            try:
+                sess._handle_iopub_msg({
+                    "msg_type": "comm_open",
+                    "parent_header": {},
+                    "content": {"comm_id": "out1", "target_name": "jupyter.widget", "data": {"state": {"_model_name": "OutputModel", "outputs": []}}},
+                })
+                emitted.clear()
+                sess._handle_iopub_msg({
+                    "msg_type": "comm_msg",
+                    "parent_header": {},
+                    "content": {"comm_id": "out1", "data": {"method": "update", "state": {"msg_id": "p1"}}},
+                })
+                sess._handle_iopub_msg({
+                    "msg_type": "clear_output",
+                    "parent_header": {"msg_id": "p1"},
+                    "content": {"wait": True},
+                })
+                sess._handle_iopub_msg({
+                    "msg_type": "stream",
+                    "parent_header": {"msg_id": "p1"},
+                    "content": {"name": "stdout", "text": "hello\n"},
+                })
+                sess._handle_iopub_msg({
+                    "msg_type": "display_data",
+                    "parent_header": {"msg_id": "p1"},
+                    "content": {"data": {"image/png": "AAAA"}, "metadata": {}},
+                })
+                # Nothing emitted mid-capture!
+                self.assertEqual(emitted, [])
+
+                sess._handle_iopub_msg({
+                    "msg_type": "comm_msg",
+                    "parent_header": {},
+                    "content": {"comm_id": "out1", "data": {"method": "update", "state": {"msg_id": ""}}},
+                })
+                # Exactly ONE batched comm_msg containing both outputs
+                self.assertEqual(len(emitted), 1, emitted)
+                self.assertEqual(emitted[0]["event"], "comm_msg")
+                self.assertEqual(emitted[0]["comm_id"], "out1")
+                self.assertEqual(len(emitted[0]["state"]["outputs"]), 2)
+            finally:
+                srv.emit = orig_emit
+        finally:
+            sess.close()
+
 
 if __name__ == "__main__":
     unittest.main()
