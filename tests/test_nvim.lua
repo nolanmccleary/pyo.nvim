@@ -1435,6 +1435,102 @@ end)()
   buf_mod.opts = orig_opts
 end)()
 
+-- 15. :Ja -auto, :Jr -auto flag parsing, and :Jclear cache clearing
+;(function()
+  local cmd_mod = require("pyo.commands")
+  local srv_mod = require("pyo.server")
+  local buf_mod = require("pyo.buffer")
+  local uv_rt = vim.uv or vim.loop
+
+  local orig_opts = vim.deepcopy(buf_mod.opts)
+  local orig_exec = srv_mod.execute_batch
+  local orig_stop = srv_mod.stop
+  local seen_batches = {}
+  local stop_calls = 0
+
+  srv_mod.execute_batch = function(_b, fp, targets, _cells, eopts)
+    table.insert(seen_batches, { fp = fp, targets = targets, opts = eopts })
+    return true, nil
+  end
+  srv_mod.stop = function(_o)
+    stop_calls = stop_calls + 1
+    srv_mod.running = false
+    return true
+  end
+
+  local cache_root = tmp_dir .. "/cache_proj"
+  vim.fn.mkdir(cache_root .. "/.git", "p")
+  local cache_nb = cache_root .. "/c.ipynb"
+  write_text(cache_nb, '{"cells":[{"cell_type":"code","id":"k1","metadata":{},"execution_count":null,"outputs":[],"source":["x = 1\n"]},{"cell_type":"code","id":"k2","metadata":{},"execution_count":null,"outputs":[],"source":["y = 2\n"]}],"metadata":{},"nbformat":4,"nbformat_minor":5}\n')
+  vim.cmd("edit " .. vim.fn.fnameescape(cache_nb))
+  local cbuf = vim.api.nvim_get_current_buf()
+
+  srv_mod.running = true
+  buf_mod.opts = vim.tbl_deep_extend("force", vim.deepcopy(orig_opts), { cache = false })
+
+  -- :Ja -auto & :Jr -auto flag forwarding
+  assert_true(cmd_mod.run_all({ "-auto" }), ":Ja -auto must succeed")
+  assert_eq(seen_batches[#seen_batches].opts.auto_install, true)
+  assert_true(cmd_mod.run_all({}), ":Ja without flag must set auto_install=false")
+  assert_eq(seen_batches[#seen_batches].opts.auto_install, false)
+  local ok_bad_ja = cmd_mod.run_all({ "--bogus" })
+  assert_true(not ok_bad_ja, ":Ja --bogus must error")
+
+  assert_true(cmd_mod.run_range({ "-auto", "1-2" }, { bang = false }), ":Jr -auto 1-2 must succeed")
+  assert_eq(seen_batches[#seen_batches].opts.auto_install, true)
+  assert_eq(#seen_batches[#seen_batches].targets, 2)
+  assert_true(cmd_mod.run_range({ "2", "-auto" }, { bang = true }), ":Jr! 2 -auto must succeed")
+  assert_eq(seen_batches[#seen_batches].opts.auto_install, true)
+  assert_eq(seen_batches[#seen_batches].opts.resolve_deps, false)
+  local ok_bad_jr = cmd_mod.run_range({ "-bogus", "1" }, {})
+  assert_true(not ok_bad_jr, ":Jr -bogus 1 must error")
+
+  -- :Jclear when cache disabled -> error without stopping server
+  local ok_dis, err_dis = cmd_mod.clear_cache()
+  assert_true(not ok_dis and err_dis:find("disabled", 1, true) ~= nil)
+  assert_eq(stop_calls, 0, ":Jclear with cache=false must not stop server")
+
+  -- :Jclear when cache enabled but no valid cache entry -> error without stopping server
+  local test_cdir = tmp_dir .. "/pyo_test_cache"
+  vim.fn.mkdir(test_cdir .. "/venvs", "p")
+  buf_mod.opts = vim.tbl_deep_extend("force", vim.deepcopy(orig_opts), {
+    cache = true,
+    cache_dir = test_cdir,
+  })
+  local ok_miss_c, err_miss_c = cmd_mod.clear_cache()
+  assert_true(not ok_miss_c and err_miss_c:find("no valid cached", 1, true) ~= nil)
+  assert_eq(stop_calls, 0, ":Jclear with missing entry must not stop server")
+
+  -- Valid cache entry -> stops server, deletes venv_dir, removes key from venv_cache.json
+  local canon_root = srv_mod.find_repo_root(cache_nb)
+  local fake_venv = test_cdir .. "/venvs/repo-1234"
+  vim.fn.mkdir(fake_venv .. "/bin", "p")
+  local fake_py = fake_venv .. "/bin/python"
+  write_text(fake_py, "#!/bin/sh\nexit 0\n")
+  vim.fn.setfperm(fake_py, "rwxr-xr-x")
+  write_text(test_cdir .. "/venv_cache.json", vim.json.encode({
+    [canon_root] = { venv_dir = fake_venv, python = fake_py, created_at = 1 },
+  }))
+
+  local ok_clr, err_clr = cmd_mod.clear_cache()
+  assert_true(ok_clr, "Expected :Jclear to succeed: " .. tostring(err_clr))
+  assert_eq(stop_calls, 1, ":Jclear must stop running server")
+  assert_eq(vim.fn.isdirectory(fake_venv), 0, ":Jclear must delete cached venv directory")
+  local map_raw = table.concat(vim.fn.readfile(test_cdir .. "/venv_cache.json"), "\n")
+  local decoded_map = vim.json.decode(map_raw)
+  assert_true(decoded_map[canon_root] == nil, ":Jclear must remove root key from venv_cache.json")
+
+  -- Second :Jclear must error because entry is gone
+  local ok_clr2 = cmd_mod.clear_cache()
+  assert_true(not ok_clr2, "Second :Jclear after wipe must fail")
+
+  vim.api.nvim_buf_delete(cbuf, { force = true })
+  srv_mod.running = false
+  srv_mod.execute_batch = orig_exec
+  srv_mod.stop = orig_stop
+  buf_mod.opts = orig_opts
+end)()
+
 driver.stop()
 vim.fn.delete(tmp_dir, "rf")
 print("ALL_PYO_NVIM_HEADLESS_TESTS_OK")

@@ -199,6 +199,77 @@ def _find_uv(uv_override: str | None = None) -> str | None:
     return None
 
 
+_IMPORT_TO_PYPI: dict[str, str] = {
+    "PIL": "Pillow",
+    "cv2": "opencv-python",
+    "sklearn": "scikit-learn",
+    "skimage": "scikit-image",
+    "yaml": "PyYAML",
+    "bs4": "beautifulsoup4",
+    "Crypto": "pycryptodome",
+    "dateutil": "python-dateutil",
+    "dotenv": "python-dotenv",
+    "wx": "wxPython",
+    "fitz": "PyMuPDF",
+    "serial": "pyserial",
+    "usb": "pyusb",
+    "gi": "PyGObject",
+    "Bio": "biopython",
+    "magic": "python-magic",
+    "docx": "python-docx",
+    "pptx": "python-pptx",
+    "attr": "attrs",
+    "pkg_resources": "setuptools",
+    "IPython": "ipython",
+    "grpc": "grpcio",
+    "jwt": "PyJWT",
+    "OpenSSL": "pyOpenSSL",
+    "nacl": "PyNaCl",
+    "mpl_toolkits": "matplotlib",
+}
+_MISSING_MOD_RE = re.compile(r"No module named ['\"]([^'\"]+)['\"]")
+_VALID_PKG_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
+
+
+def _extract_missing_module(ename: str, evalue: str) -> str | None:
+    """Extract top-level missing module name from ModuleNotFoundError / ImportError."""
+    if ename != "ModuleNotFoundError" and not (
+        ename == "ImportError" and "No module named" in (evalue or "")
+    ):
+        return None
+    m = _MISSING_MOD_RE.search(evalue or "")
+    if not m:
+        return None
+    top = m.group(1).split(".", 1)[0].strip()
+    if not _VALID_PKG_NAME_RE.match(top):
+        return None
+    return top
+
+
+def _resolve_pypi_package(top_mod: str) -> str:
+    """Map an importable Python top-level module name to its PyPI distribution name."""
+    return _IMPORT_TO_PYPI.get(top_mod, top_mod)
+
+
+def _is_valid_venv(venv_dir: str, venv_py: str) -> bool:
+    """Return True if venv_dir and venv_py exist and can import ipykernel."""
+    if not venv_dir or not venv_py:
+        return False
+    if not (os.path.isdir(venv_dir) and os.path.isfile(venv_py) and os.access(venv_py, os.X_OK)):
+        return False
+    try:
+        res = subprocess.run(
+            [venv_py, "-c", "import ipykernel"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
 # ── Python AST cell dependency analyzer ──────────────────────────────────────
 
 _MAGIC_LINE_RE = re.compile(r"^([ \t]*)[%!]")
@@ -793,6 +864,8 @@ class NotebookKernelSession:
         self.restarting_event = threading.Event()
         self.msg_to_cell: dict[str, int] = {}
         self.idle_events: dict[str, threading.Event] = {}
+        self.msg_last_error: dict[str, tuple[str, str]] = {}
+        self.last_cell_error: tuple[str, str] | None = None
         self.output_msg_id_to_comm: dict[str, str] = {}
         self.output_comm_outputs: dict[str, list[dict[str, t.Any]]] = {}
         self.output_comm_pending_clear: dict[str, bool] = {}
@@ -801,7 +874,7 @@ class NotebookKernelSession:
         self.cell_exec_seq: dict[int, int] = {}
         self.last_all_cells: dict[int, str] = {}
         self.exec_lock = threading.Lock()
-        self.batch_lock = threading.Lock()
+        self.batch_lock = threading.RLock()
         self.iopub_thread = threading.Thread(
             target=self._iopub_loop,
             name=f"pyo-iopub-{kernel_id[:8]}",
@@ -923,6 +996,12 @@ class NotebookKernelSession:
             return
 
         if msg_type in ("stream", "display_data", "execute_result", "error"):
+            if msg_type == "error" and parent_id:
+                with self.lock:
+                    self.msg_last_error[parent_id] = (
+                        str(content.get("ename") or ""),
+                        str(content.get("evalue") or ""),
+                    )
             out = _normalize_output(msg_type, content)
             if out is not None and ocid is not None:
                 if self.output_comm_pending_clear.pop(ocid, False):
@@ -1046,6 +1125,7 @@ class NotebookKernelSession:
 
             t0 = time.monotonic()
             idle_ev = threading.Event()
+            self.last_cell_error = None
             emit(
                 {
                     "id": req_id,
@@ -1124,6 +1204,7 @@ class NotebookKernelSession:
             with self.lock:
                 self.idle_events.pop(msg_id, None)
                 self.msg_to_cell.pop(msg_id, None)
+                self.last_cell_error = self.msg_last_error.pop(msg_id, None)
 
             if status == "ok":
                 self.executed_hashes[cell_num] = _code_hash(code)
@@ -1265,7 +1346,12 @@ def reap_stale_sessions(tmp_root: str) -> None:
 class PyoServer:
     """Multi-notebook kernel manager controlled via JSON requests."""
 
-    def __init__(self, requirements_file: str | None = None) -> None:
+    def __init__(
+        self,
+        requirements_file: str | None = None,
+        cache_enabled: bool | None = None,
+        cache_dir: str | None = None,
+    ) -> None:
         _SHUTTING_DOWN.clear()
         os.makedirs(PYO_TMP_ROOT, exist_ok=True)
         reap_stale_sessions(PYO_TMP_ROOT)
@@ -1275,6 +1361,21 @@ class PyoServer:
             self._requirements_file = "pyoreqs.txt" if env_req is None else env_req.strip()
         else:
             self._requirements_file = str(requirements_file).strip()
+
+        if cache_enabled is None:
+            env_cache = (os.environ.get("PYO_CACHE_ENABLED") or "").strip().lower()
+            self._cache_enabled = env_cache in ("1", "true", "yes", "on")
+        else:
+            self._cache_enabled = bool(cache_enabled)
+
+        raw_cdir = cache_dir if cache_dir is not None else os.environ.get("PYO_CACHE_DIR")
+        if raw_cdir and str(raw_cdir).strip():
+            self._cache_dir = os.path.abspath(os.path.expanduser(str(raw_cdir).strip()))
+        else:
+            self._cache_dir = os.path.abspath(os.path.expanduser("~/.cache/nvim/pyo"))
+        self._cache_venvs_dir = os.path.join(self._cache_dir, "venvs")
+        self._cache_map_path = os.path.join(self._cache_dir, "venv_cache.json")
+        self._cache_file_lock = threading.Lock()
 
         self._session_dir = os.path.join(
             PYO_TMP_ROOT, f"session-{os.getpid()}-{uuid.uuid4().hex[:8]}"
@@ -1302,6 +1403,38 @@ class PyoServer:
         self.sessions: dict[str, NotebookKernelSession] = {}
         self.session_lock = threading.Lock()
         self._pending_python: str | None = None
+
+    def _cache_venv_dir_for(self, canon_root: str) -> str:
+        digest = hashlib.sha256(canon_root.encode("utf-8", errors="replace")).hexdigest()[:16]
+        slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", os.path.basename(canon_root) or "root")[:24]
+        return os.path.join(self._cache_venvs_dir, f"{slug}-{digest}")
+
+    def _read_cache_map(self) -> dict[str, t.Any]:
+        with self._cache_file_lock:
+            if not os.path.isfile(self._cache_map_path):
+                return {}
+            try:
+                with open(self._cache_map_path, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                return data if isinstance(data, dict) else {}
+            except Exception:
+                return {}
+
+    def _write_cache_map(self, data: dict[str, t.Any]) -> None:
+        with self._cache_file_lock:
+            os.makedirs(self._cache_dir, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(prefix=".venv_cache-", suffix=".tmp", dir=self._cache_dir)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(data, fh, indent=2, sort_keys=True)
+                    fh.write("\n")
+                os.replace(tmp_path, self._cache_map_path)
+            except Exception:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
 
     def _get_nb_lock(self, norm: str) -> threading.Lock:
         with self.session_lock:
@@ -1446,24 +1579,67 @@ class PyoServer:
                 raise RuntimeError(err3.strip() or out3.strip())
 
     def _ensure_session_venv(self, repo_root: str, norm_nb: str) -> str | None:
+        canon_root = os.path.realpath(repo_root)
         req_file = (
-            os.path.join(repo_root, self._requirements_file)
+            os.path.join(canon_root, self._requirements_file)
             if self._requirements_file
             else ""
         )
         has_req = bool(req_file and os.path.isfile(req_file))
         req_arg = req_file if has_req else None
 
-        with self._get_repo_lock(repo_root):
+        with self._get_repo_lock(canon_root):
             with self._venv_lock:
-                cached = self._repo_venvs.get(repo_root)
+                cached = self._repo_venvs.get(canon_root)
             if cached and os.path.isfile(cached) and os.access(cached, os.X_OK):
-                return cached
+                if not self._cache_enabled or _is_valid_venv(os.path.dirname(os.path.dirname(cached)), cached):
+                    return cached
+                with self._venv_lock:
+                    self._repo_venvs.pop(canon_root, None)
 
             if _SHUTTING_DOWN.is_set():
                 return None
 
-            venv_dir = tempfile.mkdtemp(prefix="venv-", dir=self._ephemeral_root)
+            if self._cache_enabled:
+                cmap = self._read_cache_map()
+                entry = cmap.get(canon_root)
+                if isinstance(entry, dict):
+                    c_dir = str(entry.get("venv_dir") or "")
+                    c_py = str(entry.get("python") or "")
+                    if _is_valid_venv(c_dir, c_py):
+                        with self._venv_lock:
+                            self._repo_venvs[canon_root] = c_py
+                        emit(
+                            {
+                                "event": "status_info",
+                                "notebook": norm_nb,
+                                "message": f"pyo: using cached session venv ({os.path.basename(canon_root) or 'root'})",
+                            }
+                        )
+                        emit(
+                            {
+                                "event": "ephemeral_venv_ready",
+                                "notebook": norm_nb,
+                                "repo_root": canon_root,
+                                "venv_dir": c_dir,
+                                "python": c_py,
+                                "cached": True,
+                            }
+                        )
+                        return c_py
+                    # Broken/stale cache dir inside cache_venvs_dir -> clean before rebuilding
+                    real_cache_venvs = os.path.realpath(self._cache_venvs_dir)
+                    if c_dir and os.path.realpath(c_dir).startswith(real_cache_venvs + os.sep):
+                        shutil.rmtree(c_dir, ignore_errors=True)
+
+                os.makedirs(self._cache_venvs_dir, exist_ok=True)
+                venv_dir = self._cache_venv_dir_for(canon_root)
+                if os.path.exists(venv_dir):
+                    shutil.rmtree(venv_dir, ignore_errors=True)
+                os.makedirs(venv_dir, exist_ok=True)
+            else:
+                venv_dir = tempfile.mkdtemp(prefix="venv-", dir=self._ephemeral_root)
+
             if has_req:
                 emit(
                     {
@@ -1471,7 +1647,7 @@ class PyoServer:
                         "notebook": norm_nb,
                         "message": (
                             f"pyo: installing {os.path.basename(req_file)} into "
-                            "ephemeral session venv..."
+                            + ("cached session venv..." if self._cache_enabled else "ephemeral session venv...")
                         ),
                     }
                 )
@@ -1482,29 +1658,39 @@ class PyoServer:
             try:
                 if uv_bin:
                     try:
-                        self._install_venv_deps(venv_dir, venv_py, req_arg, repo_root, uv_bin)
+                        self._install_venv_deps(venv_dir, venv_py, req_arg, canon_root, uv_bin)
                     except Exception:
                         if _SHUTTING_DOWN.is_set() or self._in_shutdown:
                             raise
                         shutil.rmtree(venv_dir, ignore_errors=True)
                         os.makedirs(venv_dir, exist_ok=True)
-                        self._install_venv_deps(venv_dir, venv_py, req_arg, repo_root, None)
+                        self._install_venv_deps(venv_dir, venv_py, req_arg, canon_root, None)
                 else:
-                    self._install_venv_deps(venv_dir, venv_py, req_arg, repo_root, None)
+                    self._install_venv_deps(venv_dir, venv_py, req_arg, canon_root, None)
 
                 if _SHUTTING_DOWN.is_set():
-                    shutil.rmtree(venv_dir, ignore_errors=True)
+                    if not self._cache_enabled:
+                        shutil.rmtree(venv_dir, ignore_errors=True)
                     return None
 
                 with self._venv_lock:
-                    self._repo_venvs[repo_root] = venv_py
+                    self._repo_venvs[canon_root] = venv_py
+                if self._cache_enabled:
+                    cmap = self._read_cache_map()
+                    cmap[canon_root] = {
+                        "venv_dir": venv_dir,
+                        "python": venv_py,
+                        "created_at": int(time.time()),
+                    }
+                    self._write_cache_map(cmap)
                 emit(
                     {
                         "event": "ephemeral_venv_ready",
                         "notebook": norm_nb,
-                        "repo_root": repo_root,
+                        "repo_root": canon_root,
                         "venv_dir": venv_dir,
                         "python": venv_py,
+                        "cached": self._cache_enabled,
                     }
                 )
                 return venv_py
@@ -1515,7 +1701,7 @@ class PyoServer:
                     label = (
                         f"installing {os.path.basename(req_file)}"
                         if has_req
-                        else "creating ephemeral session venv"
+                        else "creating session venv"
                     )
                     emit(
                         {
@@ -1548,9 +1734,9 @@ class PyoServer:
 
         norm = os.path.abspath(target_path) if target_path else os.getcwd()
         if os.path.isdir(norm):
-            repo_root = norm
+            repo_root = os.path.realpath(norm)
         else:
-            repo_root = find_repo_root(norm)
+            repo_root = os.path.realpath(find_repo_root(norm))
 
         venv_py = self._ensure_session_venv(repo_root, norm)
         if not venv_py:
@@ -1632,7 +1818,7 @@ class PyoServer:
                     existing.close()
                     self._safe_shutdown_kernel(existing.kernel_id)
 
-            repo_root = find_repo_root(norm)
+            repo_root = os.path.realpath(find_repo_root(norm))
             eph_py = self._ensure_session_venv(repo_root, norm)
             if eph_py:
                 py_override = eph_py
@@ -1965,6 +2151,7 @@ def main() -> int:
                     continue
                 resolve_deps = bool(req.get("resolve_deps", True))
                 stop_on_error = bool(req.get("stop_on_error", True))
+                auto_install = bool(req.get("auto_install", False))
                 kernelspec = req.get("kernelspec")
 
                 def _run_batch(
@@ -1973,6 +2160,7 @@ def main() -> int:
                     cells_map: dict[int, str] = all_cells,
                     do_deps: bool = resolve_deps,
                     stop_err: bool = stop_on_error,
+                    do_auto: bool = auto_install,
                     ks: str | None = kernelspec,
                     rid: t.Any = req_id,
                 ) -> None:
@@ -2030,7 +2218,46 @@ def main() -> int:
                                     all_ok = False
                                     break
                                 code = cells_map.get(cn, "")
-                                st = sess.execute_cell(rid, cn, code)
+                                attempted_pkgs: set[str] = set()
+                                retries = 0
+                                while True:
+                                    st = sess.execute_cell(rid, cn, code)
+                                    if (
+                                        sess.interrupt_event.is_set()
+                                        or sess.restarting_event.is_set()
+                                        or _SHUTTING_DOWN.is_set()
+                                    ):
+                                        break
+                                    if st == "ok" or not do_auto or retries >= 10:
+                                        break
+                                    err_info = sess.last_cell_error
+                                    if not err_info:
+                                        break
+                                    missing_mod = _extract_missing_module(err_info[0], err_info[1])
+                                    if not missing_mod:
+                                        break
+                                    pkg = _resolve_pypi_package(missing_mod)
+                                    if pkg in attempted_pkgs:
+                                        break
+                                    attempted_pkgs.add(pkg)
+                                    retries += 1
+                                    emit(
+                                        {
+                                            "event": "status_info",
+                                            "notebook": norm_nb,
+                                            "message": f"pyo: auto-installing {pkg} for cell {cn}...",
+                                        }
+                                    )
+                                    ok_i, msg_i = _SERVER.install_packages(nb, [pkg], [])
+                                    if not ok_i:
+                                        emit(
+                                            {
+                                                "event": "server_warn",
+                                                "notebook": norm_nb,
+                                                "message": msg_i,
+                                            }
+                                        )
+                                        break
                                 if (
                                     sess.interrupt_event.is_set()
                                     or sess.restarting_event.is_set()
@@ -2079,6 +2306,51 @@ def main() -> int:
                     )
 
                 threading.Thread(target=_run_batch, daemon=True).start()
+            elif cmd == "prepare_root":
+                nb = str(req.get("notebook") or "")
+
+                def _do_prepare(target_path: str = nb, rid: t.Any = req_id) -> None:
+                    norm_target = os.path.abspath(target_path) if target_path else os.getcwd()
+                    if os.path.isdir(norm_target):
+                        root_raw = norm_target
+                    else:
+                        root_raw = find_repo_root(norm_target)
+                    canon_root = os.path.realpath(root_raw)
+                    if not _SERVER._cache_enabled:
+                        emit(
+                            {
+                                "id": rid,
+                                "event": "root_prepared",
+                                "notebook": norm_target,
+                                "repo_root": canon_root,
+                                "ok": True,
+                            }
+                        )
+                        return
+                    try:
+                        venv_py = _SERVER._ensure_session_venv(canon_root, norm_target)
+                        emit(
+                            {
+                                "id": rid,
+                                "event": "root_prepared",
+                                "notebook": norm_target,
+                                "repo_root": canon_root,
+                                "ok": venv_py is not None,
+                            }
+                        )
+                    except Exception as exc:
+                        emit(
+                            {
+                                "id": rid,
+                                "event": "root_prepared",
+                                "notebook": norm_target,
+                                "repo_root": canon_root,
+                                "ok": False,
+                                "error": str(exc),
+                            }
+                        )
+
+                threading.Thread(target=_do_prepare, daemon=True).start()
             elif cmd == "interrupt":
                 nb = str(req.get("notebook") or "")
 

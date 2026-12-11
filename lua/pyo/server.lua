@@ -140,6 +140,10 @@ local function handle_line(line)
     elseif not ev.ok then
       vim.notify(tostring(ev.error or ev.message or "pyo: package install failed"), vim.log.levels.ERROR)
     end
+  elseif ev.event == "root_prepared" then
+    if ev.ok == false and ev.error then
+      vim.notify("pyo: cache setup failed: " .. tostring(ev.error), vim.log.levels.WARN)
+    end
   end
 
   if event_handler then
@@ -155,9 +159,57 @@ local function handle_line(line)
   end
 end
 
+function M.cache_dir(opts)
+  if opts and type(opts.cache_dir) == "string" and opts.cache_dir ~= "" then
+    local p = vim.fn.fnamemodify(vim.fn.expand(opts.cache_dir), ":p")
+    return (#p > 1) and p:gsub("/+$", "") or p
+  end
+  return vim.fn.stdpath("cache") .. "/pyo"
+end
+
+function M.find_repo_root(path)
+  local uv = vim.uv or vim.loop
+  local raw = (path and path ~= "") and path or vim.fn.getcwd()
+  local abs = vim.fn.fnamemodify(raw, ":p")
+  if #abs > 1 then
+    abs = abs:gsub("/+$", "")
+  end
+  local st = (uv and uv.fs_stat) and uv.fs_stat(abs) or nil
+  local start_dir = (st and st.type == "directory") and abs or vim.fn.fnamemodify(abs, ":h")
+  if #start_dir > 1 then
+    start_dir = start_dir:gsub("/+$", "")
+  end
+  local cur = start_dir
+  for _ = 1, 64 do
+    local git_path = (cur == "/") and "/.git" or (cur .. "/.git")
+    local has_git = (uv and uv.fs_stat and uv.fs_stat(git_path) ~= nil)
+      or vim.fn.isdirectory(git_path) == 1
+      or vim.fn.filereadable(git_path) == 1
+    if has_git then
+      local real = (uv and uv.fs_realpath and uv.fs_realpath(cur)) or cur
+      return vim.fs.normalize(real)
+    end
+    local parent = vim.fn.fnamemodify(cur, ":h")
+    if parent == cur then
+      break
+    end
+    cur = parent
+  end
+  local real = (uv and uv.fs_realpath and uv.fs_realpath(start_dir)) or start_dir
+  return vim.fs.normalize(real)
+end
+
 function M.start(opts)
   if M.running and M.job_id then
-    vim.notify("pyo: Jupyter server is already running", vim.log.levels.INFO)
+    if opts and opts.cache == true and opts.target_path then
+      send_json({
+        cmd = "prepare_root",
+        notebook = vim.fs.normalize(opts.target_path),
+      })
+    end
+    if not (opts and opts.silent) then
+      vim.notify("pyo: Jupyter server is already running", vim.log.levels.INFO)
+    end
     return true
   end
 
@@ -245,7 +297,10 @@ function M.start(opts)
       end)
     end,
   }
-  local job_env = {}
+  local job_env = {
+    PYO_CACHE_ENABLED = (opts and opts.cache == true) and "1" or "0",
+    PYO_CACHE_DIR = M.cache_dir(opts),
+  }
   if opts and opts.uv_path and opts.uv_path ~= "" then
     job_env.PYO_UV_PATH = opts.uv_path
   end
@@ -254,9 +309,7 @@ function M.start(opts)
   elseif opts and type(opts.requirements_file) == "string" then
     job_env.PYO_REQUIREMENTS_FILE = opts.requirements_file
   end
-  if next(job_env) ~= nil then
-    job_opts.env = job_env
-  end
+  job_opts.env = job_env
   spawned_job = vim.fn.jobstart({ py, server_py }, job_opts)
 
   if spawned_job <= 0 then
@@ -266,8 +319,74 @@ function M.start(opts)
 
   M.job_id = spawned_job
   M.running = true
-  vim.notify("pyo: Jupyter server started", vim.log.levels.INFO)
+  if opts and opts.cache == true then
+    local target = (opts.target_path and opts.target_path ~= "") and opts.target_path or vim.fn.getcwd()
+    send_json({
+      cmd = "prepare_root",
+      notebook = vim.fs.normalize(target),
+    })
+  end
+  if not (opts and opts.silent) then
+    vim.notify("pyo: Jupyter server started", vim.log.levels.INFO)
+  end
   return true
+end
+
+function M.clear_cache(target_path, opts)
+  if not (opts and opts.cache == true) then
+    return false, "pyo: cache is disabled (set cache = true to use :Jclear)"
+  end
+  local uv = vim.uv or vim.loop
+  local canon_root = M.find_repo_root(target_path)
+  local cdir = M.cache_dir(opts)
+  local map_path = cdir .. "/venv_cache.json"
+  local venvs_dir = vim.fs.normalize(cdir .. "/venvs")
+
+  local f = io.open(map_path, "rb")
+  if not f then
+    return false, "pyo: no valid cached environment for " .. canon_root
+  end
+  local raw = f:read("*a") or ""
+  f:close()
+
+  local ok_json, cache_map = pcall(vim.json.decode, raw)
+  if not ok_json or type(cache_map) ~= "table" then
+    return false, "pyo: no valid cached environment for " .. canon_root
+  end
+
+  local entry = cache_map[canon_root]
+  if type(entry) ~= "table"
+    or type(entry.venv_dir) ~= "string" or entry.venv_dir == ""
+    or type(entry.python) ~= "string" or entry.python == ""
+    or vim.fn.isdirectory(entry.venv_dir) ~= 1
+    or vim.fn.executable(entry.python) ~= 1 then
+    return false, "pyo: no valid cached environment for " .. canon_root
+  end
+
+  if M.running then
+    M.stop({ silent = true })
+  end
+
+  local real_venvs = (uv and uv.fs_realpath and uv.fs_realpath(venvs_dir)) or venvs_dir
+  local real_entry = (uv and uv.fs_realpath and uv.fs_realpath(entry.venv_dir)) or entry.venv_dir
+  if real_entry:sub(1, #real_venvs + 1) == (real_venvs .. "/") then
+    vim.fn.delete(entry.venv_dir, "rf")
+  end
+
+  cache_map[canon_root] = nil
+  local payload = (next(cache_map) == nil) and vim.empty_dict() or cache_map
+  local ok_enc, encoded = pcall(vim.json.encode, payload)
+  if ok_enc then
+    local tmp_path = map_path .. ".tmp." .. tostring(vim.fn.getpid())
+    local wf = io.open(tmp_path, "wb")
+    if wf then
+      wf:write(encoded .. "\n")
+      wf:close()
+      os.rename(tmp_path, map_path)
+    end
+  end
+
+  return true, "pyo: stopped server and cleared cached venv for " .. canon_root
 end
 
 function M.stop(opts)
@@ -343,6 +462,7 @@ function M.execute_batch(_bufnr, filepath, targets, all_cells, opts)
     all_cells = all_cells,
     resolve_deps = opts.resolve_deps ~= false,
     stop_on_error = opts.stop_on_error ~= false,
+    auto_install = opts.auto_install == true,
     kernelspec = opts.kernelspec,
   })
   if not pump_batch(norm) then

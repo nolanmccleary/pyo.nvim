@@ -436,6 +436,108 @@ class ServerUnitTests(unittest.TestCase):
                 server.shutdown_all()
             self.assertFalse(os.path.exists(sdir), "shutdown_all must wipe hermetic session venv")
 
+    def test_persistent_cache_lifecycle_and_auto_install(self) -> None:
+        import zipfile
+
+        # 1. Missing module extraction & PyPI alias resolution
+        self.assertEqual(srv._extract_missing_module("ModuleNotFoundError", "No module named 'PIL'"), "PIL")
+        self.assertEqual(srv._extract_missing_module("ImportError", "No module named 'sklearn.linear_model'"), "sklearn")
+        self.assertIsNone(srv._extract_missing_module("NameError", "No module named 'PIL'"))
+        self.assertIsNone(srv._extract_missing_module("ModuleNotFoundError", "No module named '../bad;rm'"))
+        self.assertEqual(srv._resolve_pypi_package("PIL"), "Pillow")
+        self.assertEqual(srv._resolve_pypi_package("cv2"), "opencv-python")
+        self.assertEqual(srv._resolve_pypi_package("scipy"), "scipy")
+
+        if (
+            importlib.util.find_spec("jupyter_client") is None
+            or importlib.util.find_spec("ipykernel") is None
+        ):
+            self.skipTest("jupyter_client/ipykernel not installed")
+
+        def make_wheel(out_dir: str, pkg_name: str, value: int) -> str:
+            whl_path = os.path.join(out_dir, f"{pkg_name}-0.1.0-py3-none-any.whl")
+            dist_info = f"{pkg_name}-0.1.0.dist-info"
+            with zipfile.ZipFile(whl_path, "w") as zf:
+                zf.writestr(f"{pkg_name}/__init__.py", f"VALUE = {value}\n")
+                zf.writestr(f"{dist_info}/METADATA", f"Metadata-Version: 2.1\nName: {pkg_name}\nVersion: 0.1.0\n")
+                zf.writestr(
+                    f"{dist_info}/WHEEL",
+                    "Wheel-Version: 1.0\nGenerator: pyo-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+                )
+                zf.writestr(f"{dist_info}/RECORD", "")
+            return whl_path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = os.path.join(tmp, "cache")
+            repo = os.path.join(tmp, "repo_cached")
+            os.makedirs(os.path.join(repo, ".git"), exist_ok=True)
+            nb_path = os.path.join(repo, "nb.ipynb")
+            with open(nb_path, "w", encoding="utf-8") as f:
+                f.write('{"cells":[],"metadata":{},"nbformat":4,"nbformat_minor":5}\n')
+
+            wheels_dir = os.path.join(tmp, "wheels")
+            os.makedirs(wheels_dir, exist_ok=True)
+            whl_auto = make_wheel(wheels_dir, "pyo_auto_pkg", 777)
+
+            # Session 1 creates persistent cached venv and installs local wheel via runtime -auto loop
+            srv1 = srv.PyoServer(cache_enabled=True, cache_dir=cache_dir)
+            try:
+                sess1 = srv1.ensure_session(nb_path)
+                cmap1 = srv1._read_cache_map()
+                canon_repo = os.path.realpath(repo)
+                self.assertIn(canon_repo, cmap1)
+                cached_venv_dir = cmap1[canon_repo]["venv_dir"]
+                cached_py = cmap1[canon_repo]["python"]
+                self.assertTrue(os.path.isdir(cached_venv_dir))
+                self.assertTrue(srv._is_valid_venv(cached_venv_dir, cached_py))
+
+                # Simulate runtime -auto retry when cell raises ModuleNotFoundError
+                orig_map = dict(srv._IMPORT_TO_PYPI)
+                srv._IMPORT_TO_PYPI["pyo_auto_pkg"] = whl_auto
+                try:
+                    st1 = sess1.execute_cell(1, 1, "import pyo_auto_pkg\nassert pyo_auto_pkg.VALUE == 777\n")
+                    self.assertEqual(st1, "error")
+                    self.assertIsNotNone(sess1.last_cell_error)
+                    mod = srv._extract_missing_module(*sess1.last_cell_error)
+                    self.assertEqual(mod, "pyo_auto_pkg")
+                    pkg = srv._resolve_pypi_package(mod)
+                    ok_inst, msg_inst = srv1.install_packages(nb_path, [pkg], [])
+                    self.assertTrue(ok_inst, msg_inst)
+                    st2 = sess1.execute_cell(1, 1, "import pyo_auto_pkg\nassert pyo_auto_pkg.VALUE == 777\n")
+                    self.assertEqual(st2, "ok")
+                finally:
+                    srv._IMPORT_TO_PYPI.clear()
+                    srv._IMPORT_TO_PYPI.update(orig_map)
+            finally:
+                srv1.shutdown_all()
+
+            # Cached venv MUST persist after shutdown_all()
+            self.assertTrue(os.path.isdir(cached_venv_dir))
+
+            # Session 2 reuses the exact cached venv (pyo_auto_pkg is still installed!)
+            srv2 = srv.PyoServer(cache_enabled=True, cache_dir=cache_dir)
+            try:
+                sess2 = srv2.ensure_session(nb_path)
+                self.assertEqual(
+                    sess2.execute_cell(2, 1, "import pyo_auto_pkg; assert pyo_auto_pkg.VALUE == 777\n"),
+                    "ok",
+                )
+            finally:
+                srv2.shutdown_all()
+
+            # Corrupt cached python symlink -> Session 3 detects invalid cache, rebuilds, updates map
+            os.unlink(cached_py)
+            os.symlink("/nonexistent/broken_python", cached_py)
+            self.assertFalse(srv._is_valid_venv(cached_venv_dir, cached_py))
+            srv3 = srv.PyoServer(cache_enabled=True, cache_dir=cache_dir)
+            try:
+                sess3 = srv3.ensure_session(nb_path)
+                cmap3 = srv3._read_cache_map()
+                self.assertTrue(srv._is_valid_venv(cmap3[canon_repo]["venv_dir"], cmap3[canon_repo]["python"]))
+                self.assertEqual(sess3.execute_cell(3, 1, "import sys\nassert sys.prefix\n"), "ok")
+            finally:
+                srv3.shutdown_all()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -109,13 +109,14 @@ Run `:Jinstall!` to delete and recreate the virtualenv cleanly. If you already m
 | Command | Action |
 |---|---|
 | `:Jstart` | Start the session-bound Jupyter server for this Neovim session |
-| `:Jstop` | Stop the Jupyter server, all active kernels, and remove ephemeral session venvs |
+| `:Jstop` | Stop the Jupyter server, all active kernels, and remove ephemeral session venvs (preserves cached venvs when `cache = true`) |
+| `:Jclear` | Stop server and wipe the persistent cached venv entry for the current root (`cache = true` only) |
 | `:Jinterrupt` | Interrupt the running Jupyter kernel for the current `.ipynb` file |
 | `:Jrestart` | Restart the Jupyter kernel for the current `.ipynb` (preserves session venv) |
-| `:Jr <N>` | Run code cell `N` in the current `.ipynb` (auto-runs unexecuted/edited prerequisites) |
-| `:Jr! <N>` | Run code cell `N` directly without prerequisite resolution |
-| `:Jr <A>-<B>` | Run code cells `A..B` (supports reverse order like `:Jr 3-1`; errors if out of range) |
-| `:Ja` | Run all code cells in the current `.ipynb` file |
+| `:Jr [-auto] <N>` | Run code cell `N` (auto-runs prerequisites; `-auto` auto-installs missing modules on `ModuleNotFoundError`) |
+| `:Jr! [-auto] <N>` | Run code cell `N` directly without prerequisite resolution |
+| `:Jr [-auto] <A>-<B>` | Run code cells `A..B` (supports reverse order like `:Jr 3-1`; errors if out of range) |
+| `:Ja [-auto]` | Run all code cells (`-auto` installs missing modules on the fly and retries) |
 | `:Jview` | Toggle current window between editable source and dedicated live-synced preview buffer |
 | `:Jsl <size>` | Set session-wide LaTeX render scale (default bounds `0.5`–`3.0`) |
 | `:Jsl <index> <size>` | Override LaTeX scale for numbered LaTeX block `<index>` in the current file |
@@ -148,6 +149,8 @@ require("pyo").setup({
   uv_path = nil,                -- explicit uv binary override
   auto_start = "manual",        -- "manual" | "on_open" | "on_command"
   requirements_file = "pyoreqs.txt", -- repo-root file auto-installed in session venv (false to disable)
+  cache = false,                -- persist per-repo session venvs across sessions
+  cache_dir = nil,              -- optional cache root (defaults to stdpath("cache")/pyo)
   cell_width = nil,             -- legacy alias for max_width
   max_width = nil,              -- nil = fill full window width
   max_image_rows = 22,          -- max terminal rows per rendered image
@@ -214,7 +217,8 @@ vim.lsp.enable("pyright")
 
 ### 4. Hermetic Session Virtualenvs, `auto_start` & Python Runtime
 - **Server & driver Python resolution order**: `opts.python_path` -> `stdpath("data")/pyo-venv` -> `$VIRTUAL_ENV` -> `$CONDA_PREFIX` -> `python3` on `$PATH`.
-- **Hermetic notebook kernels (zero folder `.venv` coupling)**: `pyo.nvim` never executes or modifies project `.venv`/`venv` folders or global Jupyter kernelspecs. Instead, `:Jstart` manages isolated ephemeral session virtualenvs (seeded with `ipykernel`) under the system temp directory and removes them cleanly on `:Jstop`, `VimLeavePre`, or `SIGHUP`.
+- **Hermetic notebook kernels (zero folder `.venv` coupling)**: `pyo.nvim` never executes or modifies project `.venv`/`venv` folders or global Jupyter kernelspecs. Instead, `:Jstart` manages isolated session virtualenvs (seeded with `ipykernel`) under the system temp directory (wiped on `:Jstop`/exit) or under `stdpath("cache")/pyo/` (`venv_cache.json` + `venvs/`) when `cache = true`. Use `:Jclear` to stop the server and clear the cached venv for the current repo root.
+- **Runtime `-auto` install (`:Ja -auto` / `:Jr -auto`)**: catches `ModuleNotFoundError` at runtime, maps common import names to PyPI distributions (e.g. `PIL` -> `Pillow`, `sklearn` -> `scikit-learn`), installs the package into the active session venv, invalidates import caches, and retries the cell.
 - **Repo dependencies (`requirements_file`)**: by default, `pyo.nvim` checks for `<repo_root>/pyoreqs.txt` (does **not** install `requirements.txt` automatically unless you set `requirements_file = "requirements.txt"` in `setup()`).
 - **Live session package installs**: `:Jinstall <pkg>` and `:Jinstall -<file.txt>` install directly into the active ephemeral session venv and invalidate Python's import caches in live kernels immediately. Bare `:Jinstall[!]` bootstraps/recreates `stdpath("data")/pyo-venv`.
 - **Server lifecycle (`auto_start`)**: `"manual"` (default; require `:Jstart`), `"on_open"` (auto-start on opening the first `.ipynb`), or `"on_command"` (auto-start on `:Jr`, `:Ja`, or `:Jinstall <pkg>`).

@@ -968,8 +968,11 @@ function M.on_buf_read(bufnr, filepath)
     render_preview(bufnr, state, nil)
   end
   vim.api.nvim_exec_autocmds("BufReadPost", { buffer = bufnr, modeline = false })
-  if (M.opts or {}).auto_start == "on_open" and not server.running then
-    server.start(M.opts)
+  if (M.opts or {}).auto_start == "on_open" then
+    server.start(vim.tbl_extend("force", M.opts or {}, {
+      target_path = filepath,
+      silent = server.running,
+    }))
   end
 end
 
@@ -1481,7 +1484,7 @@ function M.on_server_event(ev)
       vim.log.levels.INFO
     )
     return
-  elseif kind == "batch_done" or kind == "status_info" or kind == "server_warn" or kind == "install_done" then
+  elseif kind == "batch_done" or kind == "status_info" or kind == "server_warn" or kind == "install_done" or kind == "root_prepared" then
     return
   end
 
