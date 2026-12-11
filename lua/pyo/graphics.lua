@@ -71,6 +71,8 @@ if ffi_ok then
   ]])
 end
 
+local uv = vim.uv
+
 --- Configure graphics options.
 ---@param opts? table { graphics?: string, force_direct?: boolean, tmux_auto_passthrough?: boolean }
 function M.setup(opts)
@@ -80,30 +82,49 @@ function M.setup(opts)
   tmux_auto_passthrough = (opts.tmux_auto_passthrough ~= false)
 end
 
---- Reset cached terminal/tmux detection and cell geometry (primarily for tests).
-function M.reset_detection_cache()
-  tmux_passthrough_checked = false
-  tmux_passthrough_ok = false
-  warned_passthrough = false
-  tmux_outer_checked = false
-  tmux_outer_ok = false
-  cached_cell_size = nil
-end
-
-local function in_tmux()
-  return vim.env.TMUX ~= nil and vim.env.TMUX ~= ""
-end
-
 local function is_nonempty(val)
   return val ~= nil and val ~= ""
 end
 
+local function in_tmux()
+  return is_nonempty(vim.env.TMUX)
+end
+
+local function tmux_exec(args, use_pane)
+  local cmd = {}
+  local pane = use_pane and vim.env.TMUX_PANE or nil
+  for i, a in ipairs(args) do
+    cmd[#cmd + 1] = a
+    if i == 2 and is_nonempty(pane) then
+      cmd[#cmd + 1] = "-t"
+      cmd[#cmd + 1] = pane
+    end
+  end
+  local ok, res = pcall(function()
+    return vim.system(cmd, { text = true }):wait()
+  end)
+  if not ok or type(res) ~= "table" then
+    return false, ""
+  end
+  return res.code == 0, vim.trim(res.stdout or "")
+end
+
+local function query_tmux_passthrough()
+  local ok_p, pval = tmux_exec({ "tmux", "show-options", "-pv", "allow-passthrough" }, true)
+  if ok_p and pval ~= "" then
+    return pval, true
+  end
+  local ok_g, gval = tmux_exec({ "tmux", "show-options", "-gv", "allow-passthrough" }, false)
+  if ok_g and gval ~= "" then
+    return gval, false
+  end
+  return nil, false
+end
+
 --- Check whether direct remote base64 streaming (t=d) should be used instead of temp files.
 function M.is_remote()
-  if force_direct then
-    return true
-  end
-  return is_nonempty(vim.env.SSH_CONNECTION)
+  return force_direct
+    or is_nonempty(vim.env.SSH_CONNECTION)
     or is_nonempty(vim.env.SSH_TTY)
     or is_nonempty(vim.env.SSH_CLIENT)
 end
@@ -120,10 +141,7 @@ local function direct_env_kitty_capable()
     return true
   end
   local tp = vim.env.TERM_PROGRAM
-  if tp == "kitty" or tp == "ghostty" or tp == "WezTerm" then
-    return true
-  end
-  return false
+  return tp == "kitty" or tp == "ghostty" or tp == "WezTerm"
 end
 
 local function tmux_outer_kitty_capable()
@@ -132,27 +150,24 @@ local function tmux_outer_kitty_capable()
   end
   tmux_outer_checked = true
 
-  local pane = vim.env.TMUX_PANE
-  local msg_cmd = (pane and pane ~= "")
-    and { "tmux", "display-message", "-p", "-t", pane, "#{client_termname}|#{client_termtype}" }
-    or { "tmux", "display-message", "-p", "#{client_termname}|#{client_termtype}" }
-  local client_info = vim.fn.system(msg_cmd)
-  if vim.v.shell_error == 0 and client_info then
-    local lower = client_info:lower()
+  local ok_msg, info = tmux_exec({ "tmux", "display-message", "-p", "#{client_termname}|#{client_termtype}" }, true)
+  if ok_msg and info ~= "" then
+    local lower = info:lower()
     if lower:find("kitty", 1, true) or lower:find("ghostty", 1, true) or lower:find("wezterm", 1, true) then
       tmux_outer_ok = true
       return true
     end
   end
 
-  local env_out = vim.fn.system({ "tmux", "show-environment" })
-  if vim.v.shell_error == 0 and env_out then
+  local ok_env, env_out = tmux_exec({ "tmux", "show-environment" }, false)
+  if ok_env and env_out ~= "" then
     for _, line in ipairs(vim.split(env_out, "\n", { plain = true })) do
       if line ~= "" and line:sub(1, 1) ~= "-" then
-        if line:match("^KITTY_WINDOW_ID=.+")
-          or line:match("^KITTY_PID=.+")
-          or line:match("^GHOSTTY_RESOURCES_DIR=.+")
-          or line:match("^WEZTERM_PANE=.+") then
+        local detected = line:match("^KITTY_WINDOW_ID=(.+)$")
+          or line:match("^KITTY_PID=(.+)$")
+          or line:match("^GHOSTTY_RESOURCES_DIR=(.+)$")
+          or line:match("^WEZTERM_PANE=(.+)$")
+        if detected ~= nil then
           tmux_outer_ok = true
           return true
         end
@@ -177,65 +192,40 @@ local function ensure_tmux_passthrough(readonly)
     return tmux_passthrough_ok
   end
 
-  local pane = vim.env.TMUX_PANE
+  local function finish(ok_val, warn_msg)
+    tmux_passthrough_checked = true
+    tmux_passthrough_ok = ok_val
+    if not ok_val and not readonly and warn_msg and not warned_passthrough then
+      warned_passthrough = true
+      vim.notify(warn_msg, vim.log.levels.WARN)
+    end
+    return ok_val
+  end
+
   if not readonly and tmux_auto_passthrough then
-    local cmd = (pane and pane ~= "")
-      and { "tmux", "set", "-p", "-t", pane, "allow-passthrough", "on" }
-      or { "tmux", "set", "-p", "allow-passthrough", "on" }
-    vim.fn.system(cmd)
-    if vim.v.shell_error == 0 then
-      tmux_passthrough_checked = true
-      tmux_passthrough_ok = true
-      return true
+    local ok_set = tmux_exec({ "tmux", "set", "-p", "allow-passthrough", "on" }, true)
+    if ok_set then
+      return finish(true)
     end
   end
 
-  local check_cmd = (pane and pane ~= "")
-    and { "tmux", "show-options", "-pv", "-t", pane, "allow-passthrough" }
-    or { "tmux", "show-options", "-pv", "allow-passthrough" }
-  local val = vim.trim(vim.fn.system(check_cmd) or "")
-  if vim.v.shell_error == 0 and val ~= "" then
-    if val == "on" or val == "all" then
-      tmux_passthrough_checked = true
-      tmux_passthrough_ok = true
-      return true
-    elseif val == "off" then
-      tmux_passthrough_checked = true
-      tmux_passthrough_ok = false
-      if not readonly and not warned_passthrough then
-        warned_passthrough = true
-        vim.notify(
-          "pyo: tmux pane allow-passthrough is off; figures will render as stubs",
-          vim.log.levels.WARN
-        )
-      end
-      return false
-    end
+  local qval, from_pane = query_tmux_passthrough()
+  if qval == "on" or qval == "all" then
+    return finish(true)
   end
-  local gval = vim.trim(vim.fn.system({ "tmux", "show-options", "-gv", "allow-passthrough" }) or "")
-  if vim.v.shell_error == 0 and (gval == "on" or gval == "all") then
-    tmux_passthrough_checked = true
-    tmux_passthrough_ok = true
-    return true
+  if from_pane and qval == "off" then
+    return finish(false, "pyo: tmux pane allow-passthrough is off; figures will render as stubs")
   end
 
   if not readonly then
-    tmux_passthrough_checked = true
-    tmux_passthrough_ok = false
-    if not warned_passthrough then
-      warned_passthrough = true
-      vim.notify(
-        "pyo: tmux allow-passthrough is off and could not be enabled; figures will render as stubs",
-        vim.log.levels.WARN
-      )
-    end
+    return finish(false, "pyo: tmux allow-passthrough is off and could not be enabled; figures will render as stubs")
   end
   return false
 end
 
 local function stderr_is_tty()
-  if vim.v.stderr and vim.v.stderr > 0 and vim.uv and vim.uv.guess_handle then
-    local ok, h = pcall(vim.uv.guess_handle, 2)
+  if vim.v.stderr and vim.v.stderr > 0 and uv.guess_handle then
+    local ok, h = pcall(uv.guess_handle, 2)
     return ok and h == "tty"
   end
   return false
@@ -256,7 +246,7 @@ local function can_write_tty()
   return false
 end
 
-local function has_tty_and_kitty(opts)
+function M.is_supported(opts)
   if graphics_mode == "off" then
     return false
   end
@@ -266,14 +256,8 @@ local function has_tty_and_kitty(opts)
   if #vim.api.nvim_list_uis() == 0 then
     return false
   end
-  if graphics_mode ~= "kitty" then
-    local capable = direct_env_kitty_capable()
-    if not capable and in_tmux() then
-      capable = tmux_outer_kitty_capable()
-    end
-    if not capable then
-      return false
-    end
+  if graphics_mode ~= "kitty" and not direct_env_kitty_capable() and not (in_tmux() and tmux_outer_kitty_capable()) then
+    return false
   end
   if not can_write_tty() then
     return false
@@ -284,28 +268,11 @@ local function has_tty_and_kitty(opts)
   return true
 end
 
-function M.is_supported(opts)
-  return has_tty_and_kitty(opts)
-end
-
 function M.tmux_passthrough_status()
   if not in_tmux() then
     return "n/a"
   end
-  local pane = vim.env.TMUX_PANE
-  local pval = vim.trim(vim.fn.system(
-    (pane and pane ~= "")
-      and { "tmux", "show-options", "-pv", "-t", pane, "allow-passthrough" }
-      or { "tmux", "show-options", "-pv", "allow-passthrough" }
-  ) or "")
-  if vim.v.shell_error == 0 and (pval == "on" or pval == "all" or pval == "off") then
-    return pval
-  end
-  local gval = vim.trim(vim.fn.system({ "tmux", "show-options", "-gv", "allow-passthrough" }) or "")
-  if vim.v.shell_error == 0 and gval ~= "" then
-    return gval
-  end
-  return "off"
+  return query_tmux_passthrough() or "off"
 end
 
 local function tiocgwinsz_request()
@@ -333,42 +300,25 @@ function M.refresh_cell_size()
       local ws = ffi.new("struct pyo_winsize")
       local ok, rc = pcall(ffi.C.ioctl, fd, req, ws)
       if ok and rc == 0 and ws.ws_col > 0 and ws.ws_row > 0 and ws.ws_xpixel > 0 and ws.ws_ypixel > 0 then
-        cached_cell_size = {
-          cell_w = ws.ws_xpixel / ws.ws_col,
-          cell_h = ws.ws_ypixel / ws.ws_row,
-          detected = true,
-        }
+        cached_cell_size = { cell_w = ws.ws_xpixel / ws.ws_col, cell_h = ws.ws_ypixel / ws.ws_row, detected = true }
         return cached_cell_size
       end
     end
   end
 
   if in_tmux() then
-    local pane = vim.env.TMUX_PANE
-    local msg_cmd = (pane and pane ~= "")
-      and { "tmux", "display-message", "-p", "-t", pane, "#{client_cell_width} #{client_cell_height}" }
-      or { "tmux", "display-message", "-p", "#{client_cell_width} #{client_cell_height}" }
-    local out = vim.trim(vim.fn.system(msg_cmd) or "")
-    if vim.v.shell_error == 0 then
+    local ok_m, out = tmux_exec({ "tmux", "display-message", "-p", "#{client_cell_width} #{client_cell_height}" }, true)
+    if ok_m then
       local cw, ch = out:match("^(%d+)%s+(%d+)$")
-      cw = tonumber(cw)
-      ch = tonumber(ch)
+      cw, ch = tonumber(cw), tonumber(ch)
       if cw and ch and cw > 0 and ch > 0 then
-        cached_cell_size = {
-          cell_w = cw,
-          cell_h = ch,
-          detected = true,
-        }
+        cached_cell_size = { cell_w = cw, cell_h = ch, detected = true }
         return cached_cell_size
       end
     end
   end
 
-  cached_cell_size = {
-    cell_w = 10,
-    cell_h = 20,
-    detected = false,
-  }
+  cached_cell_size = { cell_w = 10, cell_h = 20, detected = false }
   return cached_cell_size
 end
 
@@ -379,6 +329,11 @@ function M.get_cell_size()
   return cached_cell_size
 end
 
+local function read_u32_be(s, offset)
+  local a, b, c, d = s:byte(offset, offset + 3)
+  return ((a * 256 + b) * 256 + c) * 256 + d
+end
+
 --- Extract pixel width & height from base64-encoded PNG IHDR chunk.
 ---@param b64_data string
 ---@return integer|nil, integer|nil
@@ -386,26 +341,16 @@ function M.png_dimensions(b64_data)
   if type(b64_data) ~= "string" or b64_data == "" then
     return nil, nil
   end
-  local trimmed = b64_data:gsub("^%s+", "")
-  local prefix = trimmed:sub(1, 128):gsub("%s+", ""):sub(1, 48)
-  local rem = #prefix % 4
-  if rem ~= 0 then
-    prefix = prefix:sub(1, #prefix - rem)
-  end
+  local prefix = b64_data:gsub("^%s+", ""):sub(1, 128):gsub("%s+", ""):sub(1, 48)
+  prefix = prefix:sub(1, #prefix - (#prefix % 4))
   if #prefix < 32 then
     return nil, nil
   end
   local ok, raw = pcall(vim.base64.decode, prefix)
-  if not ok or not raw or #raw < 24 then
+  if not ok or not raw or #raw < 24 or raw:sub(1, 8) ~= "\137PNG\r\n\26\n" or raw:sub(13, 16) ~= "IHDR" then
     return nil, nil
   end
-  if raw:sub(1, 8) ~= "\137PNG\r\n\26\n" or raw:sub(13, 16) ~= "IHDR" then
-    return nil, nil
-  end
-  local b1, b2, b3, b4 = raw:byte(17, 20)
-  local h1, h2, h3, h4 = raw:byte(21, 24)
-  local w = ((b1 * 256 + b2) * 256 + b3) * 256 + b4
-  local h = ((h1 * 256 + h2) * 256 + h3) * 256 + h4
+  local w, h = read_u32_be(raw, 17), read_u32_be(raw, 21)
   if w <= 0 or h <= 0 then
     return nil, nil
   end
@@ -487,20 +432,14 @@ local function ensure_session_tmp_dir()
   if session_tmp_dir and vim.fn.isdirectory(session_tmp_dir) == 1 then
     return session_tmp_dir
   end
-  local base = (vim.uv and vim.uv.os_tmpdir and vim.uv.os_tmpdir())
-    or vim.fn.fnamemodify(vim.fn.tempname(), ":h")
-  local cand = string.format("%s/pyo.nvim-img-%d", base:gsub("/+$", ""), vim.fn.getpid())
+  local base = uv.os_tmpdir() or vim.fn.fnamemodify(vim.fn.tempname(), ":h")
+  local cand = string.format("%s/pyo.nvim-img-%d", base:gsub("/+$", ""), uv.os_getpid())
   local ok = pcall(vim.fn.mkdir, cand, "p", 448) -- 0700 owner-only permissions
   if not ok or vim.fn.isdirectory(cand) ~= 1 then
     return nil
   end
   session_tmp_dir = cand
   return session_tmp_dir
-end
-
---- Expose current session image temp directory (for health/testing).
-function M.get_session_tmp_dir()
-  return ensure_session_tmp_dir()
 end
 
 local function write_temp_png(file_tag, clean_b64)
@@ -527,32 +466,35 @@ local function write_temp_png(file_tag, clean_b64)
   return path
 end
 
+local function mark_buf_id(bufnr, img_id)
+  buf_images[bufnr] = buf_images[bufnr] or {}
+  buf_images[bufnr][img_id] = true
+  if active_render_ids[bufnr] then
+    active_render_ids[bufnr][img_id] = true
+  end
+  if capture_stack[bufnr] then
+    capture_stack[bufnr][img_id] = true
+  end
+  return ensure_img_hl(img_id)
+end
+
 --- Split base64 payload into <=4096-byte direct Kitty graphics chunks (t=d).
 ---@param img_id integer
 ---@param clean_b64 string
 ---@return string[]
 function M.build_direct_chunks(img_id, clean_b64)
-  local chunks = {}
-  local chunk_size = 4096
-  local n = #clean_b64
-  if n <= chunk_size then
-    chunks[1] = string.format("\027_Ga=t,t=d,f=100,i=%d,q=2;%s\027\\", img_id, clean_b64)
-    return chunks
-  end
-  local idx = 1
-  local pos = 1
-  while pos <= n do
+  local chunks, chunk_size, n, pos = {}, 4096, #clean_b64, 1
+  repeat
     local next_pos = math.min(n, pos + chunk_size - 1)
-    local part = clean_b64:sub(pos, next_pos)
     local more = (next_pos < n) and 1 or 0
-    if idx == 1 then
-      chunks[idx] = string.format("\027_Ga=t,t=d,f=100,i=%d,q=2,m=%d;%s\027\\", img_id, more, part)
+    local part = clean_b64:sub(pos, next_pos)
+    if pos == 1 then
+      chunks[1] = string.format("\027_Ga=t,t=d,f=100,i=%d,q=2%s;%s\027\\", img_id, more == 1 and ",m=1" or "", part)
     else
-      chunks[idx] = string.format("\027_Gm=%d;%s\027\\", more, part)
+      chunks[#chunks + 1] = string.format("\027_Gm=%d;%s\027\\", more, part)
     end
-    idx = idx + 1
     pos = next_pos + 1
-  end
+  until pos > n
   return chunks
 end
 
@@ -571,37 +513,35 @@ local function get_b64_meta(b64_data, need_hash)
 end
 
 local function transmit_with_grid(bufnr, clean, w, h, cols, rows, base_key)
-  if not has_tty_and_kitty() or not w or not h or clean == "" then
-    return {
-      supported = false,
-      width = w,
-      height = h,
-      cols = cols,
-      rows = rows,
-    }
+  local function fail_result()
+    return { supported = false, width = w, height = h, cols = cols, rows = rows }
+  end
+  if not M.is_supported() or not w or not h or clean == "" then
+    return fail_result()
   end
 
   local remote = M.is_remote()
   local key = string.format("%s:%dx%d:%s", base_key or vim.fn.sha256(clean), cols, rows, remote and "d" or "f")
   local cached = hash_cache[key]
   if cached then
-    buf_images[bufnr] = buf_images[bufnr] or {}
-    buf_images[bufnr][cached.id] = true
-    if active_render_ids[bufnr] then
-      active_render_ids[bufnr][cached.id] = true
-    end
-    if capture_stack[bufnr] then
-      capture_stack[bufnr][cached.id] = true
-    end
-    ensure_img_hl(cached.id)
+    mark_buf_id(bufnr, cached.id)
     return cached
   end
 
-  local img_id = next_img_id
-  next_img_id = next_img_id + 1
-  if next_img_id > 0xFFFFFF then
-    next_img_id = 0x010101
+  local function alloc_img_id()
+    local span = 0xFFFFFF - 0x010101 + 1
+    for _ = 1, span do
+      local candidate = next_img_id
+      next_img_id = (next_img_id < 0xFFFFFF) and (next_img_id + 1) or 0x010101
+      if img_hl_defined[candidate] == nil then
+        return candidate
+      end
+    end
+    local candidate = next_img_id
+    next_img_id = (next_img_id < 0xFFFFFF) and (next_img_id + 1) or 0x010101
+    return candidate
   end
+  local img_id = alloc_img_id()
 
   local function rollback_upload(tmp_path)
     pcall(write_tty, string.format("\027_Ga=d,d=I,i=%d,q=2;\027\\", img_id))
@@ -609,13 +549,7 @@ local function transmit_with_grid(bufnr, clean, w, h, cols, rows, base_key)
       temp_files[tmp_path] = nil
       pcall(os.remove, tmp_path)
     end
-    return {
-      supported = false,
-      width = w,
-      height = h,
-      cols = cols,
-      rows = rows,
-    }
+    return fail_result()
   end
 
   local tmp_path = nil
@@ -630,29 +564,20 @@ local function transmit_with_grid(bufnr, clean, w, h, cols, rows, base_key)
       return rollback_upload(nil)
     end
   else
-    local file_tag = vim.fn.sha256(key):sub(1, 16)
-    tmp_path = write_temp_png(file_tag, clean)
+    tmp_path = write_temp_png(vim.fn.sha256(key):sub(1, 16), clean)
     if not tmp_path then
-      return {
-        supported = false,
-        width = w,
-        height = h,
-        cols = cols,
-        rows = rows,
-      }
+      return fail_result()
     end
-    local b64_path = vim.base64.encode(tmp_path)
-    local transmit_seq = string.format("\027_Ga=t,t=f,f=100,i=%d,q=2;%s\027\\", img_id, b64_path)
+    local transmit_seq = string.format("\027_Ga=t,t=f,f=100,i=%d,q=2;%s\027\\", img_id, vim.base64.encode(tmp_path))
     if not write_tty(transmit_seq .. place_seq) then
       return rollback_upload(tmp_path)
     end
   end
 
-  local hl = ensure_img_hl(img_id)
   local entry = {
     supported = true,
     id = img_id,
-    hl = hl,
+    hl = mark_buf_id(bufnr, img_id),
     cols = cols,
     rows = rows,
     width = w,
@@ -660,14 +585,6 @@ local function transmit_with_grid(bufnr, clean, w, h, cols, rows, base_key)
     tmp_path = tmp_path,
   }
   hash_cache[key] = entry
-  buf_images[bufnr] = buf_images[bufnr] or {}
-  buf_images[bufnr][img_id] = true
-  if active_render_ids[bufnr] then
-    active_render_ids[bufnr][img_id] = true
-  end
-  if capture_stack[bufnr] then
-    capture_stack[bufnr][img_id] = true
-  end
   return entry
 end
 
@@ -717,7 +634,7 @@ local function evict_unused_ids(evict)
   if not evict or next(evict) == nil then
     return
   end
-  if has_tty_and_kitty() then
+  if M.is_supported() then
     local seqs = {}
     for img_id, _ in pairs(evict) do
       table.insert(seqs, string.format("\027_Ga=d,d=I,i=%d,q=2\027\\", img_id))
@@ -739,7 +656,6 @@ local function evict_unused_ids(evict)
     end
   end
 end
-M._evict_unused_ids = evict_unused_ids
 
 function M.is_id_alive(img_id)
   return type(img_id) == "number" and img_hl_defined[img_id] ~= nil
@@ -749,18 +665,9 @@ end
 ---@param bufnr integer
 ---@param img_id integer
 function M.touch_id(bufnr, img_id)
-  if not bufnr or type(img_id) ~= "number" then
-    return
+  if bufnr and type(img_id) == "number" then
+    mark_buf_id(bufnr, img_id)
   end
-  buf_images[bufnr] = buf_images[bufnr] or {}
-  buf_images[bufnr][img_id] = true
-  if active_render_ids[bufnr] then
-    active_render_ids[bufnr][img_id] = true
-  end
-  if capture_stack[bufnr] then
-    capture_stack[bufnr][img_id] = true
-  end
-  ensure_img_hl(img_id)
 end
 
 --- Run fn() and return an array of image IDs transmitted or touched for bufnr.
@@ -885,6 +792,8 @@ function M.cleanup_all()
   hash_cache = {}
   buf_images = {}
   active_render_ids = {}
+  capture_stack = {}
+  img_hl_defined = {}
 end
 
 return M

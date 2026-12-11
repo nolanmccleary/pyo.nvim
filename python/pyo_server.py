@@ -16,9 +16,9 @@ import ast
 import atexit
 import builtins
 from collections import OrderedDict
+from collections.abc import Callable, Iterator
 import hashlib
 import json
-import math
 import os
 import queue
 import re
@@ -35,67 +35,26 @@ import warnings
 
 from jupyter_client import KernelManager, MultiKernelManager
 
+_PYO_PY_DIR = os.path.dirname(os.path.abspath(__file__))
+if _PYO_PY_DIR not in sys.path:
+    sys.path.insert(0, _PYO_PY_DIR)
 
-_STDOUT_LOCK = threading.Lock()
-_SHUTTING_DOWN = threading.Event()
-_BUILTIN_NAMES = frozenset(dir(builtins)) | {"__name__", "__doc__", "__package__"}
-_MUTATING_METHODS = frozenset(
-    {
-        "append",
-        "extend",
-        "insert",
-        "pop",
-        "remove",
-        "clear",
-        "sort",
-        "reverse",
-        "update",
-        "setdefault",
-        "add",
-        "discard",
-        "popitem",
-    }
+from _pyo_ipc import (  # noqa: E402, F401
+    _json_sanitize,
+    emit,
+    install_exit_signals,
+    is_pid_alive as _is_pid_alive,
+    iter_ndjson_stdin,
+    start_ppid_watchdog,
 )
 
 
-def _json_sanitize(obj: t.Any, _seen: set[int] | None = None) -> t.Any:
-    if obj is None or isinstance(obj, (bool, int, str)):
-        return obj
-    if isinstance(obj, float):
-        return obj if math.isfinite(obj) else None
-    if isinstance(obj, (bytes, bytearray, memoryview)):
-        return bytes(obj).decode("utf-8", errors="replace")
-    if isinstance(obj, (dict, list, tuple, set, frozenset)):
-        seen = _seen if _seen is not None else set()
-        oid = id(obj)
-        if oid in seen:
-            return "[Circular]"
-        seen.add(oid)
-        try:
-            if isinstance(obj, dict):
-                return {str(k): _json_sanitize(v, seen) for k, v in obj.items()}
-            return [_json_sanitize(v, seen) for v in obj]
-        finally:
-            seen.discard(oid)
-    try:
-        return str(obj)
-    except Exception:
-        return "<unserializable>"
-
-
-def emit(payload: dict[str, t.Any]) -> None:
-    """Write a single strict RFC 8259 JSON line to stdout thread-safely."""
-    line = json.dumps(
-        _json_sanitize(payload),
-        separators=(",", ":"),
-        allow_nan=False,
-    )
-    with _STDOUT_LOCK:
-        try:
-            sys.stdout.write(line + "\n")
-            sys.stdout.flush()
-        except (BrokenPipeError, OSError):
-            pass
+_SHUTTING_DOWN = threading.Event()
+_BUILTIN_NAMES = frozenset(dir(builtins)) | {"__name__", "__doc__", "__package__"}
+_MUTATING_METHODS = frozenset({
+    "append", "extend", "insert", "pop", "remove", "clear", "sort",
+    "reverse", "update", "setdefault", "add", "discard", "popitem",
+})
 
 
 class PyoKernelManager(KernelManager):
@@ -191,9 +150,12 @@ def _find_uv(uv_override: str | None = None) -> str | None:
     candidates.extend([
         os.path.expanduser(os.path.join("~", ".local", "bin", exe_name)),
         os.path.expanduser(os.path.join("~", ".cargo", "bin", exe_name)),
-        os.path.join("/opt/homebrew/bin", exe_name),
-        os.path.join("/usr/local/bin", exe_name),
     ])
+    if os.name != "nt":
+        candidates.extend([
+            os.path.join("/opt/homebrew/bin", exe_name),
+            os.path.join("/usr/local/bin", exe_name),
+        ])
     for cand in candidates:
         if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
             return cand
@@ -267,7 +229,7 @@ def _is_valid_venv(venv_dir: str, venv_py: str) -> bool:
             check=False,
         )
         return res.returncode == 0
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         return False
 
 
@@ -286,16 +248,6 @@ def sanitize_cell_for_ast(code: str) -> str:
         else:
             out_lines.append(line)
     return "\n".join(out_lines)
-
-
-def _extract_target_names(node: ast.AST) -> set[str]:
-    names: set[str] = set()
-    if isinstance(node, ast.Name):
-        names.add(node.id)
-    elif isinstance(node, (ast.Tuple, ast.List, ast.Starred)):
-        for child in ast.iter_child_nodes(node):
-            names.update(_extract_target_names(child))
-    return names
 
 
 def _root_name(node: ast.AST) -> str | None:
@@ -320,6 +272,14 @@ class _CellAnalyzer(ast.NodeVisitor):
         self._scopes: list[tuple[str, set[str]]] = [("module", set())]
         self._global_scopes: list[set[str]] = [set()]
 
+    def _push_scope(self, kind: str, names: set[str] | None = None) -> None:
+        self._scopes.append((kind, set() if names is None else names))
+        self._global_scopes.append(set())
+
+    def _pop_scope(self) -> None:
+        self._global_scopes.pop()
+        self._scopes.pop()
+
     def _is_bound(self, name: str) -> bool:
         if name in _BUILTIN_NAMES:
             return True
@@ -332,54 +292,44 @@ class _CellAnalyzer(ast.NodeVisitor):
                 return True
         return False
 
-    def _has_outer_global(self, name: str) -> bool:
-        return any(name in gs for gs in self._global_scopes)
-
     def _bind(self, name: str) -> None:
         if len(self._scopes) == 1:
             self.defs.add(name)
-            self._scopes[0][1].add(name)
         elif name in self._global_scopes[-1]:
             self.mutates.add(name)
-            self._scopes[-1][1].add(name)
-        else:
-            self._scopes[-1][1].add(name)
+        self._scopes[-1][1].add(name)
 
     def _bind_non_comp(self, name: str) -> None:
-        if self._has_outer_global(name):
-            for idx in range(len(self._scopes) - 1, -1, -1):
-                skind, scope = self._scopes[idx]
-                if skind != "comp" and name in self._global_scopes[idx]:
-                    if idx == 0:
-                        self.defs.add(name)
-                    else:
-                        self.mutates.add(name)
-                    scope.add(name)
-                    return
+        first_non_comp: tuple[int, set[str]] | None = None
         for idx in range(len(self._scopes) - 1, -1, -1):
             skind, scope = self._scopes[idx]
-            if skind != "comp":
-                if idx == 0:
-                    self.defs.add(name)
+            if skind == "comp":
+                continue
+            if first_non_comp is None:
+                first_non_comp = (idx, scope)
+            if name in self._global_scopes[idx]:
+                (self.defs if idx == 0 else self.mutates).add(name)
                 scope.add(name)
                 return
-        self.defs.add(name)
-        self._scopes[0][1].add(name)
+        idx, scope = first_non_comp or (0, self._scopes[0][1])
+        if idx == 0:
+            self.defs.add(name)
+        scope.add(name)
 
     def _use(self, name: str) -> None:
         if not self._is_bound(name):
-            if any(sk == "func" for sk, _ in self._scopes):
-                self._func_uses.add(name)
-            else:
-                self.uses.add(name)
+            (self._func_uses if any(sk == "func" for sk, _ in self._scopes) else self.uses).add(name)
+
+    def _visit_member_mutation(self, target: ast.AST) -> None:
+        self.visit(target)
+        if len(self._scopes) == 1:
+            rn = _root_name(target)
+            if rn and not self._is_bound(rn):
+                self.mutates.add(rn)
 
     def _visit_target(self, target: ast.AST) -> None:
         if isinstance(target, (ast.Attribute, ast.Subscript)):
-            self.visit(target)
-            if len(self._scopes) == 1:
-                rn = _root_name(target)
-                if rn and not self._is_bound(rn):
-                    self.mutates.add(rn)
+            self._visit_member_mutation(target)
         elif isinstance(target, ast.Starred):
             self._visit_target(target.value)
         elif isinstance(target, (ast.Tuple, ast.List)):
@@ -390,11 +340,7 @@ class _CellAnalyzer(ast.NodeVisitor):
 
     def _visit_del_target(self, target: ast.AST) -> None:
         if isinstance(target, (ast.Attribute, ast.Subscript)):
-            self.visit(target)
-            if len(self._scopes) == 1:
-                rn = _root_name(target)
-                if rn and not self._is_bound(rn):
-                    self.mutates.add(rn)
+            self._visit_member_mutation(target)
         elif isinstance(target, (ast.Tuple, ast.List, ast.Starred)):
             for child in ast.iter_child_nodes(target):
                 self._visit_del_target(child)
@@ -405,8 +351,7 @@ class _CellAnalyzer(ast.NodeVisitor):
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
-            bound = alias.asname or alias.name.split(".")[0]
-            self._bind(bound)
+            self._bind(alias.asname or alias.name.split(".")[0])
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         for alias in node.names:
@@ -419,21 +364,14 @@ class _CellAnalyzer(ast.NodeVisitor):
     def visit_Global(self, node: ast.Global) -> None:
         self._global_scopes[-1].update(node.names)
 
-    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-        self._visit_func(node)
-
-    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-        self._visit_func(node)
-
-    def _visit_func(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-        for dec in node.decorator_list:
-            self.visit(dec)
-        for d in node.args.defaults:
+    def _visit_defaults(self, args: ast.arguments) -> None:
+        for d in args.defaults:
             self.visit(d)
-        for d in node.args.kw_defaults:
+        for d in args.kw_defaults:
             if d is not None:
                 self.visit(d)
 
+    def _visit_type_params(self, node: ast.AST) -> set[str]:
         tp_names: set[str] = set()
         for tp in getattr(node, "type_params", ()):
             if hasattr(tp, "name"):
@@ -441,115 +379,74 @@ class _CellAnalyzer(ast.NodeVisitor):
             for bound_attr in ("bound", "default_value"):
                 bval = getattr(tp, bound_attr, None)
                 if bval is not None:
-                    self._scopes.append(("comp", tp_names))
-                    self._global_scopes.append(set())
+                    self._push_scope("comp", tp_names)
                     self.visit(bval)
-                    self._global_scopes.pop()
-                    self._scopes.pop()
+                    self._pop_scope()
+        return tp_names
 
+    def _collect_arg_names(self, args: ast.arguments, *, visit_annotations: bool = False) -> set[str]:
+        local: set[str] = set()
+        all_args = [*args.posonlyargs, *args.args, *args.kwonlyargs]
+        if args.vararg is not None:
+            all_args.append(args.vararg)
+        if args.kwarg is not None:
+            all_args.append(args.kwarg)
+        for arg in all_args:
+            local.add(arg.arg)
+            if visit_annotations and arg.annotation is not None:
+                self.visit(arg.annotation)
+        return local
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        for dec in node.decorator_list:
+            self.visit(dec)
+        self._visit_defaults(node.args)
+        tp_names = self._visit_type_params(node)
         if tp_names:
-            self._scopes.append(("comp", tp_names))
-            self._global_scopes.append(set())
-
+            self._push_scope("comp", tp_names)
         if node.returns is not None:
             self.visit(node.returns)
-
-        local: set[str] = set()
-        for arg in (
-            list(node.args.posonlyargs)
-            + list(node.args.args)
-            + list(node.args.kwonlyargs)
-        ):
-            local.add(arg.arg)
-            if arg.annotation is not None:
-                self.visit(arg.annotation)
-        if node.args.vararg is not None:
-            local.add(node.args.vararg.arg)
-            if node.args.vararg.annotation is not None:
-                self.visit(node.args.vararg.annotation)
-        if node.args.kwarg is not None:
-            local.add(node.args.kwarg.arg)
-            if node.args.kwarg.annotation is not None:
-                self.visit(node.args.kwarg.annotation)
-
+        local = self._collect_arg_names(node.args, visit_annotations=True)
         if tp_names:
-            self._global_scopes.pop()
-            self._scopes.pop()
+            self._pop_scope()
             local |= tp_names
-
         self._bind(node.name)
-
-        self._scopes.append(("func", local))
-        self._global_scopes.append(set())
+        self._push_scope("func", local)
         for stmt in node.body:
             self.visit(stmt)
-        self._global_scopes.pop()
-        self._scopes.pop()
+        self._pop_scope()
+
+    visit_AsyncFunctionDef = visit_FunctionDef
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         for dec in node.decorator_list:
             self.visit(dec)
-        tp_names: set[str] = set()
-        for tp in getattr(node, "type_params", ()):
-            if hasattr(tp, "name"):
-                tp_names.add(tp.name)
-            for bound_attr in ("bound", "default_value"):
-                bval = getattr(tp, bound_attr, None)
-                if bval is not None:
-                    self._scopes.append(("comp", tp_names))
-                    self._global_scopes.append(set())
-                    self.visit(bval)
-                    self._global_scopes.pop()
-                    self._scopes.pop()
+        tp_names = self._visit_type_params(node)
         if tp_names:
-            self._scopes.append(("comp", tp_names))
-            self._global_scopes.append(set())
+            self._push_scope("comp", tp_names)
         for base in node.bases:
             self.visit(base)
         for kw in node.keywords:
             self.visit(kw.value)
         if tp_names:
-            self._global_scopes.pop()
-            self._scopes.pop()
-
+            self._pop_scope()
         self._bind(node.name)
-
-        self._scopes.append(("class", set(tp_names)))
-        self._global_scopes.append(set())
+        self._push_scope("class", set(tp_names))
         for stmt in node.body:
             self.visit(stmt)
-        self._global_scopes.pop()
-        self._scopes.pop()
+        self._pop_scope()
 
     def visit_Lambda(self, node: ast.Lambda) -> None:
-        for d in node.args.defaults:
-            self.visit(d)
-        for d in node.args.kw_defaults:
-            if d is not None:
-                self.visit(d)
-        local: set[str] = {
-            a.arg
-            for a in (
-                list(node.args.posonlyargs)
-                + list(node.args.args)
-                + list(node.args.kwonlyargs)
-            )
-        }
-        if node.args.vararg is not None:
-            local.add(node.args.vararg.arg)
-        if node.args.kwarg is not None:
-            local.add(node.args.kwarg.arg)
-        self._scopes.append(("func", local))
-        self._global_scopes.append(set())
+        self._visit_defaults(node.args)
+        local = self._collect_arg_names(node.args)
+        self._push_scope("func", local)
         self.visit(node.body)
-        self._global_scopes.pop()
-        self._scopes.pop()
+        self._pop_scope()
 
     def _visit_comprehension(self, elt_nodes: list[ast.AST], generators: list[ast.comprehension]) -> None:
         if generators:
             self.visit(generators[0].iter)
-        self._scopes.append(("comp", set()))
-        self._global_scopes.append(set())
+        self._push_scope("comp")
         for idx, gen in enumerate(generators):
             if idx > 0:
                 self.visit(gen.iter)
@@ -558,17 +455,12 @@ class _CellAnalyzer(ast.NodeVisitor):
                 self.visit(cond)
         for elt in elt_nodes:
             self.visit(elt)
-        self._global_scopes.pop()
-        self._scopes.pop()
+        self._pop_scope()
 
     def visit_ListComp(self, node: ast.ListComp) -> None:
         self._visit_comprehension([node.elt], node.generators)
 
-    def visit_SetComp(self, node: ast.SetComp) -> None:
-        self._visit_comprehension([node.elt], node.generators)
-
-    def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
-        self._visit_comprehension([node.elt], node.generators)
+    visit_SetComp = visit_GeneratorExp = visit_ListComp
 
     def visit_DictComp(self, node: ast.DictComp) -> None:
         self._visit_comprehension([node.key, node.value], node.generators)
@@ -593,7 +485,9 @@ class _CellAnalyzer(ast.NodeVisitor):
         rn = _root_name(node.target)
         if rn:
             self._use(rn)
-            if len(self._scopes) == 1 and not self._is_bound(rn):
+            if (len(self._scopes) == 1 and not self._is_bound(rn)) or (
+                len(self._scopes) > 1 and rn in self._global_scopes[-1]
+            ):
                 self.mutates.add(rn)
         if isinstance(node.target, (ast.Attribute, ast.Subscript)):
             self.visit(node.target)
@@ -604,8 +498,8 @@ class _CellAnalyzer(ast.NodeVisitor):
 
     def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
         self.visit(node.value)
-        for name in _extract_target_names(node.target):
-            self._bind_non_comp(name)
+        if isinstance(node.target, ast.Name):
+            self._bind_non_comp(node.target.id)
 
     def visit_MatchAs(self, node: ast.MatchAs) -> None:
         self.generic_visit(node)
@@ -624,18 +518,20 @@ class _CellAnalyzer(ast.NodeVisitor):
     def visit_TypeAlias(self, node: t.Any) -> None:
         if isinstance(getattr(node, "name", None), ast.Name):
             self._bind(node.name.id)
+        tp_names = self._visit_type_params(node)
+        if tp_names:
+            self._push_scope("comp", tp_names)
         self.visit(node.value)
+        if tp_names:
+            self._pop_scope()
 
     def visit_For(self, node: ast.For) -> None:
         self.visit(node.iter)
         self._visit_target(node.target)
-        for stmt in node.body:
-            self.visit(stmt)
-        for stmt in node.orelse:
+        for stmt in (*node.body, *node.orelse):
             self.visit(stmt)
 
-    def visit_AsyncFor(self, node: ast.AsyncFor) -> None:
-        self.visit_For(node)  # type: ignore[arg-type]
+    visit_AsyncFor = visit_For
 
     def visit_With(self, node: ast.With) -> None:
         for item in node.items:
@@ -645,17 +541,23 @@ class _CellAnalyzer(ast.NodeVisitor):
         for stmt in node.body:
             self.visit(stmt)
 
-    def visit_AsyncWith(self, node: ast.AsyncWith) -> None:
-        self.visit_With(node)  # type: ignore[arg-type]
+    visit_AsyncWith = visit_With
 
     def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
         if node.type is not None:
             self.visit(node.type)
-        # In Python 3, `except E as e:` deletes `e` on exit, so never add to module defs
-        if node.name:
-            self._scopes[-1][1].add(node.name)
-        for stmt in node.body:
-            self.visit(stmt)
+        # In Python 3, `except E as e:` deletes `e` on exit, so unbind after the body
+        name = node.name
+        bound_scope = self._scopes[-1][1]
+        added = bool(name and name not in bound_scope)
+        if added and name:
+            bound_scope.add(name)
+        try:
+            for stmt in node.body:
+                self.visit(stmt)
+        finally:
+            if added and name:
+                bound_scope.discard(name)
 
     def visit_Call(self, node: ast.Call) -> None:
         if (
@@ -673,7 +575,14 @@ class _CellAnalyzer(ast.NodeVisitor):
             self._use(node.id)
 
 
-def analyze_cell_ast(code: str) -> tuple[set[str], set[str], set[str], bool]:
+class _CellInfo(t.NamedTuple):
+    defs: set[str]
+    uses: set[str]
+    mutates: set[str]
+    has_star_import: bool
+
+
+def analyze_cell_ast(code: str) -> _CellInfo:
     """Return (defs, uses, mutates, has_star_import) for a Python cell."""
     try:
         with warnings.catch_warnings():
@@ -685,9 +594,13 @@ def analyze_cell_ast(code: str) -> tuple[set[str], set[str], set[str], bool]:
         analyzer = _CellAnalyzer()
         analyzer.visit(tree)
     except (SyntaxError, ValueError, RecursionError):
-        return set(), set(), set(), False
-    final_uses = analyzer.uses | (analyzer._func_uses - analyzer.defs)
-    return analyzer.defs, final_uses, analyzer.mutates, analyzer.has_star_import
+        return _CellInfo(set(), set(), set(), False)
+    return _CellInfo(
+        analyzer.defs,
+        analyzer.uses | (analyzer._func_uses - analyzer.defs),
+        analyzer.mutates,
+        analyzer.has_star_import,
+    )
 
 
 def _code_hash(code: str) -> str:
@@ -707,17 +620,23 @@ def resolve_execution_plan(
     if not targets or not all_cells:
         return [], list(targets)
 
-    defs_map: dict[int, set[str]] = {}
-    uses_map: dict[int, set[str]] = {}
-    mutates_map: dict[int, set[str]] = {}
-    star_map: dict[int, bool] = {}
-
-    for num, code in all_cells.items():
-        d, u, m, star = analyze_cell_ast(code)
-        defs_map[num] = d
-        uses_map[num] = u
-        mutates_map[num] = m
-        star_map[num] = star
+    max_target = max(targets)
+    ast_info: dict[int, _CellInfo] = {
+        num: analyze_cell_ast(code)
+        for num, code in all_cells.items()
+        if num <= max_target
+    }
+    def_cells: dict[str, list[int]] = {}
+    mut_cells: dict[str, list[int]] = {}
+    star_cells: list[int] = []
+    for num in sorted(ast_info):
+        info = ast_info[num]
+        for sym in info.defs:
+            def_cells.setdefault(sym, []).append(num)
+        for sym in info.mutates:
+            mut_cells.setdefault(sym, []).append(num)
+        if info.has_star_import:
+            star_cells.append(num)
 
     target_set = set(targets)
     prereqs: set[int] = set()
@@ -726,59 +645,46 @@ def resolve_execution_plan(
     worklist: list[int] = list(targets)
     visited: set[int] = set()
 
+    def _add_prereq(deps_of_cur: set[int], dep: int) -> None:
+        deps_of_cur.add(dep)
+        if dep not in prereqs and dep not in target_set:
+            prereqs.add(dep)
+            worklist.append(dep)
+
+    def _record_mutators(deps_of_cur: set[int], cur: int, owner: int, sym_name: str) -> None:
+        for m in mut_cells.get(sym_name, ()):
+            if owner < m <= cur:
+                if m < cur:
+                    _add_prereq(deps_of_cur, m)
+                    direct_deps.setdefault(m, set()).add(owner)
+                mutator_owners.setdefault(m, set()).add(owner)
+
     while worklist:
         cur = worklist.pop()
         if cur in visited:
             continue
         visited.add(cur)
         deps_of_cur = direct_deps.setdefault(cur, set())
-
-        for sym in uses_map.get(cur, ()):
-            defining = [j for j in all_cells if j < cur and sym in defs_map.get(j, ())]
-            if defining:
-                d = max(defining)
-                deps_of_cur.add(d)
-                if d not in prereqs and d not in target_set:
-                    prereqs.add(d)
-                    worklist.append(d)
-                for m in all_cells:
-                    if d < m <= cur and sym in mutates_map.get(m, ()):
-                        if m < cur:
-                            deps_of_cur.add(m)
-                            direct_deps.setdefault(m, set()).add(d)
-                        mutator_owners.setdefault(m, set()).add(d)
-                        if m < cur and m not in prereqs and m not in target_set:
-                            prereqs.add(m)
-                            worklist.append(m)
-                for j in all_cells:
-                    if d < j < cur and star_map.get(j, False):
-                        deps_of_cur.add(j)
-                        if j not in prereqs and j not in target_set:
-                            prereqs.add(j)
-                            worklist.append(j)
+        info_cur = ast_info.get(cur)
+        for sym in info_cur.uses if info_cur is not None else ():
+            d = max((j for j in def_cells.get(sym, ()) if j < cur), default=None)
+            if d is not None:
+                _add_prereq(deps_of_cur, d)
+                _record_mutators(deps_of_cur, cur, d, sym)
+                for j in star_cells:
+                    if d < j < cur:
+                        _add_prereq(deps_of_cur, j)
             else:
-                for j in all_cells:
-                    if j < cur and star_map.get(j, False):
-                        deps_of_cur.add(j)
-                        if j not in prereqs and j not in target_set:
-                            prereqs.add(j)
-                            worklist.append(j)
-                        for m in all_cells:
-                            if j < m <= cur and sym in mutates_map.get(m, ()):
-                                if m < cur:
-                                    deps_of_cur.add(m)
-                                    direct_deps.setdefault(m, set()).add(j)
-                                mutator_owners.setdefault(m, set()).add(j)
-                                if m < cur and m not in prereqs and m not in target_set:
-                                    prereqs.add(m)
-                                    worklist.append(m)
+                for j in star_cells:
+                    if j < cur:
+                        _add_prereq(deps_of_cur, j)
+                        _record_mutators(deps_of_cur, cur, j, sym)
 
-    directly_dirty = {
+    dirty: set[int] = {
         p
         for p in (prereqs | target_set)
         if executed_hashes.get(p) != _code_hash(all_cells.get(p, ""))
     }
-    dirty: set[int] = set(directly_dirty)
 
     changed = True
     while changed:
@@ -792,39 +698,27 @@ def resolve_execution_plan(
             if p in dirty:
                 continue
             deps = direct_deps.get(p, ())
-            if any(u in dirty for u in deps):
-                dirty.add(p)
-                changed = True
-            elif cell_exec_seq is not None and any(
-                cell_exec_seq.get(u, 0) > cell_exec_seq.get(p, 0)
-                for u in deps
+            if any(u in dirty for u in deps) or (
+                cell_exec_seq is not None
+                and any(cell_exec_seq.get(u, 0) > cell_exec_seq.get(p, 0) for u in deps)
             ):
                 dirty.add(p)
                 changed = True
 
     needed_deps = sorted(dirty - target_set)
-    is_ascending = len(set(targets)) == len(targets) and list(targets) == sorted(targets)
-    if is_ascending:
-        plan = sorted(set(needed_deps) | target_set)
-    else:
-        plan = needed_deps + list(targets)
+    is_ascending = len(target_set) == len(targets) and all(
+        targets[i] <= targets[i + 1] for i in range(len(targets) - 1)
+    )
+    plan = sorted(set(needed_deps) | target_set) if is_ascending else needed_deps + list(targets)
     return needed_deps, plan
 
 
 def _normalize_output(msg_type: str, content: dict[str, t.Any]) -> dict[str, t.Any] | None:
     """Convert an IOPub message into a standard nbformat output dict."""
     if msg_type == "stream":
-        return {
-            "output_type": "stream",
-            "name": content.get("name", "stdout"),
-            "text": content.get("text", ""),
-        }
+        return {"output_type": "stream", "name": content.get("name", "stdout"), "text": content.get("text", "")}
     if msg_type == "display_data":
-        return {
-            "output_type": "display_data",
-            "data": content.get("data", {}),
-            "metadata": content.get("metadata", {}),
-        }
+        return {"output_type": "display_data", "data": content.get("data", {}), "metadata": content.get("metadata", {})}
     if msg_type == "execute_result":
         return {
             "output_type": "execute_result",
@@ -852,17 +746,20 @@ class NotebookKernelSession:
         km: PyoKernelManager,
         client: t.Any,
         repo_root: str = "",
+        shutdown_event: threading.Event | None = None,
     ) -> None:
         self.notebook_path = notebook_path
         self.repo_root = repo_root
         self.kernel_id = kernel_id
         self.km = km
         self.client = client
+        self._shutdown_event = shutdown_event
         self.lock = threading.Lock()
         self.shell_lock = threading.Lock()
         self.stop_event = threading.Event()
         self.interrupt_event = threading.Event()
         self.restarting_event = threading.Event()
+        self._needs_cache_invalidation = threading.Event()
         self.msg_to_cell: dict[str, int] = {}
         self.idle_events: dict[str, threading.Event] = {}
         self.msg_last_error: dict[str, tuple[str, str]] = {}
@@ -889,48 +786,81 @@ class NotebookKernelSession:
         )
         self.iopub_thread.start()
 
+    def _inactive(self, *, check_global: bool = False) -> bool:
+        shut = check_global and (
+            _SHUTTING_DOWN.is_set()
+            or (self._shutdown_event is not None and self._shutdown_event.is_set())
+        )
+        return self.stop_event.is_set() or self.restarting_event.is_set() or shut
+
+    def _wait_shell_reply(
+        self, msg_id: str, deadline: float, *, report_errors: bool = False
+    ) -> tuple[dict[str, t.Any] | None, dict[str, t.Any] | None]:
+        while time.monotonic() < deadline and not self._inactive(check_global=True):
+            with self.shell_lock:
+                if self._inactive():
+                    break
+                try:
+                    reply = self.client.get_shell_msg(timeout=0.05)
+                except queue.Empty:
+                    reply = None
+                except Exception as exc:
+                    if report_errors:
+                        return None, {
+                            "output_type": "error",
+                            "ename": "KernelError",
+                            "evalue": str(exc),
+                            "traceback": [str(exc)],
+                        }
+                    return None, None
+            if reply is None:
+                if not self.km.is_alive():
+                    if report_errors:
+                        return None, {
+                            "output_type": "error",
+                            "ename": "KernelDied",
+                            "evalue": "Jupyter kernel process terminated unexpectedly",
+                            "traceback": ["Jupyter kernel process terminated unexpectedly"],
+                        }
+                    return None, None
+                time.sleep(0.01)
+                continue
+            if (reply.get("parent_header") or {}).get("msg_id") == msg_id:
+                return reply, None
+        return None, None
+
+    def _invalidate_import_caches_unlocked(self) -> None:
+        self._needs_cache_invalidation.clear()
+        with self.exec_lock:
+            if self._inactive(check_global=True) or not self.km.is_alive():
+                return
+            with self.shell_lock:
+                if self._inactive():
+                    return
+                try:
+                    msg_id = self.client.execute(
+                        "import importlib; importlib.invalidate_caches()",
+                        silent=True,
+                        store_history=False,
+                    )
+                except Exception:
+                    return
+            self._wait_shell_reply(msg_id, time.monotonic() + 3.0)
+
     def invalidate_import_caches(self) -> None:
         """Refresh Python's import caches in the live kernel after installing packages."""
         with self.batch_lock:
-            with self.exec_lock:
-                if (
-                    self.stop_event.is_set()
-                    or self.restarting_event.is_set()
-                    or _SHUTTING_DOWN.is_set()
-                    or not self.km.is_alive()
-                ):
-                    return
-                with self.shell_lock:
-                    if self.stop_event.is_set() or self.restarting_event.is_set():
-                        return
-                    try:
-                        msg_id = self.client.execute(
-                            "import importlib; importlib.invalidate_caches()",
-                            silent=True,
-                            store_history=False,
-                        )
-                    except Exception:
-                        return
-                deadline = time.monotonic() + 3.0
-                while (
-                    time.monotonic() < deadline
-                    and not _SHUTTING_DOWN.is_set()
-                    and not self.restarting_event.is_set()
-                    and not self.stop_event.is_set()
-                ):
-                    with self.shell_lock:
-                        try:
-                            reply = self.client.get_shell_msg(timeout=0.05)
-                        except queue.Empty:
-                            reply = None
-                        except Exception:
-                            break
-                    if reply is None:
-                        if not self.km.is_alive():
-                            break
-                        continue
-                    if (reply.get("parent_header") or {}).get("msg_id") == msg_id:
-                        break
+            self._invalidate_import_caches_unlocked()
+
+    def request_cache_invalidation(self) -> None:
+        """Invalidate import caches now if idle, or defer until next execution if busy."""
+        if self.batch_lock.acquire(blocking=False):
+            try:
+                self._invalidate_import_caches_unlocked()
+            finally:
+                self.batch_lock.release()
+        else:
+            self._needs_cache_invalidation.set()
 
     def _emit_output_comm_update(self, ocid: str) -> None:
         emit(
@@ -944,24 +874,216 @@ class NotebookKernelSession:
             }
         )
 
+    def _clear_output_comm_msgs(self, cid: str) -> None:
+        with self.lock:
+            for k in [k for k, v in self.output_msg_id_to_comm.items() if v == cid]:
+                self.output_msg_id_to_comm.pop(k, None)
+
+    def _append_output_comm(self, ocid: str, out: dict[str, t.Any]) -> None:
+        if self.output_comm_pending_clear.pop(ocid, False):
+            self.output_comm_outputs[ocid] = []
+        outs = self.output_comm_outputs.setdefault(ocid, [])
+        if (
+            out.get("output_type") == "stream"
+            and outs
+            and outs[-1].get("output_type") == "stream"
+            and outs[-1].get("name") == out.get("name")
+            and isinstance(outs[-1].get("text"), str)
+            and isinstance(out.get("text"), str)
+        ):
+            outs[-1]["text"] += out["text"]
+        else:
+            outs.append(out)
+        if ocid in self.output_comm_capturing:
+            self.output_comm_dirty[ocid] = True
+        else:
+            self._emit_output_comm_update(ocid)
+
     def _iopub_loop(self) -> None:
-        while not self.stop_event.is_set() and not _SHUTTING_DOWN.is_set():
+        while not self._inactive(check_global=True):
             try:
                 msg = self.client.get_iopub_msg(timeout=0.2)
             except queue.Empty:
                 continue
             except Exception:
-                if self.stop_event.is_set() or _SHUTTING_DOWN.is_set():
+                if self._inactive(check_global=True):
                     break
                 time.sleep(0.05)
                 continue
 
-            if not isinstance(msg, dict):
-                continue
-            try:
-                self._handle_iopub_msg(msg)
-            except Exception:
-                pass
+            if isinstance(msg, dict):
+                try:
+                    self._handle_iopub_msg(msg)
+                except Exception as exc:
+                    print(f"pyo_server iopub error: {exc}", file=sys.stderr, flush=True)
+
+    def _on_status(
+        self,
+        content: dict[str, t.Any],
+        parent_id: str | None,
+        _cell_num: int | None,
+        idle_ev: threading.Event | None,
+        _ocid: str | None,
+    ) -> None:
+        if content.get("execution_state") != "idle":
+            return
+        if idle_ev is not None:
+            idle_ev.set()
+        next_comm_update: tuple[str, dict[str, t.Any]] | None = None
+        with self.lock:
+            if self._comm_busy and parent_id is not None and (
+                parent_id == self._active_comm_msg_id or self._active_comm_msg_id is None
+            ):
+                self._comm_busy = False
+                self._active_comm_msg_id = None
+                if self._pending_comm_updates:
+                    next_comm_update = self._pending_comm_updates.popitem(last=False)
+        if next_comm_update is not None:
+            self._dispatch_comm_update(*next_comm_update)
+
+    def _on_clear_output(
+        self,
+        content: dict[str, t.Any],
+        _parent_id: str | None,
+        cell_num: int | None,
+        _idle_ev: threading.Event | None,
+        ocid: str | None,
+    ) -> None:
+        wait = bool(content.get("wait", False))
+        if ocid is not None:
+            if wait:
+                self.output_comm_pending_clear[ocid] = True
+            else:
+                self.output_comm_outputs[ocid] = []
+                self.output_comm_pending_clear[ocid] = False
+                if ocid in self.output_comm_capturing:
+                    self.output_comm_dirty[ocid] = True
+                else:
+                    self._emit_output_comm_update(ocid)
+        elif cell_num is not None:
+            emit(
+                {
+                    "event": "cell_clear_output",
+                    "notebook": self.notebook_path,
+                    "cell_num": cell_num,
+                    "wait": wait,
+                }
+            )
+
+    def _on_output(
+        self,
+        msg_type: str,
+        content: dict[str, t.Any],
+        parent_id: str | None,
+        cell_num: int | None,
+        ocid: str | None,
+    ) -> None:
+        if msg_type == "error" and parent_id and cell_num is not None:
+            with self.lock:
+                self.msg_last_error[parent_id] = (
+                    str(content.get("ename") or ""),
+                    str(content.get("evalue") or ""),
+                )
+        out = _normalize_output(msg_type, content)
+        if out is None:
+            return
+        if ocid is not None:
+            self._append_output_comm(ocid, out)
+        elif cell_num is not None:
+            emit({"event": "cell_output", "notebook": self.notebook_path, "cell_num": cell_num, "output": out})
+
+    def _on_comm_open(
+        self,
+        content: dict[str, t.Any],
+        _parent_id: str | None,
+        cell_num: int | None,
+        _idle_ev: threading.Event | None,
+        _ocid: str | None,
+    ) -> None:
+        data = content.get("data") if isinstance(content.get("data"), dict) else {}
+        cid = content.get("comm_id", "")
+        state = data.get("state") if isinstance(data.get("state"), dict) else {}
+        if state.get("_model_name") == "OutputModel" and cid:
+            outs_raw = state.get("outputs")
+            self.output_comm_outputs[cid] = list(outs_raw) if isinstance(outs_raw, list) else []
+        emit(
+            {
+                "event": "comm_open",
+                "notebook": self.notebook_path,
+                "cell_num": cell_num,
+                "comm_id": cid,
+                "target_name": content.get("target_name", ""),
+                "state": state,
+            }
+        )
+
+    def _on_comm_msg(
+        self,
+        content: dict[str, t.Any],
+        _parent_id: str | None,
+        cell_num: int | None,
+        _idle_ev: threading.Event | None,
+        _ocid: str | None,
+    ) -> None:
+        data = content.get("data") if isinstance(content.get("data"), dict) else {}
+        cid = content.get("comm_id", "")
+        state = data.get("state")
+        if isinstance(state, dict) and cid:
+            if "outputs" in state:
+                outs_raw = state.get("outputs")
+                self.output_comm_outputs[cid] = list(outs_raw) if isinstance(outs_raw, list) else []
+            if "msg_id" in state:
+                mid = state.get("msg_id")
+                if isinstance(mid, str) and mid != "":
+                    with self.lock:
+                        self.output_msg_id_to_comm[mid] = cid
+                    self.output_comm_capturing.add(cid)
+                    self.output_comm_outputs.setdefault(cid, [])
+                else:
+                    self.output_comm_capturing.discard(cid)
+                    self._clear_output_comm_msgs(cid)
+                    if self.output_comm_pending_clear.pop(cid, False):
+                        self.output_comm_outputs[cid] = []
+                        self.output_comm_dirty[cid] = True
+                    if self.output_comm_dirty.pop(cid, False):
+                        self._emit_output_comm_update(cid)
+                if set(state.keys()) <= {"msg_id"}:
+                    return
+        emit(
+            {
+                "event": "comm_msg",
+                "notebook": self.notebook_path,
+                "cell_num": cell_num,
+                "comm_id": cid,
+                "method": data.get("method", "update"),
+                "state": state if isinstance(state, dict) else {},
+                "content": data.get("content"),
+            }
+        )
+
+    def _on_comm_close(
+        self,
+        content: dict[str, t.Any],
+        _parent_id: str | None,
+        _cell_num: int | None,
+        _idle_ev: threading.Event | None,
+        _ocid: str | None,
+    ) -> None:
+        cid = content.get("comm_id", "")
+        self._clear_output_comm_msgs(cid)
+        self.output_comm_outputs.pop(cid, None)
+        self.output_comm_pending_clear.pop(cid, None)
+        self.output_comm_capturing.discard(cid)
+        self.output_comm_dirty.pop(cid, None)
+        emit({"event": "comm_close", "notebook": self.notebook_path, "comm_id": cid})
+
+    _IOPUB_DISPATCH = {
+        "status": _on_status,
+        "clear_output": _on_clear_output,
+        "comm_open": _on_comm_open,
+        "comm_msg": _on_comm_msg,
+        "comm_close": _on_comm_close,
+    }
 
     def _handle_iopub_msg(self, msg: dict[str, t.Any]) -> None:
         msg_type = msg.get("msg_type", "")
@@ -975,186 +1097,20 @@ class NotebookKernelSession:
             idle_ev = self.idle_events.get(parent_id) if parent_id else None
             ocid = self.output_msg_id_to_comm.get(parent_id) if parent_id else None
 
-        next_comm_update: tuple[str, dict[str, t.Any]] | None = None
-        if msg_type == "status":
-            state = content.get("execution_state")
-            if state == "idle":
-                if idle_ev is not None:
-                    idle_ev.set()
-                with self.lock:
-                    if self._comm_busy and (
-                        (parent_id is not None and parent_id == self._active_comm_msg_id)
-                        or (self._active_comm_msg_id is None and parent_id is not None)
-                    ):
-                        self._comm_busy = False
-                        self._active_comm_msg_id = None
-                        if self._pending_comm_updates:
-                            next_comm_update = self._pending_comm_updates.popitem(last=False)
-            if next_comm_update is not None:
-                self._dispatch_comm_update(next_comm_update[0], next_comm_update[1])
-            return
-
-        if msg_type == "clear_output":
-            wait = bool(content.get("wait", False))
-            if ocid is not None:
-                if wait:
-                    self.output_comm_pending_clear[ocid] = True
-                else:
-                    self.output_comm_outputs[ocid] = []
-                    self.output_comm_pending_clear[ocid] = False
-                    if ocid in self.output_comm_capturing:
-                        self.output_comm_dirty[ocid] = True
-                    else:
-                        self._emit_output_comm_update(ocid)
-                return
-            if cell_num is not None:
-                emit(
-                    {
-                        "event": "cell_clear_output",
-                        "notebook": self.notebook_path,
-                        "cell_num": cell_num,
-                        "wait": wait,
-                    }
-                )
-            return
-
-        if msg_type in ("stream", "display_data", "execute_result", "error"):
-            if msg_type == "error" and parent_id:
-                with self.lock:
-                    self.msg_last_error[parent_id] = (
-                        str(content.get("ename") or ""),
-                        str(content.get("evalue") or ""),
-                    )
-            out = _normalize_output(msg_type, content)
-            if out is not None and ocid is not None:
-                if self.output_comm_pending_clear.pop(ocid, False):
-                    self.output_comm_outputs[ocid] = []
-                outs = self.output_comm_outputs.setdefault(ocid, [])
-                if (
-                    out.get("output_type") == "stream"
-                    and outs
-                    and outs[-1].get("output_type") == "stream"
-                    and outs[-1].get("name") == out.get("name")
-                    and isinstance(outs[-1].get("text"), str)
-                    and isinstance(out.get("text"), str)
-                ):
-                    outs[-1]["text"] += out["text"]
-                else:
-                    outs.append(out)
-                if ocid in self.output_comm_capturing:
-                    self.output_comm_dirty[ocid] = True
-                else:
-                    self._emit_output_comm_update(ocid)
-                return
-            if out is not None and cell_num is not None:
-                emit(
-                    {
-                        "event": "cell_output",
-                        "notebook": self.notebook_path,
-                        "cell_num": cell_num,
-                        "output": out,
-                    }
-                )
-            return
-
-        if msg_type == "comm_open":
-            data = content.get("data")
-            if not isinstance(data, dict):
-                data = {}
-            cid = content.get("comm_id", "")
-            state = data.get("state")
-            if not isinstance(state, dict):
-                state = {}
-            if state.get("_model_name") == "OutputModel" and cid:
-                outs_raw = state.get("outputs")
-                self.output_comm_outputs[cid] = list(outs_raw) if isinstance(outs_raw, list) else []
-            emit(
-                {
-                    "event": "comm_open",
-                    "notebook": self.notebook_path,
-                    "cell_num": cell_num,
-                    "comm_id": cid,
-                    "target_name": content.get("target_name", ""),
-                    "state": state,
-                }
-            )
-            return
-
-        if msg_type == "comm_msg":
-            data = content.get("data")
-            if not isinstance(data, dict):
-                data = {}
-            cid = content.get("comm_id", "")
-            state = data.get("state")
-            if isinstance(state, dict) and cid:
-                if "outputs" in state:
-                    outs_raw = state.get("outputs")
-                    self.output_comm_outputs[cid] = list(outs_raw) if isinstance(outs_raw, list) else []
-                if "msg_id" in state:
-                    mid = state.get("msg_id")
-                    if isinstance(mid, str) and mid != "":
-                        with self.lock:
-                            self.output_msg_id_to_comm[mid] = cid
-                        self.output_comm_capturing.add(cid)
-                        self.output_comm_outputs.setdefault(cid, [])
-                    else:
-                        self.output_comm_capturing.discard(cid)
-                        with self.lock:
-                            stale = [
-                                k
-                                for k, v in self.output_msg_id_to_comm.items()
-                                if v == cid
-                            ]
-                            for k in stale:
-                                self.output_msg_id_to_comm.pop(k, None)
-                        if self.output_comm_pending_clear.pop(cid, False):
-                            self.output_comm_outputs[cid] = []
-                            self.output_comm_dirty[cid] = True
-                        if self.output_comm_dirty.pop(cid, False):
-                            self._emit_output_comm_update(cid)
-                    if set(state.keys()) <= {"msg_id"}:
-                        return
-            emit(
-                {
-                    "event": "comm_msg",
-                    "notebook": self.notebook_path,
-                    "cell_num": cell_num,
-                    "comm_id": cid,
-                    "method": data.get("method", "update"),
-                    "state": state if isinstance(state, dict) else {},
-                    "content": data.get("content"),
-                }
-            )
-            return
-
-        if msg_type == "comm_close":
-            cid = content.get("comm_id", "")
-            with self.lock:
-                stale = [
-                    k for k, v in self.output_msg_id_to_comm.items() if v == cid
-                ]
-                for k in stale:
-                    self.output_msg_id_to_comm.pop(k, None)
-            self.output_comm_outputs.pop(cid, None)
-            self.output_comm_pending_clear.pop(cid, None)
-            self.output_comm_capturing.discard(cid)
-            self.output_comm_dirty.pop(cid, None)
-            emit(
-                {
-                    "event": "comm_close",
-                    "notebook": self.notebook_path,
-                    "comm_id": cid,
-                }
-            )
+        handler = self._IOPUB_DISPATCH.get(msg_type)
+        if handler is not None:
+            handler(self, content, parent_id, cell_num, idle_ev, ocid)
+        elif msg_type in ("stream", "display_data", "execute_result", "error"):
+            self._on_output(msg_type, content, parent_id, cell_num, ocid)
 
     def execute_cell(self, req_id: t.Any, cell_num: int, code: str) -> str:
         """Execute code synchronously on this kernel and return final status ('ok'|'error')."""
+        if self._needs_cache_invalidation.is_set():
+            with self.batch_lock:
+                if self._needs_cache_invalidation.is_set():
+                    self._invalidate_import_caches_unlocked()
         with self.exec_lock:
-            if (
-                _SHUTTING_DOWN.is_set()
-                or self.stop_event.is_set()
-                or self.restarting_event.is_set()
-            ):
+            if self._inactive(check_global=True):
                 return "error"
 
             t0 = time.monotonic()
@@ -1173,65 +1129,24 @@ class NotebookKernelSession:
             )
 
             with self.shell_lock:
-                if self.stop_event.is_set() or self.restarting_event.is_set():
+                if self._inactive():
                     return "error"
                 with self.lock:
                     msg_id = self.client.execute(code, silent=False, store_history=True)
                     self.msg_to_cell[msg_id] = cell_num
                     self.idle_events[msg_id] = idle_ev
 
+            reply, reply_error = self._wait_shell_reply(
+                msg_id, time.monotonic() + 3600.0, report_errors=True
+            )
             status = "error"
             execution_count: int | None = None
-            reply_error: dict[str, t.Any] | None = None
+            if reply is not None:
+                rc = reply.get("content") or {}
+                status = "ok" if rc.get("status", "error") == "ok" else "error"
+                execution_count = rc.get("execution_count")
 
-            deadline = time.monotonic() + 3600.0
-            while (
-                time.monotonic() < deadline
-                and not _SHUTTING_DOWN.is_set()
-                and not self.restarting_event.is_set()
-                and not self.stop_event.is_set()
-            ):
-                reply = None
-                with self.shell_lock:
-                    if self.stop_event.is_set() or self.restarting_event.is_set():
-                        break
-                    try:
-                        reply = self.client.get_shell_msg(timeout=0.05)
-                    except queue.Empty:
-                        reply = None
-                    except Exception as exc:
-                        reply_error = {
-                            "output_type": "error",
-                            "ename": "KernelError",
-                            "evalue": str(exc),
-                            "traceback": [str(exc)],
-                        }
-                        break
-
-                if reply is None:
-                    if not self.km.is_alive():
-                        reply_error = {
-                            "output_type": "error",
-                            "ename": "KernelDied",
-                            "evalue": "Jupyter kernel process terminated unexpectedly",
-                            "traceback": ["Jupyter kernel process terminated unexpectedly"],
-                        }
-                        break
-                    time.sleep(0.01)
-                    continue
-
-                if (reply.get("parent_header") or {}).get("msg_id") == msg_id:
-                    rc = reply.get("content") or {}
-                    rstatus = rc.get("status", "error")
-                    status = "ok" if rstatus == "ok" else "error"
-                    execution_count = rc.get("execution_count")
-                    break
-
-            if (
-                not self.restarting_event.is_set()
-                and not self.stop_event.is_set()
-                and self.km.is_alive()
-            ):
+            if not self._inactive() and self.km.is_alive():
                 idle_ev.wait(timeout=5.0)
             elapsed_ms = int((time.monotonic() - t0) * 1000)
 
@@ -1249,14 +1164,7 @@ class NotebookKernelSession:
                 self.cell_exec_seq.pop(cell_num, None)
 
             if reply_error is not None:
-                emit(
-                    {
-                        "event": "cell_output",
-                        "notebook": self.notebook_path,
-                        "cell_num": cell_num,
-                        "output": reply_error,
-                    }
-                )
+                emit({"event": "cell_output", "notebook": self.notebook_path, "cell_num": cell_num, "output": reply_error})
 
             emit(
                 {
@@ -1271,124 +1179,89 @@ class NotebookKernelSession:
             )
             return status
 
+    def _maybe_queue_comm(self, comm_id: str, state: dict[str, t.Any]) -> bool:
+        """Coalesce state update if a prior comm update is in flight (caller holds self.lock)."""
+        if self._comm_busy and (time.monotonic() - self._active_comm_ts) < 5.0:
+            cur = self._pending_comm_updates.get(comm_id)
+            if cur is None:
+                self._pending_comm_updates[comm_id] = dict(state)
+            else:
+                cur.update(state)
+                self._pending_comm_updates.move_to_end(comm_id)
+            return True
+        return False
+
     def _dispatch_comm_update(self, comm_id: str, state: dict[str, t.Any]) -> None:
         with self.shell_lock:
-            if self.stop_event.is_set() or self.restarting_event.is_set():
+            if self._inactive():
                 return
             with self.lock:
-                now = time.monotonic()
-                if self._comm_busy and (now - self._active_comm_ts) < 5.0:
-                    cur = self._pending_comm_updates.get(comm_id)
-                    if cur is None:
-                        self._pending_comm_updates[comm_id] = dict(state)
-                    else:
-                        cur.update(state)
-                        self._pending_comm_updates.move_to_end(comm_id)
+                if self._maybe_queue_comm(comm_id, state):
                     return
                 data = {"method": "update", "state": state, "buffer_paths": []}
                 msg = self.client.session.msg(
                     "comm_msg", content={"comm_id": comm_id, "data": data}
                 )
-                msg_id = (
-                    (msg.get("header") or {}).get("msg_id")
-                    if isinstance(msg, dict)
-                    else None
-                )
                 self._comm_busy = True
-                self._active_comm_msg_id = msg_id
-                self._active_comm_ts = now
-            self.client.shell_channel.send(msg)
+                self._active_comm_msg_id = (
+                    (msg.get("header") or {}).get("msg_id") if isinstance(msg, dict) else None
+                )
+                self._active_comm_ts = time.monotonic()
+            try:
+                self.client.shell_channel.send(msg)
+            except Exception:
+                with self.lock:
+                    self._comm_busy = False
+                    self._active_comm_msg_id = None
+                raise
 
     def send_comm_update(self, comm_id: str, state: dict[str, t.Any]) -> None:
-        if self.stop_event.is_set() or self.restarting_event.is_set():
+        if self._inactive():
             return
         with self.lock:
-            now = time.monotonic()
-            if self._comm_busy and (now - self._active_comm_ts) < 5.0:
-                cur = self._pending_comm_updates.get(comm_id)
-                if cur is None:
-                    self._pending_comm_updates[comm_id] = dict(state)
-                else:
-                    cur.update(state)
-                    self._pending_comm_updates.move_to_end(comm_id)
+            if self._maybe_queue_comm(comm_id, state):
                 return
         self._dispatch_comm_update(comm_id, state)
 
     def send_comm_custom(self, comm_id: str, content: dict[str, t.Any]) -> None:
-        if self.stop_event.is_set() or self.restarting_event.is_set():
+        if self._inactive():
             return
         data = {"method": "custom", "content": content}
         with self.shell_lock:
-            if self.stop_event.is_set() or self.restarting_event.is_set():
+            if self._inactive():
                 return
             msg = self.client.session.msg(
                 "comm_msg", content={"comm_id": comm_id, "data": data}
             )
             self.client.shell_channel.send(msg)
 
-    def interrupt(self) -> None:
-        self.interrupt_event.set()
+    def _reset_comm_state(self) -> None:
         with self.lock:
             self._pending_comm_updates.clear()
             self._comm_busy = False
             self._active_comm_msg_id = None
+
+    def interrupt(self) -> None:
+        self.interrupt_event.set()
+        self._reset_comm_state()
         self.km.interrupt_kernel()
 
     def close(self) -> None:
         self.stop_event.set()
         with self.lock:
-            self._pending_comm_updates.clear()
-            self._comm_busy = False
-            self._active_comm_msg_id = None
+            for ev in self.idle_events.values():
+                ev.set()
+        self._reset_comm_state()
         try:
             self.client.stop_channels()
         except Exception:
             pass
-        if (
-            self.iopub_thread.is_alive()
-            and threading.current_thread() is not self.iopub_thread
-        ):
+        if self.iopub_thread.is_alive() and threading.current_thread() is not self.iopub_thread:
             self.iopub_thread.join(timeout=1.5)
 
 
 _TMP_TAG = f"pyo.nvim-{os.getuid()}" if hasattr(os, "getuid") else "pyo.nvim"
 PYO_TMP_ROOT = os.path.join(tempfile.gettempdir(), _TMP_TAG)
-
-
-def _is_pid_alive(pid: int) -> bool:
-    if pid <= 1:
-        return False
-    if os.name == "nt":
-        try:
-            import ctypes
-
-            process_query_limited = 0x1000
-            still_active = 259
-            handle = ctypes.windll.kernel32.OpenProcess(  # type: ignore[attr-defined]
-                process_query_limited, False, int(pid)
-            )
-            if not handle:
-                return False
-            try:
-                code = ctypes.c_ulong()
-                if ctypes.windll.kernel32.GetExitCodeProcess(  # type: ignore[attr-defined]
-                    handle, ctypes.byref(code)
-                ):
-                    return code.value == still_active
-                return True
-            finally:
-                ctypes.windll.kernel32.CloseHandle(handle)  # type: ignore[attr-defined]
-        except Exception:
-            return True
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
 
 
 def reap_stale_sessions(tmp_root: str) -> None:
@@ -1416,6 +1289,49 @@ def reap_stale_sessions(tmp_root: str) -> None:
             shutil.rmtree(os.path.join(tmp_root, name), ignore_errors=True)
 
 
+def _mkdir_private(path: str) -> None:
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(path, 0o700)
+        except OSError:
+            pass
+
+
+def _canon_nb(path: str) -> str:
+    return os.path.normcase(os.path.realpath(os.path.abspath(path))) if path else ""
+
+
+class _NullCtx:
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, *_exc: object) -> None:
+        return None
+
+
+def _acquire_file_lock(lock_path: str) -> t.Any:
+    if os.name == "nt":
+        return _NullCtx()
+    import contextlib
+    import fcntl
+
+    @contextlib.contextmanager
+    def _mgr() -> Iterator[None]:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(fd)
+
+    return _mgr()
+
+
 class PyoServer:
     """Multi-notebook kernel manager controlled via JSON requests."""
 
@@ -1425,8 +1341,8 @@ class PyoServer:
         cache_enabled: bool | None = None,
         cache_dir: str | None = None,
     ) -> None:
-        _SHUTTING_DOWN.clear()
-        os.makedirs(PYO_TMP_ROOT, exist_ok=True)
+        self._shutting_down = threading.Event()
+        _mkdir_private(PYO_TMP_ROOT)
         reap_stale_sessions(PYO_TMP_ROOT)
 
         if requirements_file is None:
@@ -1442,10 +1358,8 @@ class PyoServer:
             self._cache_enabled = bool(cache_enabled)
 
         raw_cdir = cache_dir if cache_dir is not None else os.environ.get("PYO_CACHE_DIR")
-        if raw_cdir and str(raw_cdir).strip():
-            self._cache_dir = os.path.abspath(os.path.expanduser(str(raw_cdir).strip()))
-        else:
-            self._cache_dir = os.path.abspath(os.path.expanduser("~/.cache/nvim/pyo"))
+        cdir_str = str(raw_cdir).strip() if raw_cdir else ""
+        self._cache_dir = os.path.abspath(os.path.expanduser(cdir_str or "~/.cache/nvim/pyo"))
         self._cache_venvs_dir = os.path.join(self._cache_dir, "venvs")
         self._cache_map_path = os.path.join(self._cache_dir, "venv_cache.json")
         self._cache_file_lock = threading.Lock()
@@ -1455,8 +1369,9 @@ class PyoServer:
         )
         self._conn_dir = os.path.join(self._session_dir, "kernels")
         self._ephemeral_root = os.path.join(self._session_dir, "venvs")
-        os.makedirs(self._conn_dir, exist_ok=True)
-        os.makedirs(self._ephemeral_root, exist_ok=True)
+        _mkdir_private(self._session_dir)
+        _mkdir_private(self._conn_dir)
+        _mkdir_private(self._ephemeral_root)
 
         self._repo_venvs: dict[str, str] = {}
         self._repo_locks: dict[str, threading.Lock] = {}
@@ -1477,59 +1392,111 @@ class PyoServer:
         self.session_lock = threading.Lock()
         self._pending_python: str | None = None
 
+    def _is_shutting_down(self) -> bool:
+        return _SHUTTING_DOWN.is_set() or self._shutting_down.is_set() or self._in_shutdown
+
+    @staticmethod
+    def _signal_proc(proc: subprocess.Popen[str], *, force: bool) -> None:
+        try:
+            if os.name != "nt" and hasattr(os, "killpg"):
+                os.killpg(proc.pid, signal.SIGKILL if force else signal.SIGTERM)
+            elif force:
+                proc.kill()
+            else:
+                proc.terminate()
+        except OSError:
+            if force:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _get_lock(
+        guard: threading.Lock, mapping: dict[str, threading.Lock], key: str
+    ) -> threading.Lock:
+        with guard:
+            lk = mapping.get(key)
+            if lk is None:
+                lk = mapping[key] = threading.Lock()
+            return lk
+
+    @staticmethod
+    def _resolve_target_root(target_path: str) -> tuple[str, str]:
+        norm = os.path.abspath(target_path) if target_path else os.getcwd()
+        root_raw = norm if os.path.isdir(norm) else find_repo_root(norm)
+        return norm, os.path.realpath(root_raw)
+
     def _cache_venv_dir_for(self, canon_root: str) -> str:
         digest = hashlib.sha256(canon_root.encode("utf-8", errors="replace")).hexdigest()[:16]
         slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", os.path.basename(canon_root) or "root")[:24]
         return os.path.join(self._cache_venvs_dir, f"{slug}-{digest}")
 
+    def _read_cache_map_unlocked(self) -> dict[str, t.Any]:
+        if not os.path.isfile(self._cache_map_path):
+            return {}
+        try:
+            with open(self._cache_map_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def _write_cache_map_unlocked(self, data: dict[str, t.Any]) -> None:
+        os.makedirs(self._cache_dir, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".venv_cache-", suffix=".tmp", dir=self._cache_dir)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, indent=2, sort_keys=True)
+                fh.write("\n")
+            os.replace(tmp_path, self._cache_map_path)
+        except Exception:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+
     def _read_cache_map(self) -> dict[str, t.Any]:
         with self._cache_file_lock:
-            if not os.path.isfile(self._cache_map_path):
-                return {}
-            try:
-                with open(self._cache_map_path, "r", encoding="utf-8") as fh:
-                    data = json.load(fh)
-                return data if isinstance(data, dict) else {}
-            except Exception:
-                return {}
+            return self._read_cache_map_unlocked()
 
     def _write_cache_map(self, data: dict[str, t.Any]) -> None:
         with self._cache_file_lock:
-            os.makedirs(self._cache_dir, exist_ok=True)
-            fd, tmp_path = tempfile.mkstemp(prefix=".venv_cache-", suffix=".tmp", dir=self._cache_dir)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    json.dump(data, fh, indent=2, sort_keys=True)
-                    fh.write("\n")
-                os.replace(tmp_path, self._cache_map_path)
-            except Exception:
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
-                raise
+            self._write_cache_map_unlocked(data)
 
-    def _get_nb_lock(self, norm: str) -> threading.Lock:
-        with self.session_lock:
-            lk = self._nb_locks.get(norm)
-            if lk is None:
-                lk = threading.Lock()
-                self._nb_locks[norm] = lk
-            return lk
+    def _update_cache_map(self, canon_root: str, entry: dict[str, t.Any]) -> None:
+        with self._cache_file_lock:
+            data = self._read_cache_map_unlocked()
+            data[canon_root] = entry
+            self._write_cache_map_unlocked(data)
+
+    def _get_nb_lock(self, canon_nb: str) -> threading.Lock:
+        return self._get_lock(self.session_lock, self._nb_locks, canon_nb)
 
     def _get_repo_lock(self, repo_root: str) -> threading.Lock:
-        with self._venv_lock:
-            lk = self._repo_locks.get(repo_root)
-            if lk is None:
-                lk = threading.Lock()
-                self._repo_locks[repo_root] = lk
-            return lk
+        return self._get_lock(self._venv_lock, self._repo_locks, repo_root)
 
     def _safe_shutdown_kernel(self, kernel_id: str) -> None:
         try:
             self.mkm.shutdown_kernel(kernel_id, now=True)
         except Exception:
             pass
+
+    def _teardown_kernel(
+        self,
+        kernel_id: str,
+        client: t.Any = None,
+        sess: NotebookKernelSession | None = None,
+    ) -> None:
+        if sess is not None:
+            sess.close()
+        elif client is not None:
+            try:
+                client.stop_channels()
+            except Exception:
+                pass
+        self._safe_shutdown_kernel(kernel_id)
 
     def _make_km(self, **kwargs: t.Any) -> PyoKernelManager:
         km = PyoKernelManager(**kwargs)
@@ -1550,37 +1517,68 @@ class PyoServer:
             popen_kwargs["start_new_session"] = True
         proc = subprocess.Popen(cmd, **popen_kwargs)
         with self._proc_lock:
-            if _SHUTTING_DOWN.is_set() or self._in_shutdown:
-                shutting_down = True
-            else:
-                shutting_down = False
+            shutting_down = self._is_shutting_down()
+            if not shutting_down:
                 self._active_procs.add(proc)
-        if shutting_down:
-            try:
-                if os.name != "nt" and hasattr(os, "killpg"):
-                    os.killpg(proc.pid, signal.SIGKILL)
-                else:
-                    proc.kill()
-            except Exception:
-                proc.kill()
-            proc.wait()
-            raise RuntimeError("pyo server is shutting down")
         try:
-            stdout, stderr = proc.communicate(timeout=timeout)
-            return proc.returncode, stdout or "", stderr or ""
-        except Exception:
-            if os.name != "nt" and hasattr(os, "killpg"):
+            if shutting_down:
+                self._signal_proc(proc, force=True)
                 try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except Exception:
-                    proc.kill()
-            else:
-                proc.kill()
-            proc.wait()
-            raise
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+                raise RuntimeError("pyo server is shutting down")
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout)
+                return proc.returncode, stdout or "", stderr or ""
+            except Exception:
+                self._signal_proc(proc, force=True)
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+                raise
         finally:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
             with self._proc_lock:
                 self._active_procs.discard(proc)
+
+    def _pip_install_with_fallback(
+        self,
+        venv_py: str,
+        args: list[str],
+        repo_root: str,
+        uv_bin: str | None,
+        *,
+        timeout: int = 600,
+    ) -> str | None:
+        """Install via uv with pip fallback; returns error message on failure else None."""
+        if uv_bin:
+            rc_u, out_u, err_u = self._run_tracked(
+                [uv_bin, "pip", "install", "--python", venv_py, *args],
+                timeout=timeout,
+                cwd=repo_root,
+            )
+            if rc_u == 0:
+                return None
+            rc_pip_chk, _, _ = self._run_tracked(
+                [venv_py, "-m", "pip", "--version"], timeout=15, cwd=repo_root
+            )
+            if rc_pip_chk != 0:
+                lines = [l for l in (err_u or out_u).splitlines() if l.strip()]
+                return lines[-1] if lines else "uv pip install failed"
+        rc_p, out_p, err_p = self._run_tracked(
+            [venv_py, "-m", "pip", "install", *args], timeout=timeout, cwd=repo_root
+        )
+        if rc_p == 0:
+            return None
+        lines = [l for l in (err_p or out_p).splitlines() if l.strip()]
+        return lines[-1] if lines else "pip install failed"
 
     def _install_venv_deps(
         self,
@@ -1590,76 +1588,129 @@ class PyoServer:
         repo_root: str,
         uv_bin: str | None,
     ) -> None:
-        if uv_bin:
-            rc1, out1, err1 = self._run_tracked(
-                [uv_bin, "venv", "--seed", "--python", sys.executable, venv_dir],
-                timeout=60,
-                cwd=repo_root,
-            )
-            if rc1 != 0:
-                raise RuntimeError(err1.strip() or out1.strip())
-            if req_file:
-                # Install -r req_file alone first so --require-hashes files work cleanly.
-                rc2, out2, err2 = self._run_tracked(
-                    [uv_bin, "pip", "install", "--python", venv_py, "-r", req_file],
-                    timeout=600,
-                    cwd=repo_root,
-                )
-                if rc2 != 0:
-                    raise RuntimeError(err2.strip() or out2.strip())
-            rc_chk, _, _ = self._run_tracked(
-                [venv_py, "-c", "import ipykernel"],
-                timeout=30,
-                cwd=repo_root,
-            )
-            if rc_chk != 0:
-                rc3, out3, err3 = self._run_tracked(
-                    [uv_bin, "pip", "install", "--python", venv_py, "ipykernel"],
-                    timeout=300,
-                    cwd=repo_root,
-                )
-                if rc3 != 0:
-                    raise RuntimeError(err3.strip() or out3.strip())
-            return
-
-        rc1, out1, err1 = self._run_tracked(
-            [sys.executable, "-m", "venv", venv_dir],
-            timeout=60,
-            cwd=repo_root,
+        venv_cmd = (
+            [uv_bin, "venv", "--seed", "--python", sys.executable, venv_dir]
+            if uv_bin
+            else [sys.executable, "-m", "venv", venv_dir]
         )
-        if rc1 != 0:
-            raise RuntimeError(err1.strip() or out1.strip())
+        rc, out, err = self._run_tracked(venv_cmd, timeout=60, cwd=repo_root)
+        if rc != 0:
+            raise RuntimeError(err.strip() or out.strip())
         if req_file:
-            rc2, out2, err2 = self._run_tracked(
-                [venv_py, "-m", "pip", "install", "-r", req_file],
-                timeout=600,
-                cwd=repo_root,
-            )
-            if rc2 != 0:
-                raise RuntimeError(err2.strip() or out2.strip())
-        rc_chk, _, _ = self._run_tracked(
-            [venv_py, "-c", "import ipykernel"],
-            timeout=30,
-            cwd=repo_root,
-        )
+            # Install -r req_file alone first so --require-hashes files work cleanly.
+            err_msg = self._pip_install_with_fallback(venv_py, ["-r", req_file], repo_root, uv_bin)
+            if err_msg is not None:
+                raise RuntimeError(err_msg)
+        rc_chk, _, _ = self._run_tracked([venv_py, "-c", "import ipykernel"], timeout=30, cwd=repo_root)
         if rc_chk != 0:
-            rc3, out3, err3 = self._run_tracked(
-                [venv_py, "-m", "pip", "install", "ipykernel"],
-                timeout=300,
-                cwd=repo_root,
+            err_msg = self._pip_install_with_fallback(venv_py, ["ipykernel"], repo_root, uv_bin, timeout=300)
+            if err_msg is not None:
+                raise RuntimeError(err_msg)
+
+    @staticmethod
+    def _emit_venv_ready(
+        norm_nb: str, canon_root: str, venv_dir: str, venv_py: str, cached: bool
+    ) -> None:
+        emit(
+            {
+                "event": "ephemeral_venv_ready",
+                "notebook": norm_nb,
+                "repo_root": canon_root,
+                "venv_dir": venv_dir,
+                "python": venv_py,
+                "cached": cached,
+            }
+        )
+
+    def _lookup_cached_venv(self, canon_root: str, norm_nb: str) -> str | None:
+        entry = self._read_cache_map().get(canon_root)
+        if not isinstance(entry, dict):
+            return None
+        c_dir = str(entry.get("venv_dir") or "")
+        c_py = str(entry.get("python") or "")
+        if _is_valid_venv(c_dir, c_py):
+            with self._venv_lock:
+                self._repo_venvs[canon_root] = c_py
+            emit(
+                {
+                    "event": "status_info",
+                    "notebook": norm_nb,
+                    "message": f"pyo: using cached session venv ({os.path.basename(canon_root) or 'root'})",
+                }
             )
-            if rc3 != 0:
-                raise RuntimeError(err3.strip() or out3.strip())
+            self._emit_venv_ready(norm_nb, canon_root, c_dir, c_py, cached=True)
+            return c_py
+        real_cache_venvs = os.path.realpath(self._cache_venvs_dir)
+        if c_dir and os.path.realpath(c_dir).startswith(real_cache_venvs + os.sep):
+            shutil.rmtree(c_dir, ignore_errors=True)
+        return None
+
+    def _provision_new_venv(
+        self,
+        canon_root: str,
+        norm_nb: str,
+        venv_dir: str,
+        req_file: str,
+        has_req: bool,
+    ) -> str | None:
+        if has_req:
+            kind = "cached" if self._cache_enabled else "ephemeral"
+            emit(
+                {
+                    "event": "status_info",
+                    "notebook": norm_nb,
+                    "message": f"pyo: installing {os.path.basename(req_file)} into {kind} session venv...",
+                }
+            )
+        req_arg = req_file if has_req else None
+        uv_bin = _find_uv()
+        venv_py = _venv_python(venv_dir)
+        try:
+            if uv_bin:
+                try:
+                    self._install_venv_deps(venv_dir, venv_py, req_arg, canon_root, uv_bin)
+                except (RuntimeError, OSError, subprocess.SubprocessError):
+                    if self._is_shutting_down():
+                        raise
+                    shutil.rmtree(venv_dir, ignore_errors=True)
+                    os.makedirs(venv_dir, exist_ok=True)
+                    self._install_venv_deps(venv_dir, venv_py, req_arg, canon_root, None)
+            else:
+                self._install_venv_deps(venv_dir, venv_py, req_arg, canon_root, None)
+
+            if self._is_shutting_down():
+                if not self._cache_enabled:
+                    shutil.rmtree(venv_dir, ignore_errors=True)
+                return None
+
+            with self._venv_lock:
+                self._repo_venvs[canon_root] = venv_py
+            if self._cache_enabled:
+                self._update_cache_map(
+                    canon_root,
+                    {"venv_dir": venv_dir, "python": venv_py, "created_at": int(time.time())},
+                )
+            self._emit_venv_ready(norm_nb, canon_root, venv_dir, venv_py, cached=self._cache_enabled)
+            return venv_py
+        except Exception as exc:
+            if not self._is_shutting_down():
+                lines = [l for l in str(exc).splitlines() if l.strip()]
+                snippet = "; ".join(lines[-3:])[:240]
+                label = f"installing {os.path.basename(req_file)}" if has_req else "creating session venv"
+                emit(
+                    {
+                        "event": "server_warn",
+                        "notebook": norm_nb,
+                        "message": f"pyo: failed {label} ({snippet}); falling back to pyo runtime kernel",
+                    }
+                )
+            shutil.rmtree(venv_dir, ignore_errors=True)
+            return None
 
     def _ensure_session_venv(self, repo_root: str, norm_nb: str) -> str | None:
         canon_root = os.path.realpath(repo_root)
-        req_file = (
-            os.path.join(canon_root, self._requirements_file)
-            if self._requirements_file
-            else ""
-        )
+        req_file = os.path.join(canon_root, self._requirements_file) if self._requirements_file else ""
         has_req = bool(req_file and os.path.isfile(req_file))
-        req_arg = req_file if has_req else None
 
         with self._get_repo_lock(canon_root):
             with self._venv_lock:
@@ -1670,124 +1721,22 @@ class PyoServer:
                 with self._venv_lock:
                     self._repo_venvs.pop(canon_root, None)
 
-            if _SHUTTING_DOWN.is_set():
+            if self._is_shutting_down():
                 return None
 
             if self._cache_enabled:
-                cmap = self._read_cache_map()
-                entry = cmap.get(canon_root)
-                if isinstance(entry, dict):
-                    c_dir = str(entry.get("venv_dir") or "")
-                    c_py = str(entry.get("python") or "")
-                    if _is_valid_venv(c_dir, c_py):
-                        with self._venv_lock:
-                            self._repo_venvs[canon_root] = c_py
-                        emit(
-                            {
-                                "event": "status_info",
-                                "notebook": norm_nb,
-                                "message": f"pyo: using cached session venv ({os.path.basename(canon_root) or 'root'})",
-                            }
-                        )
-                        emit(
-                            {
-                                "event": "ephemeral_venv_ready",
-                                "notebook": norm_nb,
-                                "repo_root": canon_root,
-                                "venv_dir": c_dir,
-                                "python": c_py,
-                                "cached": True,
-                            }
-                        )
-                        return c_py
-                    # Broken/stale cache dir inside cache_venvs_dir -> clean before rebuilding
-                    real_cache_venvs = os.path.realpath(self._cache_venvs_dir)
-                    if c_dir and os.path.realpath(c_dir).startswith(real_cache_venvs + os.sep):
-                        shutil.rmtree(c_dir, ignore_errors=True)
-
                 os.makedirs(self._cache_venvs_dir, exist_ok=True)
                 venv_dir = self._cache_venv_dir_for(canon_root)
-                if os.path.exists(venv_dir):
+                with _acquire_file_lock(venv_dir + ".lock"):
+                    hit = self._lookup_cached_venv(canon_root, norm_nb)
+                    if hit is not None:
+                        return hit
                     shutil.rmtree(venv_dir, ignore_errors=True)
-                os.makedirs(venv_dir, exist_ok=True)
-            else:
-                venv_dir = tempfile.mkdtemp(prefix="venv-", dir=self._ephemeral_root)
+                    os.makedirs(venv_dir, exist_ok=True)
+                    return self._provision_new_venv(canon_root, norm_nb, venv_dir, req_file, has_req)
 
-            if has_req:
-                emit(
-                    {
-                        "event": "status_info",
-                        "notebook": norm_nb,
-                        "message": (
-                            f"pyo: installing {os.path.basename(req_file)} into "
-                            + ("cached session venv..." if self._cache_enabled else "ephemeral session venv...")
-                        ),
-                    }
-                )
-
-            uv_bin = _find_uv()
-            venv_py = _venv_python(venv_dir)
-
-            try:
-                if uv_bin:
-                    try:
-                        self._install_venv_deps(venv_dir, venv_py, req_arg, canon_root, uv_bin)
-                    except Exception:
-                        if _SHUTTING_DOWN.is_set() or self._in_shutdown:
-                            raise
-                        shutil.rmtree(venv_dir, ignore_errors=True)
-                        os.makedirs(venv_dir, exist_ok=True)
-                        self._install_venv_deps(venv_dir, venv_py, req_arg, canon_root, None)
-                else:
-                    self._install_venv_deps(venv_dir, venv_py, req_arg, canon_root, None)
-
-                if _SHUTTING_DOWN.is_set():
-                    if not self._cache_enabled:
-                        shutil.rmtree(venv_dir, ignore_errors=True)
-                    return None
-
-                with self._venv_lock:
-                    self._repo_venvs[canon_root] = venv_py
-                if self._cache_enabled:
-                    cmap = self._read_cache_map()
-                    cmap[canon_root] = {
-                        "venv_dir": venv_dir,
-                        "python": venv_py,
-                        "created_at": int(time.time()),
-                    }
-                    self._write_cache_map(cmap)
-                emit(
-                    {
-                        "event": "ephemeral_venv_ready",
-                        "notebook": norm_nb,
-                        "repo_root": canon_root,
-                        "venv_dir": venv_dir,
-                        "python": venv_py,
-                        "cached": self._cache_enabled,
-                    }
-                )
-                return venv_py
-            except Exception as exc:
-                if not _SHUTTING_DOWN.is_set():
-                    lines = [l for l in str(exc).splitlines() if l.strip()]
-                    snippet = "; ".join(lines[-3:])[:240]
-                    label = (
-                        f"installing {os.path.basename(req_file)}"
-                        if has_req
-                        else "creating session venv"
-                    )
-                    emit(
-                        {
-                            "event": "server_warn",
-                            "notebook": norm_nb,
-                            "message": (
-                                f"pyo: failed {label} ({snippet}); "
-                                "falling back to pyo runtime kernel"
-                            ),
-                        }
-                    )
-                shutil.rmtree(venv_dir, ignore_errors=True)
-                return None
+            venv_dir = tempfile.mkdtemp(prefix="venv-", dir=self._ephemeral_root)
+            return self._provision_new_venv(canon_root, norm_nb, venv_dir, req_file, has_req)
 
     def install_packages(
         self,
@@ -1805,12 +1754,7 @@ class PyoServer:
             if not os.path.isfile(rf):
                 return False, f"pyo: requirements file not found: {rf}"
 
-        norm = os.path.abspath(target_path) if target_path else os.getcwd()
-        if os.path.isdir(norm):
-            repo_root = os.path.realpath(norm)
-        else:
-            repo_root = os.path.realpath(find_repo_root(norm))
-
+        norm, repo_root = self._resolve_target_root(target_path)
         venv_py = self._ensure_session_venv(repo_root, norm)
         if not venv_py:
             return False, "pyo: failed to create hermetic ephemeral session venv"
@@ -1825,85 +1769,46 @@ class PyoServer:
         )
 
         uv_bin = _find_uv()
+        cmds = [["-r", rf] for rf in clean_reqs] + ([list(clean_pkgs)] if clean_pkgs else [])
         with self._get_repo_lock(repo_root):
-            cmds: list[list[str]] = []
-            for rf in clean_reqs:
-                cmds.append(["-r", rf])
-            if clean_pkgs:
-                cmds.append(list(clean_pkgs))
-
             for args in cmds:
-                if _SHUTTING_DOWN.is_set() or self._in_shutdown:
+                if self._is_shutting_down():
                     return False, "pyo: server is shutting down"
-                ok_uv = False
-                if uv_bin:
-                    rc_u, _o_u, err_u = self._run_tracked(
-                        [uv_bin, "pip", "install", "--python", venv_py, *args],
-                        timeout=600,
-                        cwd=repo_root,
-                    )
-                    if rc_u == 0:
-                        ok_uv = True
-                    else:
-                        # Fall back to pip only if pip exists in venv, otherwise report uv error
-                        rc_pip_chk, _, _ = self._run_tracked(
-                            [venv_py, "-m", "pip", "--version"],
-                            timeout=15,
-                            cwd=repo_root,
-                        )
-                        if rc_pip_chk != 0:
-                            tail = (err_u.strip().splitlines() or ["uv pip install failed"])[-1]
-                            return False, f"pyo: :Jinstall failed ({tail})"
-                if not ok_uv:
-                    rc_p, out_p, err_p = self._run_tracked(
-                        [venv_py, "-m", "pip", "install", *args],
-                        timeout=600,
-                        cwd=repo_root,
-                    )
-                    if rc_p != 0:
-                        lines = [l for l in (err_p or out_p).splitlines() if l.strip()]
-                        tail = lines[-1] if lines else "pip install failed"
-                        return False, f"pyo: :Jinstall failed ({tail})"
+                err_msg = self._pip_install_with_fallback(venv_py, args, repo_root, uv_bin)
+                if err_msg is not None:
+                    return False, f"pyo: :Jinstall failed ({err_msg})"
 
         with self.session_lock:
-            live_sessions = [
-                s for s in self.sessions.values()
-                if s.repo_root == repo_root and s.km.is_alive()
-            ]
+            live_sessions = [s for s in self.sessions.values() if s.repo_root == repo_root and s.km.is_alive()]
         for s in live_sessions:
-            s.invalidate_import_caches()
+            s.request_cache_invalidation()
 
         return True, "pyo: installed " + " ".join(desc_parts) + " into ephemeral session venv"
 
-    def ensure_session(
-        self, notebook_path: str, kernelspec: str | None = None
-    ) -> NotebookKernelSession:
+    def ensure_session(self, notebook_path: str) -> NotebookKernelSession:
         norm = os.path.abspath(notebook_path)
-        with self._get_nb_lock(norm):
+        canon_nb = _canon_nb(notebook_path)
+        with self._get_nb_lock(canon_nb):
+            stale: NotebookKernelSession | None = None
             with self.session_lock:
-                if _SHUTTING_DOWN.is_set():
+                if self._is_shutting_down():
                     raise RuntimeError("pyo server is shutting down")
-                existing = self.sessions.get(norm)
+                existing = self.sessions.get(canon_nb)
                 if existing is not None and existing.km.is_alive():
                     return existing
                 if existing is not None:
-                    self.sessions.pop(norm, None)
-                    existing.close()
-                    self._safe_shutdown_kernel(existing.kernel_id)
+                    stale = self.sessions.pop(canon_nb, None)
+            if stale is not None:
+                self._teardown_kernel(stale.kernel_id, sess=stale)
 
             repo_root = os.path.realpath(find_repo_root(norm))
             eph_py = self._ensure_session_venv(repo_root, norm)
-            if eph_py:
-                py_override = eph_py
-                desc = f"ephemeral:{os.path.basename(repo_root) or 'session'}"
-            else:
-                py_override = sys.executable
-                desc = sys.executable
+            py_override = eph_py or sys.executable
+            desc = f"ephemeral:{os.path.basename(repo_root) or 'session'}" if eph_py else sys.executable
 
             nb_dir = os.path.dirname(norm) or os.getcwd()
             env = build_kernel_env(norm, repo_root)
-
-            if _SHUTTING_DOWN.is_set():
+            if self._is_shutting_down():
                 raise RuntimeError("pyo server is shutting down")
 
             with self._make_km_lock:
@@ -1919,101 +1824,87 @@ class PyoServer:
                 client.start_channels()
                 client.wait_for_ready(timeout=30)
             except Exception:
-                try:
-                    client.stop_channels()
-                except Exception:
-                    pass
-                self._safe_shutdown_kernel(kid)
+                self._teardown_kernel(kid, client=client)
                 raise
 
-            if _SHUTTING_DOWN.is_set():
-                try:
-                    client.stop_channels()
-                except Exception:
-                    pass
-                self._safe_shutdown_kernel(kid)
+            if self._is_shutting_down():
+                self._teardown_kernel(kid, client=client)
                 raise RuntimeError("pyo server is shutting down")
 
-            sess = NotebookKernelSession(norm, kid, km, client, repo_root=repo_root)
-            with self.session_lock:
-                if _SHUTTING_DOWN.is_set():
-                    self.session_lock.release()
-                    try:
-                        sess.close()
-                        self._safe_shutdown_kernel(kid)
-                    finally:
-                        self.session_lock.acquire()
-                    raise RuntimeError("pyo server is shutting down")
-                self.sessions[norm] = sess
-
-            emit(
-                {
-                    "event": "kernel_started",
-                    "notebook": norm,
-                    "python": desc,
-                    "repo_root": repo_root,
-                }
+            sess = NotebookKernelSession(
+                norm, kid, km, client, repo_root=repo_root, shutdown_event=self._shutting_down
             )
+            aborted = False
+            with self.session_lock:
+                if self._is_shutting_down():
+                    aborted = True
+                else:
+                    self.sessions[canon_nb] = sess
+            if aborted:
+                self._teardown_kernel(kid, sess=sess)
+                raise RuntimeError("pyo server is shutting down")
+
+            emit({"event": "kernel_started", "notebook": norm, "python": desc, "repo_root": repo_root})
             return sess
 
     def get_session(self, notebook_path: str) -> NotebookKernelSession | None:
-        norm = os.path.abspath(notebook_path)
+        canon_nb = _canon_nb(notebook_path)
         with self.session_lock:
-            return self.sessions.get(norm)
+            return self.sessions.get(canon_nb)
 
-    def restart_session(
-        self, notebook_path: str, kernelspec: str | None = None
-    ) -> NotebookKernelSession:
+    def restart_session(self, notebook_path: str) -> NotebookKernelSession:
         norm = os.path.abspath(notebook_path)
-        with self._get_nb_lock(norm):
+        canon_nb = _canon_nb(notebook_path)
+        with self._get_nb_lock(canon_nb):
             with self.session_lock:
-                if _SHUTTING_DOWN.is_set():
+                if self._is_shutting_down():
                     raise RuntimeError("pyo server is shutting down")
-                sess = self.sessions.get(norm)
+                sess = self.sessions.get(canon_nb)
 
             if sess is not None and sess.km.is_alive():
                 sess.interrupt_event.set()
                 sess.restarting_event.set()
-                with sess.lock:
-                    for ev in sess.idle_events.values():
-                        ev.set()
                 with sess.exec_lock:
                     sess.close()
                     client = None
+                    new_sess: NotebookKernelSession | None = None
                     try:
                         sess.km.restart_kernel(now=True)
                         client = sess.km.client()
                         client.start_channels()
                         client.wait_for_ready(timeout=30)
-                        if _SHUTTING_DOWN.is_set():
+                        if self._is_shutting_down():
                             raise RuntimeError("pyo server is shutting down")
                         new_sess = NotebookKernelSession(
-                            norm, sess.kernel_id, sess.km, client, repo_root=sess.repo_root
+                            norm,
+                            sess.kernel_id,
+                            sess.km,
+                            client,
+                            repo_root=sess.repo_root,
+                            shutdown_event=self._shutting_down,
                         )
+                        aborted = False
                         with self.session_lock:
-                            if _SHUTTING_DOWN.is_set():
-                                raise RuntimeError("pyo server is shutting down")
-                            self.sessions[norm] = new_sess
+                            if self._is_shutting_down():
+                                aborted = True
+                            else:
+                                self.sessions[canon_nb] = new_sess
+                        if aborted:
+                            raise RuntimeError("pyo server is shutting down")
                         return new_sess
                     except Exception:
-                        if client is not None:
-                            try:
-                                client.stop_channels()
-                            except Exception:
-                                pass
                         with self.session_lock:
-                            if self.sessions.get(norm) is sess:
-                                self.sessions.pop(norm, None)
-                        self._safe_shutdown_kernel(sess.kernel_id)
+                            if self.sessions.get(canon_nb) is sess:
+                                self.sessions.pop(canon_nb, None)
+                        self._teardown_kernel(sess.kernel_id, client=client, sess=new_sess)
                         raise
 
             with self.session_lock:
-                stale = self.sessions.pop(norm, None)
+                stale = self.sessions.pop(canon_nb, None)
             if stale is not None:
-                stale.close()
-                self._safe_shutdown_kernel(stale.kernel_id)
+                self._teardown_kernel(stale.kernel_id, sess=stale)
 
-        return self.ensure_session(norm, kernelspec)
+        return self.ensure_session(norm)
 
     def shutdown_all(self) -> None:
         self._in_shutdown = True
@@ -2021,45 +1912,31 @@ class PyoServer:
             if self._did_shutdown:
                 return
             self._did_shutdown = True
-            _SHUTTING_DOWN.set()
+            self._shutting_down.set()
 
             with self._proc_lock:
                 procs = list(self._active_procs)
             for proc in procs:
-                try:
-                    if os.name != "nt" and hasattr(os, "killpg"):
-                        os.killpg(proc.pid, signal.SIGTERM)
-                    else:
-                        proc.terminate()
-                except Exception:
-                    pass
+                self._signal_proc(proc, force=False)
             if procs:
                 deadline = time.monotonic() + 0.3
                 for proc in procs:
-                    rem = max(0.0, deadline - time.monotonic())
                     try:
-                        proc.wait(timeout=rem)
-                    except Exception:
-                        try:
-                            if os.name != "nt" and hasattr(os, "killpg"):
-                                os.killpg(proc.pid, signal.SIGKILL)
-                            else:
-                                proc.kill()
-                        except Exception:
-                            try:
-                                proc.kill()
-                            except Exception:
-                                pass
+                        proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+                    except subprocess.TimeoutExpired:
+                        self._signal_proc(proc, force=True)
 
             with self.session_lock:
-                for sess in list(self.sessions.values()):
-                    sess.close()
+                live = list(self.sessions.values())
                 self.sessions.clear()
+            for sess in live:
+                sess.close()
             try:
                 self.mkm.shutdown_all(now=True)
             except Exception:
                 pass
-            self._repo_venvs.clear()
+            with self._venv_lock:
+                self._repo_venvs.clear()
             shutil.rmtree(self._session_dir, ignore_errors=True)
 
 
@@ -2075,519 +1952,363 @@ def _cleanup() -> None:
         _SERVER.shutdown_all()
 
 
-def main() -> int:
-    global _SERVER
-    _SERVER = PyoServer()
-    atexit.register(_cleanup)
-
-    def _on_sig(_signum: int, _frame: t.Any) -> None:
-        if _SERVER is not None and _SERVER._in_shutdown:
-            return
-        raise _ShutdownSignal()
-
-    signal.signal(signal.SIGTERM, _on_sig)
-    signal.signal(signal.SIGINT, _on_sig)
-    if hasattr(signal, "SIGHUP"):
-        signal.signal(signal.SIGHUP, _on_sig)
-
-    initial_ppid = os.getppid()
-
-    def _watch_parent() -> None:
-        while not _SHUTTING_DOWN.is_set():
-            time.sleep(0.5)
-            if _SHUTTING_DOWN.is_set():
-                return
-            cur_ppid = os.getppid()
-            if cur_ppid != initial_ppid or (initial_ppid > 1 and not _is_pid_alive(initial_ppid)):
-                _cleanup()
-                os._exit(0)
-
-    threading.Thread(
-        target=_watch_parent, name="pyo-ppid-watchdog", daemon=True
-    ).start()
-
+def _emit_cell_error(rid: t.Any, norm_nb: str, cell_num: int, exc: Exception) -> None:
     emit(
         {
-            "event": "ready",
-            "pid": os.getpid(),
-            "session_dir": _SERVER._session_dir,
+            "id": rid,
+            "event": "cell_output",
+            "notebook": norm_nb,
+            "cell_num": cell_num,
+            "output": {
+                "output_type": "error",
+                "ename": type(exc).__name__,
+                "evalue": str(exc),
+                "traceback": [str(exc)],
+            },
+        }
+    )
+    emit(
+        {
+            "id": rid,
+            "event": "cell_status",
+            "notebook": norm_nb,
+            "cell_num": cell_num,
+            "status": "error",
+            "execution_count": None,
+            "elapsed_ms": 0,
         }
     )
 
+
+def _invalidate_removed_cells(sess: NotebookKernelSession, cells_map: dict[int, str]) -> None:
+    if not sess.last_all_cells:
+        return
+    removed_or_changed = [
+        k for k, prev_src in sess.last_all_cells.items()
+        if k not in cells_map or cells_map.get(k) != prev_src
+    ]
+    if not (removed_or_changed and any(k not in cells_map for k in sess.last_all_cells)):
+        return
+    min_k = min(removed_or_changed)
+    vanished_syms: set[str] = set()
+    for k in removed_or_changed:
+        info = analyze_cell_ast(sess.last_all_cells[k])
+        vanished_syms |= info.defs | info.mutates
+    for k in list(sess.executed_hashes):
+        drop = k >= min_k or k not in cells_map
+        if not drop and vanished_syms:
+            drop = bool(analyze_cell_ast(cells_map.get(k, "")).defs & vanished_syms)
+        if drop:
+            sess.executed_hashes.pop(k, None)
+            sess.cell_exec_seq.pop(k, None)
+
+
+def _execute_cell_with_auto_install(
+    server: PyoServer,
+    sess: NotebookKernelSession,
+    rid: t.Any,
+    cn: int,
+    code: str,
+    nb: str,
+    norm_nb: str,
+    do_auto: bool,
+) -> str:
+    attempted_pkgs: set[str] = set()
+    retries = 0
+    while True:
+        st = sess.execute_cell(rid, cn, code)
+        if (
+            sess.interrupt_event.is_set()
+            or sess.restarting_event.is_set()
+            or server._is_shutting_down()
+            or st == "ok"
+            or not do_auto
+            or retries >= 10
+            or not sess.last_cell_error
+        ):
+            return st
+        missing_mod = _extract_missing_module(*sess.last_cell_error)
+        if not missing_mod:
+            return st
+        pkg = _resolve_pypi_package(missing_mod)
+        if pkg in attempted_pkgs:
+            return st
+        attempted_pkgs.add(pkg)
+        retries += 1
+        emit({"event": "status_info", "notebook": norm_nb, "message": f"pyo: auto-installing {pkg} for cell {cn}..."})
+        ok_i, msg_i = server.install_packages(nb, [pkg], [])
+        if not ok_i:
+            emit({"event": "server_warn", "notebook": norm_nb, "message": msg_i})
+            return st
+
+
+def _spawn(fn: Callable[..., None], *args: t.Any) -> None:
+    threading.Thread(target=fn, args=args, daemon=True).start()
+
+
+def _cmd_execute(server: PyoServer, req_id: t.Any, req: dict[str, t.Any]) -> bool:
+    notebook = str(req.get("notebook") or "")
+    if not notebook:
+        emit({"id": req_id, "event": "server_error", "error": "Invalid execute payload: missing 'notebook'"})
+        return False
     try:
-        while not _SHUTTING_DOWN.is_set():
-            stdin_buf = getattr(sys.stdin, "buffer", None)
-            if stdin_buf is not None:
-                raw_bytes = stdin_buf.readline()
-                if not raw_bytes:
-                    break
-                line = raw_bytes.decode("utf-8", errors="replace")
+        cell_num = int(req.get("cell_num", 0))
+    except (TypeError, ValueError):
+        emit({"id": req_id, "event": "server_error", "error": "Invalid cell_num"})
+        return False
+    code = str(req.get("code") or "")
+    norm_nb = os.path.abspath(notebook)
+
+    def _run() -> None:
+        try:
+            sess = server.ensure_session(notebook)
+            with sess.batch_lock:
+                sess.execute_cell(req_id, cell_num, code)
+        except Exception as exc:
+            _emit_cell_error(req_id, norm_nb, cell_num, exc)
+
+    _spawn(_run)
+    return False
+
+
+def _cmd_execute_batch(server: PyoServer, req_id: t.Any, req: dict[str, t.Any]) -> bool:
+    notebook = str(req.get("notebook") or "")
+    if not notebook:
+        emit({"id": req_id, "event": "server_error", "error": "Invalid batch payload: missing 'notebook'"})
+        return False
+    raw_targets = [] if req.get("targets") is None else req.get("targets")
+    raw_all = {} if req.get("all_cells") is None else req.get("all_cells")
+    if not isinstance(raw_targets, list):
+        emit({"id": req_id, "event": "server_error", "error": "Invalid batch payload: 'targets' must be a list"})
+        return False
+    if not isinstance(raw_all, dict):
+        emit({"id": req_id, "event": "server_error", "error": "Invalid batch payload: 'all_cells' must be an object"})
+        return False
+    try:
+        targets = [int(x) for x in raw_targets]
+        all_cells = {int(k): str(v) for k, v in raw_all.items()}
+    except (TypeError, ValueError) as exc:
+        emit({"id": req_id, "event": "server_error", "error": f"Invalid batch payload: {exc}"})
+        return False
+    do_deps = bool(req.get("resolve_deps", True))
+    stop_err = bool(req.get("stop_on_error", True))
+    do_auto = bool(req.get("auto_install", False))
+    norm_nb = os.path.abspath(notebook)
+
+    def _run_batch() -> None:
+        plan = list(targets)
+        all_ok = True
+        current_cn = plan[0] if plan else 0
+        try:
+            sess = server.ensure_session(notebook)
+            with sess.batch_lock:
+                sess.interrupt_event.clear()
+                _invalidate_removed_cells(sess, all_cells)
+                sess.last_all_cells = dict(all_cells)
+                if do_deps:
+                    deps, plan = resolve_execution_plan(
+                        all_cells, targets, sess.executed_hashes, sess.cell_exec_seq
+                    )
+                    if deps:
+                        emit(
+                            {
+                                "id": req_id,
+                                "event": "deps_resolved",
+                                "notebook": norm_nb,
+                                "targets": targets,
+                                "deps": deps,
+                                "plan": plan,
+                            }
+                        )
+                for cn in plan:
+                    current_cn = cn
+                    if sess.interrupt_event.is_set() or sess.restarting_event.is_set():
+                        all_ok = False
+                        break
+                    st = _execute_cell_with_auto_install(
+                        server, sess, req_id, cn, all_cells.get(cn, ""), notebook, norm_nb, do_auto
+                    )
+                    if sess.interrupt_event.is_set() or sess.restarting_event.is_set():
+                        all_ok = False
+                        break
+                    if st != "ok":
+                        all_ok = False
+                        if stop_err:
+                            break
+        except Exception as exc:
+            all_ok = False
+            _emit_cell_error(req_id, norm_nb, current_cn, exc)
+        emit({"id": req_id, "event": "batch_done", "notebook": norm_nb, "plan": plan, "ok": all_ok})
+
+    _spawn(_run_batch)
+    return False
+
+
+def _cmd_prepare_root(server: PyoServer, req_id: t.Any, req: dict[str, t.Any]) -> bool:
+    nb = str(req.get("notebook") or "")
+
+    def _do_prepare() -> None:
+        norm_target, canon_root = server._resolve_target_root(nb)
+        if not server._cache_enabled:
+            emit({"id": req_id, "event": "root_prepared", "notebook": norm_target, "repo_root": canon_root, "ok": True})
+            return
+        try:
+            venv_py = server._ensure_session_venv(canon_root, norm_target)
+            emit({"id": req_id, "event": "root_prepared", "notebook": norm_target, "repo_root": canon_root, "ok": venv_py is not None})
+        except Exception as exc:
+            emit({"id": req_id, "event": "root_prepared", "notebook": norm_target, "repo_root": canon_root, "ok": False, "error": str(exc)})
+
+    _spawn(_do_prepare)
+    return False
+
+
+def _cmd_interrupt(server: PyoServer, req_id: t.Any, req: dict[str, t.Any]) -> bool:
+    nb = str(req.get("notebook") or "")
+    norm_nb = os.path.abspath(nb) if nb else ""
+
+    def _do_interrupt() -> None:
+        sess = server.get_session(nb)
+        if sess is None or not sess.km.is_alive():
+            emit({"id": req_id, "event": "status_info", "notebook": norm_nb, "message": "pyo: no active kernel to interrupt"})
+            return
+        try:
+            sess.interrupt()
+            emit({"id": req_id, "event": "kernel_interrupted", "notebook": norm_nb, "ok": True})
+        except Exception as exc:
+            emit({"id": req_id, "event": "server_error", "notebook": norm_nb, "error": str(exc)})
+
+    _spawn(_do_interrupt)
+    return False
+
+
+def _cmd_restart(server: PyoServer, req_id: t.Any, req: dict[str, t.Any]) -> bool:
+    nb = str(req.get("notebook") or "")
+    norm_nb = os.path.abspath(nb) if nb else ""
+
+    def _do_restart() -> None:
+        try:
+            server.restart_session(nb)
+            emit({"id": req_id, "event": "kernel_restarted", "notebook": norm_nb, "ok": True})
+        except Exception as exc:
+            emit({"id": req_id, "event": "server_error", "notebook": norm_nb, "error": str(exc)})
+
+    _spawn(_do_restart)
+    return False
+
+
+def _cmd_install_packages(server: PyoServer, req_id: t.Any, req: dict[str, t.Any]) -> bool:
+    nb = str(req.get("notebook") or "")
+    norm_nb = os.path.abspath(nb) if nb else ""
+    raw_pkgs = [] if req.get("packages") is None else req.get("packages")
+    raw_reqs = [] if req.get("req_files") is None else req.get("req_files")
+    err_msg: str | None = None
+    if not isinstance(raw_pkgs, list) or not isinstance(raw_reqs, list):
+        err_msg = "Invalid install payload: 'packages' and 'req_files' must be lists"
+    elif any(not isinstance(p, str) for p in raw_pkgs) or any(not isinstance(r, str) for r in raw_reqs):
+        err_msg = "Invalid install payload: package entries must be strings"
+    if err_msg is not None:
+        emit({"id": req_id, "event": "install_done", "notebook": norm_nb, "ok": False, "error": err_msg})
+        return False
+
+    pkgs = list(raw_pkgs)
+    rfiles = list(raw_reqs)
+
+    def _do_install() -> None:
+        norm_target = os.path.abspath(nb) if nb else os.getcwd()
+        try:
+            ok, msg = server.install_packages(nb, pkgs, rfiles)
+            payload: dict[str, t.Any] = {
+                "id": req_id,
+                "event": "install_done",
+                "notebook": norm_target,
+                "ok": ok,
+                "message": msg,
+            }
+            if not ok:
+                payload["error"] = msg
+            emit(payload)
+        except Exception as exc:
+            emit({"id": req_id, "event": "install_done", "notebook": norm_target, "ok": False, "error": str(exc)})
+
+    _spawn(_do_install)
+    return False
+
+
+def _send_comm(server: PyoServer, req: dict[str, t.Any], custom: bool) -> bool:
+    sess = server.get_session(str(req.get("notebook") or ""))
+    if sess is not None:
+        cid = str(req.get("comm_id") or "")
+        try:
+            if custom:
+                sess.send_comm_custom(cid, req.get("content") or {})
             else:
-                line = sys.stdin.readline()
-                if not line:
-                    break
-            line = line.strip()
-            if not line:
-                continue
+                sess.send_comm_update(cid, req.get("state") or {})
+        except Exception as exc:
+            emit({"event": "server_error", "error": str(exc)})
+    return False
 
-            try:
-                req = json.loads(line)
-            except json.JSONDecodeError as exc:
-                emit({"event": "server_error", "error": f"Invalid JSON: {exc}"})
-                continue
 
-            if not isinstance(req, dict):
-                emit({"event": "server_error", "error": "Request must be a JSON object"})
-                continue
+def _cmd_ping(_server: PyoServer, req_id: t.Any, _req: dict[str, t.Any]) -> bool:
+    emit({"id": req_id, "event": "pong"})
+    return False
 
+
+def _cmd_shutdown(server: PyoServer, req_id: t.Any, _req: dict[str, t.Any]) -> bool:
+    _SHUTTING_DOWN.set()
+    server.shutdown_all()
+    emit({"id": req_id, "event": "shutdown_ok"})
+    return True
+
+
+_COMMANDS: dict[str, Callable[[PyoServer, t.Any, dict[str, t.Any]], bool]] = {
+    "ping": _cmd_ping,
+    "shutdown": _cmd_shutdown,
+    "execute": _cmd_execute,
+    "execute_batch": _cmd_execute_batch,
+    "prepare_root": _cmd_prepare_root,
+    "interrupt": _cmd_interrupt,
+    "restart": _cmd_restart,
+    "install_packages": _cmd_install_packages,
+    "comm_update": lambda srv, _rid, req: _send_comm(srv, req, custom=False),
+    "comm_custom": lambda srv, _rid, req: _send_comm(srv, req, custom=True),
+}
+
+
+def main() -> int:
+    global _SERVER
+    server = PyoServer()
+    _SERVER = server
+    atexit.register(_cleanup)
+
+    def _on_sig(_signum: int, _frame: t.Any) -> None:
+        if server._in_shutdown:
+            return
+        _SHUTTING_DOWN.set()
+        raise _ShutdownSignal()
+
+    install_exit_signals(_on_sig)
+    start_ppid_watchdog(os.getppid(), _SHUTTING_DOWN, on_orphan=_cleanup)
+    emit({"event": "ready", "pid": os.getpid(), "session_dir": server._session_dir})
+
+    try:
+        for req in iter_ndjson_stdin(
+            _SHUTTING_DOWN,
+            lambda msg: emit({"event": "server_error", "error": msg}),
+            "Request must be a JSON object",
+            "Invalid JSON",
+        ):
             req_id = req.get("id")
             cmd = req.get("cmd")
-
-            if cmd == "ping":
-                emit({"id": req_id, "event": "pong"})
-            elif cmd == "shutdown":
-                _SERVER.shutdown_all()
-                emit({"id": req_id, "event": "shutdown_ok"})
+            handler = _COMMANDS.get(cmd) if isinstance(cmd, str) else None
+            if handler is None:
+                emit({"id": req_id, "event": "server_error", "error": f"Unknown command: {cmd}"})
+            elif handler(server, req_id, req):
                 return 0
-            elif cmd == "execute":
-                notebook = str(req.get("notebook") or "")
-                try:
-                    cell_num = int(req.get("cell_num", 0))
-                except (TypeError, ValueError):
-                    emit({"id": req_id, "event": "server_error", "error": "Invalid cell_num"})
-                    continue
-                code = str(req.get("code") or "")
-                kernelspec = req.get("kernelspec")
-
-                def _run(
-                    nb: str = notebook,
-                    cn: int = cell_num,
-                    src: str = code,
-                    ks: str | None = kernelspec,
-                    rid: t.Any = req_id,
-                ) -> None:
-                    try:
-                        sess = _SERVER.ensure_session(nb, ks)
-                        with sess.batch_lock:
-                            sess.execute_cell(rid, cn, src)
-                    except Exception as exc:
-                        norm_nb = os.path.abspath(nb) if nb else ""
-                        emit(
-                            {
-                                "id": rid,
-                                "event": "cell_output",
-                                "notebook": norm_nb,
-                                "cell_num": cn,
-                                "output": {
-                                    "output_type": "error",
-                                    "ename": type(exc).__name__,
-                                    "evalue": str(exc),
-                                    "traceback": [str(exc)],
-                                },
-                            }
-                        )
-                        emit(
-                            {
-                                "id": rid,
-                                "event": "cell_status",
-                                "notebook": norm_nb,
-                                "cell_num": cn,
-                                "status": "error",
-                                "execution_count": None,
-                                "elapsed_ms": 0,
-                            }
-                        )
-
-                threading.Thread(target=_run, daemon=True).start()
-            elif cmd == "execute_batch":
-                notebook = str(req.get("notebook") or "")
-                if not notebook:
-                    emit({"id": req_id, "event": "server_error", "error": "Invalid batch payload: missing 'notebook'"})
-                    continue
-                raw_targets = req.get("targets")
-                if raw_targets is None:
-                    raw_targets = []
-                if not isinstance(raw_targets, list):
-                    emit({"id": req_id, "event": "server_error", "error": "Invalid batch payload: 'targets' must be a list"})
-                    continue
-                raw_all = req.get("all_cells")
-                if raw_all is None:
-                    raw_all = {}
-                if not isinstance(raw_all, dict):
-                    emit({"id": req_id, "event": "server_error", "error": "Invalid batch payload: 'all_cells' must be an object"})
-                    continue
-                try:
-                    targets = [int(x) for x in raw_targets]
-                    all_cells = {int(k): str(v) for k, v in raw_all.items()}
-                except (TypeError, ValueError) as exc:
-                    emit({"id": req_id, "event": "server_error", "error": f"Invalid batch payload: {exc}"})
-                    continue
-                resolve_deps = bool(req.get("resolve_deps", True))
-                stop_on_error = bool(req.get("stop_on_error", True))
-                auto_install = bool(req.get("auto_install", False))
-                kernelspec = req.get("kernelspec")
-
-                def _run_batch(
-                    nb: str = notebook,
-                    tgts: list[int] = targets,
-                    cells_map: dict[int, str] = all_cells,
-                    do_deps: bool = resolve_deps,
-                    stop_err: bool = stop_on_error,
-                    do_auto: bool = auto_install,
-                    ks: str | None = kernelspec,
-                    rid: t.Any = req_id,
-                ) -> None:
-                    norm_nb = os.path.abspath(nb) if nb else ""
-                    plan = list(tgts)
-                    all_ok = True
-                    current_cn = plan[0] if plan else 0
-                    try:
-                        sess = _SERVER.ensure_session(nb, ks)
-                        with sess.batch_lock:
-                            sess.interrupt_event.clear()
-                            if sess.last_all_cells:
-                                removed_or_changed = [
-                                    k for k, prev_src in sess.last_all_cells.items()
-                                    if k not in cells_map or cells_map.get(k) != prev_src
-                                ]
-                                if removed_or_changed and any(k not in cells_map for k in sess.last_all_cells):
-                                    min_k = min(removed_or_changed)
-                                    vanished_syms: set[str] = set()
-                                    for k in removed_or_changed:
-                                        d_v, _, m_v, _ = analyze_cell_ast(sess.last_all_cells[k])
-                                        vanished_syms |= d_v | m_v
-                                    for k in list(sess.executed_hashes):
-                                        if k >= min_k or k not in cells_map:
-                                            sess.executed_hashes.pop(k, None)
-                                            sess.cell_exec_seq.pop(k, None)
-                                        elif vanished_syms:
-                                            d_e, _, _, _ = analyze_cell_ast(cells_map.get(k, ""))
-                                            if d_e & vanished_syms:
-                                                sess.executed_hashes.pop(k, None)
-                                                sess.cell_exec_seq.pop(k, None)
-                            sess.last_all_cells = dict(cells_map)
-
-                            if do_deps:
-                                deps, plan = resolve_execution_plan(
-                                    cells_map, tgts, sess.executed_hashes, sess.cell_exec_seq
-                                )
-                                if deps:
-                                    emit(
-                                        {
-                                            "id": rid,
-                                            "event": "deps_resolved",
-                                            "notebook": norm_nb,
-                                            "targets": tgts,
-                                            "deps": deps,
-                                            "plan": plan,
-                                        }
-                                    )
-                            for cn in plan:
-                                current_cn = cn
-                                if (
-                                    sess.interrupt_event.is_set()
-                                    or sess.restarting_event.is_set()
-                                ):
-                                    all_ok = False
-                                    break
-                                code = cells_map.get(cn, "")
-                                attempted_pkgs: set[str] = set()
-                                retries = 0
-                                while True:
-                                    st = sess.execute_cell(rid, cn, code)
-                                    if (
-                                        sess.interrupt_event.is_set()
-                                        or sess.restarting_event.is_set()
-                                        or _SHUTTING_DOWN.is_set()
-                                    ):
-                                        break
-                                    if st == "ok" or not do_auto or retries >= 10:
-                                        break
-                                    err_info = sess.last_cell_error
-                                    if not err_info:
-                                        break
-                                    missing_mod = _extract_missing_module(err_info[0], err_info[1])
-                                    if not missing_mod:
-                                        break
-                                    pkg = _resolve_pypi_package(missing_mod)
-                                    if pkg in attempted_pkgs:
-                                        break
-                                    attempted_pkgs.add(pkg)
-                                    retries += 1
-                                    emit(
-                                        {
-                                            "event": "status_info",
-                                            "notebook": norm_nb,
-                                            "message": f"pyo: auto-installing {pkg} for cell {cn}...",
-                                        }
-                                    )
-                                    ok_i, msg_i = _SERVER.install_packages(nb, [pkg], [])
-                                    if not ok_i:
-                                        emit(
-                                            {
-                                                "event": "server_warn",
-                                                "notebook": norm_nb,
-                                                "message": msg_i,
-                                            }
-                                        )
-                                        break
-                                if (
-                                    sess.interrupt_event.is_set()
-                                    or sess.restarting_event.is_set()
-                                ):
-                                    all_ok = False
-                                    break
-                                if st != "ok":
-                                    all_ok = False
-                                    if stop_err:
-                                        break
-                    except Exception as exc:
-                        all_ok = False
-                        emit(
-                            {
-                                "id": rid,
-                                "event": "cell_output",
-                                "notebook": norm_nb,
-                                "cell_num": current_cn,
-                                "output": {
-                                    "output_type": "error",
-                                    "ename": type(exc).__name__,
-                                    "evalue": str(exc),
-                                    "traceback": [str(exc)],
-                                },
-                            }
-                        )
-                        emit(
-                            {
-                                "id": rid,
-                                "event": "cell_status",
-                                "notebook": norm_nb,
-                                "cell_num": current_cn,
-                                "status": "error",
-                                "execution_count": None,
-                                "elapsed_ms": 0,
-                            }
-                        )
-                    emit(
-                        {
-                            "id": rid,
-                            "event": "batch_done",
-                            "notebook": norm_nb,
-                            "plan": plan,
-                            "ok": all_ok,
-                        }
-                    )
-
-                threading.Thread(target=_run_batch, daemon=True).start()
-            elif cmd == "prepare_root":
-                nb = str(req.get("notebook") or "")
-
-                def _do_prepare(target_path: str = nb, rid: t.Any = req_id) -> None:
-                    norm_target = os.path.abspath(target_path) if target_path else os.getcwd()
-                    if os.path.isdir(norm_target):
-                        root_raw = norm_target
-                    else:
-                        root_raw = find_repo_root(norm_target)
-                    canon_root = os.path.realpath(root_raw)
-                    if not _SERVER._cache_enabled:
-                        emit(
-                            {
-                                "id": rid,
-                                "event": "root_prepared",
-                                "notebook": norm_target,
-                                "repo_root": canon_root,
-                                "ok": True,
-                            }
-                        )
-                        return
-                    try:
-                        venv_py = _SERVER._ensure_session_venv(canon_root, norm_target)
-                        emit(
-                            {
-                                "id": rid,
-                                "event": "root_prepared",
-                                "notebook": norm_target,
-                                "repo_root": canon_root,
-                                "ok": venv_py is not None,
-                            }
-                        )
-                    except Exception as exc:
-                        emit(
-                            {
-                                "id": rid,
-                                "event": "root_prepared",
-                                "notebook": norm_target,
-                                "repo_root": canon_root,
-                                "ok": False,
-                                "error": str(exc),
-                            }
-                        )
-
-                threading.Thread(target=_do_prepare, daemon=True).start()
-            elif cmd == "interrupt":
-                nb = str(req.get("notebook") or "")
-
-                def _do_interrupt(
-                    notebook_path: str = nb, rid: t.Any = req_id
-                ) -> None:
-                    norm_nb = os.path.abspath(notebook_path) if notebook_path else ""
-                    sess = _SERVER.get_session(notebook_path)
-                    if sess is None or not sess.km.is_alive():
-                        emit(
-                            {
-                                "id": rid,
-                                "event": "status_info",
-                                "notebook": norm_nb,
-                                "message": "pyo: no active kernel to interrupt",
-                            }
-                        )
-                        return
-                    try:
-                        sess.interrupt()
-                        emit(
-                            {
-                                "id": rid,
-                                "event": "kernel_interrupted",
-                                "notebook": norm_nb,
-                                "ok": True,
-                            }
-                        )
-                    except Exception as exc:
-                        emit(
-                            {
-                                "id": rid,
-                                "event": "server_error",
-                                "notebook": norm_nb,
-                                "error": str(exc),
-                            }
-                        )
-
-                threading.Thread(target=_do_interrupt, daemon=True).start()
-            elif cmd == "restart":
-                nb = str(req.get("notebook") or "")
-                ks = req.get("kernelspec")
-
-                def _do_restart(
-                    notebook_path: str = nb,
-                    kernelspec: str | None = ks,
-                    rid: t.Any = req_id,
-                ) -> None:
-                    norm_nb = os.path.abspath(notebook_path) if notebook_path else ""
-                    try:
-                        _SERVER.restart_session(notebook_path, kernelspec)
-                        emit(
-                            {
-                                "id": rid,
-                                "event": "kernel_restarted",
-                                "notebook": norm_nb,
-                                "ok": True,
-                            }
-                        )
-                    except Exception as exc:
-                        emit(
-                            {
-                                "id": rid,
-                                "event": "server_error",
-                                "notebook": norm_nb,
-                                "error": str(exc),
-                            }
-                        )
-
-                threading.Thread(target=_do_restart, daemon=True).start()
-            elif cmd == "install_packages":
-                nb = str(req.get("notebook") or "")
-                raw_pkgs = req.get("packages")
-                raw_reqs = req.get("req_files")
-                if raw_pkgs is None:
-                    raw_pkgs = []
-                if raw_reqs is None:
-                    raw_reqs = []
-                if not isinstance(raw_pkgs, list) or not isinstance(raw_reqs, list):
-                    emit(
-                        {
-                            "id": req_id,
-                            "event": "install_done",
-                            "notebook": os.path.abspath(nb) if nb else "",
-                            "ok": False,
-                            "error": "Invalid install payload: 'packages' and 'req_files' must be lists",
-                        }
-                    )
-                    continue
-                if any(not isinstance(p, str) for p in raw_pkgs) or any(
-                    not isinstance(r, str) for r in raw_reqs
-                ):
-                    emit(
-                        {
-                            "id": req_id,
-                            "event": "install_done",
-                            "notebook": os.path.abspath(nb) if nb else "",
-                            "ok": False,
-                            "error": "Invalid install payload: package entries must be strings",
-                        }
-                    )
-                    continue
-
-                def _do_install(
-                    target_path: str = nb,
-                    pkgs: list[str] = list(raw_pkgs),
-                    rfiles: list[str] = list(raw_reqs),
-                    rid: t.Any = req_id,
-                ) -> None:
-                    norm_target = os.path.abspath(target_path) if target_path else os.getcwd()
-                    try:
-                        ok, msg = _SERVER.install_packages(target_path, pkgs, rfiles)
-                        payload: dict[str, t.Any] = {
-                            "id": rid,
-                            "event": "install_done",
-                            "notebook": norm_target,
-                            "ok": ok,
-                            "message": msg,
-                        }
-                        if not ok:
-                            payload["error"] = msg
-                        emit(payload)
-                    except Exception as exc:
-                        emit(
-                            {
-                                "id": rid,
-                                "event": "install_done",
-                                "notebook": norm_target,
-                                "ok": False,
-                                "error": str(exc),
-                            }
-                        )
-
-                threading.Thread(target=_do_install, daemon=True).start()
-            elif cmd == "comm_update":
-                sess = _SERVER.get_session(str(req.get("notebook") or ""))
-                if sess is not None:
-                    try:
-                        sess.send_comm_update(
-                            str(req.get("comm_id") or ""), req.get("state") or {}
-                        )
-                    except Exception as exc:
-                        emit({"event": "server_error", "error": str(exc)})
-            elif cmd == "comm_custom":
-                sess = _SERVER.get_session(str(req.get("notebook") or ""))
-                if sess is not None:
-                    try:
-                        sess.send_comm_custom(
-                            str(req.get("comm_id") or ""), req.get("content") or {}
-                        )
-                    except Exception as exc:
-                        emit({"event": "server_error", "error": str(exc)})
-            else:
-                emit(
-                    {
-                        "id": req_id,
-                        "event": "server_error",
-                        "error": f"Unknown command: {cmd}",
-                    }
-                )
     except (_ShutdownSignal, KeyboardInterrupt):
         pass
     finally:
-        _cleanup()
+        _SHUTTING_DOWN.set()
+        server.shutdown_all()
     return 0
 
 

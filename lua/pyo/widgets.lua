@@ -2,6 +2,8 @@
 -- Supports IntSlider, FloatSlider, Checkbox, Dropdown, ToggleButtons, Button,
 -- Label/HTML, OutputModel (live @interact plots), and VBox/HBox containers.
 
+local util = require("pyo.util")
+
 local M = {}
 
 -- notebook_path (norm) -> { [comm_id] = { model_name = str, state = table } }
@@ -88,11 +90,12 @@ local function strip_html(s)
 end
 
 local function finite_num(v, default)
-  local n = tonumber(v)
-  if n == nil or n ~= n or math.abs(n) == math.huge then
-    return default
-  end
-  return n
+  return util.finite_num(tonumber(v)) or default
+end
+
+local function widget_desc(st, fallback)
+  local raw = (type(st.description) == "string") and one_line(st.description) or ""
+  return (raw ~= "") and raw or fallback
 end
 
 local function format_num(val, is_float)
@@ -142,44 +145,101 @@ function M.summarize(notebook_path, comm_id, seen)
   end
   seen[comm_id] = true
 
+  local res = ""
   local model = M.get_model(notebook_path, comm_id)
   if not model then
-    return "widget(" .. tostring(comm_id):sub(1, 8) .. ")"
-  end
-  local mn = model.model_name
-  local st = model.state or {}
-  local desc_s = type(st.description) == "string" and one_line(st.description) or ""
-
-  if mn == "VBoxModel" or mn == "HBoxModel" then
-    local parts = {}
-    for _, ref in ipairs(st.children or {}) do
-      local cid = parse_model_ref(ref)
-      if cid then
-        local sub = M.summarize(notebook_path, cid, seen)
+    res = "widget(" .. tostring(comm_id):sub(1, 8) .. ")"
+  else
+    local mn = model.model_name
+    local st = model.state or {}
+    local desc_s = type(st.description) == "string" and one_line(st.description) or ""
+    if mn == "VBoxModel" or mn == "HBoxModel" then
+      local parts = {}
+      for _, ref in ipairs(st.children or {}) do
+        local cid = parse_model_ref(ref)
+        local sub = cid and M.summarize(notebook_path, cid, seen) or ""
         if sub ~= "" then
           table.insert(parts, sub)
         end
       end
+      res = table.concat(parts, ", ")
+    elseif mn == "IntSliderModel" or mn == "FloatSliderModel" then
+      local desc = (desc_s ~= "") and (desc_s .. "=") or ""
+      res = string.format("%s(%s%s)", mn:gsub("Model$", ""), desc, format_num(st.value, mn == "FloatSliderModel"))
+    elseif mn == "CheckboxModel" then
+      res = string.format("Checkbox(%s=%s)", desc_s, tostring(st.value == true))
+    elseif mn == "DropdownModel" or mn == "ToggleButtonsModel" then
+      local labels = type(st._options_labels) == "table" and st._options_labels or {}
+      res = string.format("%s(%s)", mn:gsub("Model$", ""), one_line(tostring(labels[(tonumber(st.index) or 0) + 1] or "")))
+    elseif mn == "ButtonModel" then
+      res = string.format("Button(%s)", desc_s ~= "" and desc_s or "Click")
+    elseif mn == "OutputModel" then
+      local n = #(st.outputs or {})
+      res = n > 0 and string.format("Output(%d)", n) or ""
+    else
+      res = mn:gsub("Model$", "")
     end
-    seen[comm_id] = nil
-    return table.concat(parts, ", ")
-  elseif mn == "IntSliderModel" or mn == "FloatSliderModel" then
-    local desc = (desc_s ~= "") and (desc_s .. "=") or ""
-    return string.format("%s(%s%s)", mn:gsub("Model$", ""), desc, format_num(st.value, mn == "FloatSliderModel"))
-  elseif mn == "CheckboxModel" then
-    return string.format("Checkbox(%s=%s)", desc_s, tostring(st.value == true))
-  elseif mn == "DropdownModel" or mn == "ToggleButtonsModel" then
-    local labels = type(st._options_labels) == "table" and st._options_labels or {}
-    local idx = (tonumber(st.index) or 0) + 1
-    return string.format("%s(%s)", mn:gsub("Model$", ""), one_line(tostring(labels[idx] or "")))
-  elseif mn == "ButtonModel" then
-    return string.format("Button(%s)", desc_s ~= "" and desc_s or "Click")
-  elseif mn == "OutputModel" then
-    local n = #(st.outputs or {})
-    return n > 0 and string.format("Output(%d)", n) or ""
   end
+
   seen[comm_id] = nil
-  return mn:gsub("Model$", "")
+  return res
+end
+
+local function format_slider(comm_id, st, is_float, max_width)
+  local min_v = finite_num(st.min, 0)
+  local max_v = finite_num(st.max, 100)
+  if max_v <= min_v then
+    max_v = min_v + 1
+  end
+  local raw_step = finite_num(st.step, nil)
+  local step = (raw_step and raw_step > 0) and raw_step or (is_float and 0.1 or 1)
+  local val = finite_num(st.value, min_v)
+  local desc = widget_desc(st, "value")
+
+  local track_cells = math.max(16, math.min(48, (max_width or 72) - util.strwidth(desc) - 26))
+  local ratio = math.max(0, math.min(1, (val - min_v) / (max_v - min_v)))
+  local thumb_pos = math.floor(ratio * (track_cells - 1) + 0.5)
+
+  local prefix = "  " .. desc .. "  ["
+  local fill_str = string.rep("━", thumb_pos)
+  local thumb_str = "●"
+  local rest_str = string.rep("─", track_cells - 1 - thumb_pos)
+  local val_str = format_num(val, is_float)
+  local suffix = "]  " .. val_str .. "  (h/l, drag)"
+  local full_line = prefix .. fill_str .. thumb_str .. rest_str .. suffix
+
+  local b_prefix = #prefix
+  local b_fill_end = b_prefix + #fill_str
+  local b_thumb_end = b_fill_end + #thumb_str
+  local b_track_end = b_thumb_end + #rest_str
+  local b_val_start = b_track_end + 3
+  local b_val_end = b_val_start + #val_str
+
+  local hl_ops = {
+    { col = 2, end_col = 2 + #desc, hl = "PyoWidgetLabel" },
+  }
+  if b_fill_end > b_prefix then
+    table.insert(hl_ops, { col = b_prefix, end_col = b_fill_end, hl = "PyoWidgetFill" })
+  end
+  table.insert(hl_ops, { col = b_fill_end, end_col = b_thumb_end, hl = "PyoWidgetThumb" })
+  if b_track_end > b_thumb_end then
+    table.insert(hl_ops, { col = b_thumb_end, end_col = b_track_end, hl = "PyoWidgetTrack" })
+  end
+  table.insert(hl_ops, { col = b_val_start, end_col = b_val_end, hl = "PyoWidgetValue" })
+  table.insert(hl_ops, { col = b_val_end, end_col = #full_line, hl = "PyoStub" })
+
+  local v_track_start = util.strwidth(prefix) + 1
+  local winfo = {
+    comm_id = comm_id,
+    kind = "slider",
+    min = min_v,
+    max = max_v,
+    step = step,
+    is_float = is_float,
+    track_start_vcol = v_track_start,
+    track_end_vcol = v_track_start + track_cells - 1,
+  }
+  return full_line, hl_ops, winfo
 end
 
 --- Format a single-line interactive widget without appending to any buffer ctx.
@@ -197,69 +257,10 @@ function M.format_widget_line(notebook_path, comm_id, max_width)
   local st = model.state or {}
 
   if mn == "IntSliderModel" or mn == "FloatSliderModel" then
-    local is_float = (mn == "FloatSliderModel")
-    local min_v = finite_num(st.min, 0)
-    local max_v = finite_num(st.max, 100)
-    if max_v <= min_v then
-      max_v = min_v + 1
-    end
-    local raw_step = finite_num(st.step, nil)
-    local step = (raw_step and raw_step > 0)
-      and raw_step
-      or (is_float and 0.1 or 1)
-    local val = finite_num(st.value, min_v)
-    local raw_desc = (type(st.description) == "string") and one_line(st.description) or ""
-    local desc = (raw_desc ~= "") and raw_desc or "value"
-
-    local track_cells = math.max(16, math.min(48, (max_width or 72) - vim.fn.strdisplaywidth(desc) - 26))
-    local ratio = math.max(0, math.min(1, (val - min_v) / (max_v - min_v)))
-    local thumb_pos = math.floor(ratio * (track_cells - 1) + 0.5)
-
-    local prefix = "  " .. desc .. "  ["
-    local fill_str = string.rep("━", thumb_pos)
-    local thumb_str = "●"
-    local rest_str = string.rep("─", track_cells - 1 - thumb_pos)
-    local val_str = format_num(val, is_float)
-    local suffix = "]  " .. val_str .. "  (h/l, drag)"
-    local full_line = prefix .. fill_str .. thumb_str .. rest_str .. suffix
-
-    local b_prefix = #prefix
-    local b_fill_end = b_prefix + #fill_str
-    local b_thumb_end = b_fill_end + #thumb_str
-    local b_track_end = b_thumb_end + #rest_str
-    local b_val_start = b_track_end + 3
-    local b_val_end = b_val_start + #val_str
-
-    local hl_ops = {
-      { col = 2, end_col = 2 + #desc, hl = "PyoWidgetLabel" },
-    }
-    if b_fill_end > b_prefix then
-      table.insert(hl_ops, { col = b_prefix, end_col = b_fill_end, hl = "PyoWidgetFill" })
-    end
-    table.insert(hl_ops, { col = b_fill_end, end_col = b_thumb_end, hl = "PyoWidgetThumb" })
-    if b_track_end > b_thumb_end then
-      table.insert(hl_ops, { col = b_thumb_end, end_col = b_track_end, hl = "PyoWidgetTrack" })
-    end
-    table.insert(hl_ops, { col = b_val_start, end_col = b_val_end, hl = "PyoWidgetValue" })
-    table.insert(hl_ops, { col = b_val_end, end_col = #full_line, hl = "PyoStub" })
-
-    local v_track_start = vim.fn.strdisplaywidth(prefix) + 1
-    local v_track_end = v_track_start + track_cells - 1
-    local winfo = {
-      comm_id = comm_id,
-      kind = "slider",
-      min = min_v,
-      max = max_v,
-      step = step,
-      is_float = is_float,
-      track_start_vcol = v_track_start,
-      track_end_vcol = v_track_end,
-    }
-    return full_line, hl_ops, winfo
+    return format_slider(comm_id, st, mn == "FloatSliderModel", max_width)
   elseif mn == "CheckboxModel" then
     local checked = (st.value == true)
-    local raw_desc = (type(st.description) == "string") and one_line(st.description) or ""
-    local desc = (raw_desc ~= "") and raw_desc or "checkbox"
+    local desc = widget_desc(st, "checkbox")
     local box = checked and "[x]" or "[ ]"
     local full_line = string.format("  %s %s  (<CR>/<Space> toggle)", box, desc)
     local hl_ops = {
@@ -272,7 +273,7 @@ function M.format_widget_line(notebook_path, comm_id, max_width)
     local labels = type(st._options_labels) == "table" and st._options_labels or {}
     local idx0 = tonumber(st.index) or 0
     local cur_label = one_line(tostring(labels[idx0 + 1] or ""))
-    local raw_desc = (type(st.description) == "string") and one_line(st.description) or ""
+    local raw_desc = widget_desc(st, "")
     local desc = (raw_desc ~= "") and (raw_desc .. "  ") or ""
     local full_line = string.format("  %s◂ %s ▸  (h/l cycle)", desc, cur_label)
     local b_val = 2 + #desc
@@ -288,8 +289,7 @@ function M.format_widget_line(notebook_path, comm_id, max_width)
       count = #labels,
     }
   elseif mn == "ButtonModel" then
-    local raw_desc = (type(st.description) == "string") and one_line(st.description) or ""
-    local desc = (raw_desc ~= "") and raw_desc or "Button"
+    local desc = widget_desc(st, "Button")
     local full_line = string.format("  [ %s ]  (<CR>/<Space> click)", desc)
     local hl_ops = {
       { col = 2, end_col = 6 + #desc, hl = "PyoWidgetValue" },
@@ -387,41 +387,24 @@ function M.interact(notebook_path, widget_info, action, vcol)
   local kind = widget_info.kind
 
   if kind == "slider" then
-    local min_v = widget_info.min
-    local max_v = widget_info.max
-    local step = widget_info.step
-    local is_float = widget_info.is_float
+    local min_v, max_v, step = widget_info.min, widget_info.max, widget_info.step
     local cur = finite_num(st.value, min_v)
     local next_val = cur
-
-    if action == "inc" then
-      next_val = cur + step
-    elseif action == "dec" then
-      next_val = cur - step
-    elseif action == "inc_big" then
-      next_val = cur + step * 10
-    elseif action == "dec_big" then
-      next_val = cur - step * 10
-    elseif action == "click" and vcol then
-      local s = widget_info.track_start_vcol
-      local e = widget_info.track_end_vcol
-      if vcol < s - 1 or vcol > e + 1 then
+    local step_mult = ({ inc = 1, dec = -1, inc_big = 10, dec_big = -10 })[action]
+    if step_mult then
+      next_val = cur + step * step_mult
+    elseif (action == "click" or action == "drag") and vcol then
+      local s, e = widget_info.track_start_vcol, widget_info.track_end_vcol
+      if action == "click" and (vcol < s - 1 or vcol > e + 1) then
         return nil, nil
       end
-      local clamped = math.max(s, math.min(e, vcol))
-      local ratio = (e > s) and ((clamped - s) / (e - s)) or 0
-      next_val = min_v + ratio * (max_v - min_v)
-    elseif action == "drag" and vcol then
-      local s = widget_info.track_start_vcol
-      local e = widget_info.track_end_vcol
-      local clamped = math.max(s, math.min(e, vcol))
-      local ratio = (e > s) and ((clamped - s) / (e - s)) or 0
+      local ratio = (e > s) and ((math.max(s, math.min(e, vcol)) - s) / (e - s)) or 0
       next_val = min_v + ratio * (max_v - min_v)
     else
       return nil, nil
     end
 
-    next_val = finite_num(round_step(next_val, min_v, max_v, step, is_float), cur)
+    next_val = finite_num(round_step(next_val, min_v, max_v, step, widget_info.is_float), cur)
     if next_val == cur then
       return nil, nil
     end

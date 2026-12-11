@@ -1738,6 +1738,235 @@ end)();
   driver_mod.clear_disk_cache()
   driver_mod.clear_cache(false)
   assert_true(driver_mod.get_cached(spec.key) == nil, "clear_disk_cache must remove persisted entry")
+end)();
+
+-- ── Slimming regression guards (B6, B12, C8, D11) ────────────────────────────────────────────────
+(function()
+  local lsp_mod = require("pyo.lsp")
+  local render_mod = require("pyo.render")
+  local widgets_mod = require("pyo.widgets")
+
+  -- B6: Escaped/adjacent $$ must advance without hanging markdown or plaintext highlighters
+  local md_out = {
+    lines = {},
+    hl_ops = {},
+    link_lines = {},
+    link_spans = {},
+    anchors = {},
+    width = 72,
+    use_driver_headings = false,
+    use_driver_math = false,
+    use_driver_inline_math = false,
+    use_driver_images = false,
+    math_counter = { count = 0 },
+  }
+  markdown.render({ "$$\\$$ $$", "$$\\$$$" }, md_out)
+  assert_true(#md_out.lines >= 1, "B6 markdown.render with escaped $$ must terminate and emit lines")
+
+  local hl_buf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_lines(hl_buf, 0, -1, false, { "# %% [markdown]", "$$\\$$ $$", "$$\\$$$" })
+  render_mod.highlight_plaintext(hl_buf)
+  vim.api.nvim_buf_delete(hl_buf, { force = true })
+
+  -- C8: Second triple-quote delimiter after closing triple-quote in markdown cell stays content
+  local md_triple_pt = {
+    "# %% [markdown]",
+    '"""',
+    "intro",
+    '"""',
+    '"""',
+    "after",
+    "# %% [1]",
+    "val = 42",
+  }
+  local lsp_py, lsp_mask = lsp_mod.plaintext_to_python(md_triple_pt)
+  assert_eq(#lsp_py, #md_triple_pt, "C8 plaintext_to_python line count mismatch")
+  assert_eq(lsp_mask[5], false, "C8 second triple-quote in markdown stays non-code")
+  assert_eq(lsp_mask[6], false, "C8 line after second triple-quote stays non-code")
+  assert_eq(lsp_mask[8], true, "C8 following code cell must not be swallowed by second triple-quote")
+  assert_eq(lsp_py[8], "val = 42", "C8 code cell body emitted verbatim")
+  local parsed_md = assert(notebook.parse_ipynb(""))
+  notebook.from_plaintext(parsed_md, md_triple_pt)
+  assert_true(#parsed_md.cells == 2, "C8 from_plaintext must preserve both markdown and code cells")
+  assert_true(parsed_md.cells[1].source:find('"""', 1, true) ~= nil, "C8 second triple-quote preserved in markdown cell")
+
+  -- B12: DAG VBox sharing the same child slider comm_id twice must render both occurrences
+  local dag_nb = tmp_dir .. "/dag_widget.ipynb"
+  widgets_mod.handle_comm_open(dag_nb, "sl_shared", "jupyter.widget", {
+    _model_name = "IntSliderModel",
+    value = 3,
+    min = 0,
+    max = 10,
+    description = "shared",
+  })
+  widgets_mod.handle_comm_open(dag_nb, "vbox_dag", "jupyter.widget", {
+    _model_name = "VBoxModel",
+    children = { "IPY_MODEL_sl_shared", "IPY_MODEL_sl_shared" },
+  })
+  local dag_summary = widgets_mod.summarize(dag_nb, "vbox_dag")
+  assert_eq(dag_summary, "IntSlider(shared=3), IntSlider(shared=3)",
+    "B12 DAG shared child widget must appear twice")
+  widgets_mod.clear_notebook(dag_nb)
+
+  -- D11: Batched :checkhealth pyo runs cleanly and invokes vim.health reporting
+  local orig_health = vim.health
+  local health_calls = 0
+  vim.health = setmetatable({}, {
+    __index = function(_, k)
+      return function(...)
+        health_calls = health_calls + 1
+        if orig_health and type(orig_health[k]) == "function" then
+          return orig_health[k](...)
+        end
+      end
+    end,
+  })
+  local ok_hc, err_hc = pcall(require("pyo.health").check)
+  vim.health = orig_health
+  assert_true(ok_hc, "D11 health.check() must not error: " .. tostring(err_hc))
+  assert_true(health_calls >= 3, "D11 health.check() must report multiple checks")
+
+  -- Phase 5 regressions: tilde expansion, atomic_write cleanup, rename cleanup, multi-backtick, multline, reflow guard
+  local tilde_cd = require("pyo.server").cache_dir({ cache_dir = "~/pyo_tilde_test" })
+  assert_eq(tilde_cd, vim.fn.expand("~/pyo_tilde_test"), "cache_dir must expand ~")
+  assert_true(tilde_cd:sub(1, 1) ~= "~", "cache_dir must not begin with literal ~")
+
+  local util_mod = require("pyo.util")
+  local aw_dir = tmp_dir .. "/aw_dir"
+  vim.fn.mkdir(aw_dir, "p")
+  local blocking_file = aw_dir .. "/blocking_file"
+  write_text(blocking_file, "x")
+  local ok_aw_missing, err_aw_missing = util_mod.atomic_write(blocking_file .. "/file.txt", "abc")
+  assert_eq(ok_aw_missing, false, "atomic_write under regular file parent must return false")
+  assert_true(type(err_aw_missing) == "string", "atomic_write open failure must return error string")
+  local aw_target_dir = aw_dir .. "/existing_sub"
+  vim.fn.mkdir(aw_target_dir, "p")
+  local ok_aw_ren, err_aw_ren = util_mod.atomic_write(aw_target_dir, "abc")
+  assert_eq(ok_aw_ren, false, "atomic_write onto directory must fail rename and clean up tmp")
+  assert_true(type(err_aw_ren) == "string", "atomic_write rename failure must return error string")
+  assert_eq(#vim.fn.glob(aw_dir .. "/.tmp.*", false, true), 0, "atomic_write failure must leave zero tmp files")
+
+  -- on_buf_rename .ipynb -> .md clears widget state & ipynb-only keymaps
+  local ren_nb = tmp_dir .. "/ren_src.ipynb"
+  write_text(ren_nb, '{"cells":[{"cell_type":"code","execution_count":1,"id":"r1","metadata":{},"outputs":[],"source":["1"]}],"metadata":{},"nbformat":4,"nbformat_minor":5}\n')
+  vim.cmd("edit " .. vim.fn.fnameescape(ren_nb))
+  local ren_src_buf = vim.api.nvim_get_current_buf()
+  buffer_mod.toggle_view(ren_src_buf)
+  local ren_st = assert(buffer_mod.get_state(ren_src_buf))
+  local ren_pbuf = ren_st.preview_buf
+  ren_st.widget_lines = { [1] = { comm_id = "w_stale" } }
+  assert_true(#vim.api.nvim_buf_get_keymap(ren_pbuf, "n") > 0, "preview buffer should have keymaps")
+  local has_drag_before = false
+  for _, km in ipairs(vim.api.nvim_buf_get_keymap(ren_pbuf, "n")) do
+    if km.lhs == "<LeftDrag>" then
+      has_drag_before = true
+    end
+  end
+  assert_true(has_drag_before, "ipynb preview must attach <LeftDrag> slider keymap")
+  local ren_md = tmp_dir .. "/ren_src.md"
+  buffer_mod.on_buf_rename(ren_src_buf, ren_md)
+  assert_true(next(ren_st.widget_lines or {}) == nil, "on_buf_rename .ipynb->.md must clear widget_lines")
+  local has_drag_after = false
+  for _, km in ipairs(vim.api.nvim_buf_get_keymap(ren_pbuf, "n")) do
+    if km.lhs == "<LeftDrag>" then
+      has_drag_after = true
+    end
+  end
+  assert_true(not has_drag_after, "on_buf_rename .ipynb->.md must delete ipynb-only <LeftDrag> keymap")
+  vim.api.nvim_buf_delete(ren_pbuf, { force = true })
+  vim.api.nvim_buf_delete(ren_src_buf, { force = true })
+
+  -- render.highlight_plaintext multi-backtick span ``a ` b`` stays single PyoMdCode span
+  local bt_buf = vim.api.nvim_create_buf(false, true)
+  local bt_line = "``a ` b``"
+  vim.api.nvim_buf_set_lines(bt_buf, 0, -1, false, { "# %% [markdown]", bt_line })
+  render_mod.highlight_plaintext(bt_buf)
+  local bt_ns = vim.api.nvim_get_namespaces()["pyo_plaintext_hl"]
+  local bt_marks = vim.api.nvim_buf_get_extmarks(bt_buf, bt_ns, { 1, 0 }, { 1, -1 }, { details = true })
+  local found_full_bt = false
+  for _, m in ipairs(bt_marks) do
+    if m[4].hl_group == "PyoMdCode" and m[3] == 0 and m[4].end_col == #bt_line then
+      found_full_bt = true
+    end
+  end
+  assert_true(found_full_bt, "highlight_plaintext must match multi-backtick code span across inner single backtick")
+  vim.api.nvim_buf_delete(bt_buf, { force = true })
+
+  -- \begin{multline} must be recognized as standalone display math block
+  local mult_ctx = {
+    lines = {}, hl_ops = {}, link_lines = {}, link_spans = {}, anchors = {},
+    width = 72, use_driver_headings = false, use_driver_math = false,
+    use_driver_inline_math = false, use_driver_images = false,
+    math_counter = { count = 0 },
+  }
+  markdown.render({ "\\begin{multline}", "a + b \\\\", "+ c", "\\end{multline}" }, mult_ctx)
+  assert_eq(mult_ctx.math_counter.count, 1, "multline environment must increment math_counter")
+
+  -- buffer.reflow_visible() skips graphics.refresh_cell_size() when no preview buffers are visible
+  local orig_refresh_cs = graphics.refresh_cell_size
+  local refresh_calls = 0
+  graphics.refresh_cell_size = function(...)
+    refresh_calls = refresh_calls + 1
+    return orig_refresh_cs(...)
+  end
+  buffer_mod.reflow_visible()
+  graphics.refresh_cell_size = orig_refresh_cs
+  assert_eq(refresh_calls, 0, "reflow_visible must not probe cell size when no preview windows exist")
+
+  -- dirty_on_execute option: default false keeps buffer clean while :w still saves outputs; true marks buffer modified on cell execution
+  assert_eq(pyo.config.dirty_on_execute, false, "dirty_on_execute must default to false")
+  local doe_nb = tmp_dir .. "/dirty_on_exec.ipynb"
+  write_text(doe_nb, '{"cells":[{"cell_type":"code","execution_count":null,"id":"d1","metadata":{},"outputs":[],"source":["print(123)"]}],"metadata":{},"nbformat":4,"nbformat_minor":5}\n')
+  vim.cmd("edit " .. vim.fn.fnameescape(doe_nb))
+  local doe_buf = vim.api.nvim_get_current_buf()
+  local doe_st = assert(buffer_mod.get_state(doe_buf))
+  assert_eq(vim.bo[doe_buf].modified, false, "freshly opened .ipynb must start unmodified")
+
+  buffer_mod.on_server_event({
+    event = "cell_output",
+    notebook = doe_st.filepath,
+    cell_num = 1,
+    output = { output_type = "stream", name = "stdout", text = "first-run\n" },
+  })
+  buffer_mod.on_server_event({
+    event = "cell_status",
+    notebook = doe_st.filepath,
+    cell_num = 1,
+    status = "ok",
+    execution_count = 1,
+    elapsed_ms = 5,
+  })
+  assert_eq(vim.bo[doe_buf].modified, false, "default dirty_on_execute=false must keep .ipynb buffer unmodified after execution")
+  local outs = doe_st.nb.cells[1].outputs
+  assert_true(#outs >= 1 and outs[#outs].text == "first-run\n", "dirty_on_execute=false must still record cell outputs in memory")
+  vim.cmd("write")
+  local rf = assert(io.open(doe_nb, "rb"))
+  local raw_disk = rf:read("*a")
+  rf:close()
+  local disk_nb = assert(notebook.parse_ipynb(raw_disk))
+  assert_eq(disk_nb.cells[1].execution_count, 1, "explicit :write must persist new execution_count when dirty_on_execute=false")
+  local saved_outs = disk_nb.cells[1].outputs
+  assert_true(#saved_outs >= 1 and saved_outs[#saved_outs].text == "first-run\n", "explicit :write must persist latest outputs on disk")
+
+  pyo.setup({ graphics = "off", dirty_on_execute = true })
+  vim.bo[doe_buf].modified = false
+  buffer_mod.on_server_event({
+    event = "cell_output",
+    notebook = doe_st.filepath,
+    cell_num = 1,
+    output = { output_type = "stream", name = "stdout", text = "second-run\n" },
+  })
+  buffer_mod.on_server_event({
+    event = "cell_status",
+    notebook = doe_st.filepath,
+    cell_num = 1,
+    status = "ok",
+    execution_count = 2,
+    elapsed_ms = 6,
+  })
+  assert_eq(vim.bo[doe_buf].modified, true, "dirty_on_execute=true must mark .ipynb buffer modified after execution")
+  pyo.setup({ graphics = "off" })
+  vim.api.nvim_buf_delete(doe_buf, { force = true })
 end)()
 
 driver.stop()

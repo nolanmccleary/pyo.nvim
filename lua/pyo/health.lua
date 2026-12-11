@@ -9,9 +9,7 @@ local server = require("pyo.server")
 
 local M = {}
 
-function M.check()
-  local health = vim.health
-
+local function check_python_env(health, cfg)
   health.start("pyo.nvim prerequisites")
   if vim.fn.has("nvim-0.10") == 1 then
     local v = vim.version()
@@ -20,55 +18,67 @@ function M.check()
     health.error("Neovim >= 0.10 is required")
   end
 
-  local cfg = (package.loaded["pyo"] and package.loaded["pyo"].config) or {}
   local py = server.resolve_python(cfg)
   if py and py ~= "" and vim.fn.executable(py) == 1 then
-    local ver_out = vim.trim(vim.fn.system({
-      py,
-      "-c",
-      "import sys; print('%d.%d.%d %d' % (sys.version_info[:3] + (1 if sys.version_info >= (3, 10) else 0,)))",
-    }) or "")
-    local py_exec_ok = (vim.v.shell_error == 0)
-    local ver_str, py_ok = ver_out:match("^([^%s]+)%s+(%d+)$")
-    if not py_exec_ok then
-      health.error(string.format("Python runtime failed (%s): %s", py, ver_out ~= "" and ver_out or "exit non-zero"))
-    elseif py_ok == "1" then
-      health.ok(string.format("Python %s (>= 3.10 required): %s", ver_str, py))
-    elseif ver_str then
-      health.error(string.format("Python %s is too old (>= 3.10 required): %s", ver_str, py))
+    local script = [[
+import contextlib, io, json, sys
+mods = ("jupyter_client", "ipykernel", "ipywidgets", "matplotlib", "PIL")
+out = {"ver": "%d.%d.%d" % sys.version_info[:3], "ok": sys.version_info >= (3, 10), "pkgs": {}}
+for m in mods:
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            __import__(m)
+        out["pkgs"][m] = ""
+    except BaseException as exc:
+        out["pkgs"][m] = str(exc)
+print(json.dumps(out))
+]]
+    local proc = vim.system({ py, "-c", script }, { text = true }):wait()
+    local decoded = (proc.code == 0 and proc.stdout) and select(2, pcall(vim.json.decode, proc.stdout)) or nil
+    if proc.code ~= 0 then
+      local detail = vim.trim((proc.stderr or "") .. "\n" .. (proc.stdout or ""))
+      health.error(string.format("Python runtime failed (%s): %s", py, detail ~= "" and detail or "exit non-zero"))
+    elseif type(decoded) ~= "table" or not decoded.ver then
+      health.warn(string.format("Could not parse Python probe for %s: %s", py, vim.trim(proc.stdout or "")))
     else
-      health.warn(string.format("Could not parse Python version for %s: %s", py, ver_out))
-    end
-
-    local reqs = {
-      { mod = "jupyter_client", role = "required for :Jstart/:Jr/:Ja kernel execution" },
-      { mod = "ipykernel", role = "required for :Jstart/:Jr/:Ja Python kernels" },
-      { mod = "ipywidgets", role = "optional for interactive notebook sliders/widgets" },
-      { mod = "matplotlib", role = "optional for Computer Modern fonts & LaTeX math" },
-      { mod = "PIL", role = "optional for HiDPI headings, LaTeX matrices, and images" },
-    }
-    for _, item in ipairs(reqs) do
-      local out = vim.fn.system({ py, "-c", "import " .. item.mod })
-      if vim.v.shell_error == 0 then
-        health.ok(string.format("Python package available: %s (%s)", item.mod, item.role))
+      if decoded.ok then
+        health.ok(string.format("Python %s (>= 3.10 required): %s", decoded.ver, py))
       else
-        health.warn(string.format(
-          "Missing Python package '%s' (%s) — run :Jinstall or install requirements.txt (%s)",
-          item.mod, item.role, vim.trim(out)
-        ))
+        health.error(string.format("Python %s is too old (>= 3.10 required): %s", decoded.ver, py))
+      end
+      local reqs = {
+        { mod = "jupyter_client", role = "required for :Jstart/:Jr/:Ja kernel execution" },
+        { mod = "ipykernel", role = "required for :Jstart/:Jr/:Ja Python kernels" },
+        { mod = "ipywidgets", role = "optional for interactive notebook sliders/widgets" },
+        { mod = "matplotlib", role = "optional for Computer Modern fonts & LaTeX math" },
+        { mod = "PIL", role = "optional for HiDPI headings, LaTeX matrices, and images" },
+      }
+      local pkgs = decoded.pkgs or {}
+      for _, item in ipairs(reqs) do
+        local err_msg = pkgs[item.mod]
+        if err_msg == "" then
+          health.ok(string.format("Python package available: %s (%s)", item.mod, item.role))
+        else
+          health.warn(string.format(
+            "Missing Python package '%s' (%s) — run :Jinstall or install requirements.txt (%s)",
+            item.mod, item.role, tostring(err_msg or "import failed")
+          ))
+        end
       end
     end
   else
     health.error("No Python runtime found for pyo.nvim — install Python >= 3.10 and run :Jinstall")
   end
 
-  local uv = install.find_uv(cfg)
-  if uv then
-    health.ok("uv available for fast ephemeral venvs: " .. uv)
+  local uv_bin = install.find_uv(cfg)
+  if uv_bin then
+    health.ok("uv available for fast ephemeral venvs: " .. uv_bin)
   else
     health.info("uv not found (optional; ephemeral venvs fall back to `python -m venv` + pip)")
   end
+end
 
+local function check_runtime_services(health)
   health.start("pyo.nvim server, driver & fonts")
   if server.running then
     health.ok("Session Jupyter server is running (job " .. tostring(server.job_id) .. ")")
@@ -93,13 +103,14 @@ function M.check()
     tostring(active_font.name or "Computer Modern"),
     tostring(active_font.mathtext_fontset or "cm")
   ))
-  local ok_tel = pcall(require, "telescope.pickers")
-  if ok_tel then
+  if pcall(require, "telescope.pickers") then
     health.ok("telescope.nvim available for :Jf font picker")
   else
     health.info("telescope.nvim not installed (:Jf uses built-in floating fuzzy picker)")
   end
+end
 
+local function check_graphics_and_integrations(health)
   health.start("pyo.nvim graphics, tmux & treesitter")
   if graphics.is_supported({ readonly = true }) then
     health.ok("Kitty / terminal graphics available")
@@ -122,8 +133,7 @@ function M.check()
       health.warn("tmux allow-passthrough is '" .. pt .. "' — add `set -gq allow-passthrough on` to ~/.tmux.conf or allow `tmux set -p allow-passthrough on`")
     end
   end
-  local ok_ts = pcall(vim.treesitter.language.add, "python")
-  if ok_ts then
+  if pcall(vim.treesitter.language.add, "python") then
     health.ok("Treesitter python parser available")
   else
     health.warn("Treesitter python parser not installed")
@@ -133,6 +143,14 @@ function M.check()
   else
     health.info("Virtual .py LSP bridge disabled via config (lsp.enabled = false)")
   end
+end
+
+function M.check()
+  local health = vim.health
+  local cfg = (package.loaded["pyo"] and package.loaded["pyo"].config) or {}
+  check_python_env(health, cfg)
+  check_runtime_services(health)
+  check_graphics_and_integrations(health)
 end
 
 return M

@@ -151,6 +151,7 @@ require("pyo").setup({
   requirements_file = "pyoreqs.txt", -- repo-root file auto-installed in session venv (false to disable)
   cache = false,                -- persist per-repo session venvs across sessions
   cache_dir = nil,              -- optional cache root (defaults to stdpath("cache")/pyo)
+  dirty_on_execute = false,     -- mark .ipynb buffer modified on cell execution
   cell_width = nil,             -- legacy alias for max_width
   max_width = nil,              -- nil = fill full window width
   max_image_rows = 22,          -- max terminal rows per rendered image
@@ -183,6 +184,11 @@ require("pyo").setup({
   },
 })
 ```
+
+### Buffer Modified State on Execution (`dirty_on_execute`)
+
+- **`dirty_on_execute = false` (default)**: Keeps the `.ipynb` buffer clean on run-only execution when you have not edited any cell text, so `:q` exits without prompting (and `:x`/`ZZ` only write when you actually edited text). Explicit `:w` still writes the latest in-memory `outputs` and `execution_count` to the `.ipynb` file on disk.
+- **`dirty_on_execute = true`**: Mirrors VS Code Jupyter behavior—running `:Jr` or `:Ja` marks the underlying `.ipynb` buffer as `modified` whenever cell `outputs` or `execution_count` update, so exiting prompts you to save (`:w`) or discard (`:q!`) the newly generated outputs.
 
 ## Environment Interfaces & Integration
 

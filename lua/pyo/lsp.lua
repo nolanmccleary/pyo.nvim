@@ -4,8 +4,10 @@
 -- provide goto-def, hover, references, completions, and diagnostics cleanly.
 
 local notebook = require("pyo.notebook")
+local util = require("pyo.util")
 
 local M = {}
+local HAS_NVIM_011 = vim.fn.has("nvim-0.11") == 1
 
 local enabled = true
 local entries = {} -- src_buf -> entry
@@ -51,64 +53,28 @@ local CAPABILITY_KEYS = {
 ---@param lines string[]
 ---@return string[], boolean[]
 function M.plaintext_to_python(lines)
-  local py_lines = {}
-  local code_mask = {}
-
-  local cell_type = "code"
-  local in_md_triple = nil
-  local md_has_nonblank = false
-  local cell_seen_nonblank = false
-  local skip_rest_of_cell = false
-  local py_triple = nil
+  local py_lines, code_mask = {}, {}
+  local scanner = notebook.new_line_scanner()
+  local cell_seen_nonblank, skip_rest_of_cell = false, false
 
   for i, raw in ipairs(lines or {}) do
     local line = tostring(raw or "")
-    local inside_triple = ((cell_type ~= "code") and in_md_triple ~= nil)
-      or ((cell_type == "code") and py_triple ~= nil)
-    local rest = (not inside_triple) and notebook.match_cell_header(line) or nil
+    local h_type = scanner.header_or_triple(line)
 
-    if rest ~= nil then
-      local lower = rest:lower()
-      if lower:match("^%[markdown%]") or lower:match("^%[md%]") then
-        cell_type = "markdown"
-      elseif lower:match("^%[raw%]") then
-        cell_type = "raw"
-      else
-        cell_type = "code"
-      end
-      in_md_triple = nil
-      md_has_nonblank = false
-      cell_seen_nonblank = false
-      skip_rest_of_cell = false
-      py_triple = nil
-      py_lines[i] = ""
-      code_mask[i] = false
-    elseif cell_type ~= "code" then
-      local q3 = line:match('^%s*(""")%s*$') or line:match("^%s*(''')%s*$")
-      if q3 then
-        if in_md_triple == q3 then
-          in_md_triple = nil
-        elseif not in_md_triple and not md_has_nonblank then
-          in_md_triple = q3
-        else
-          md_has_nonblank = true
-        end
-      elseif not in_md_triple and not line:match("^%s*$") then
-        md_has_nonblank = true
-      end
-      py_lines[i] = ""
-      code_mask[i] = false
+    if h_type ~= nil then
+      cell_seen_nonblank, skip_rest_of_cell = false, false
+      py_lines[i], code_mask[i] = "", false
+    elseif scanner.cell_type ~= "code" then
+      scanner.step_md(line)
+      py_lines[i], code_mask[i] = "", false
     elseif skip_rest_of_cell then
-      py_lines[i] = ""
-      code_mask[i] = false
-    elseif py_triple ~= nil then
-      py_triple = notebook.scan_python_triple(line, py_triple)
-      py_lines[i] = line
-      code_mask[i] = true
+      py_lines[i], code_mask[i] = "", false
+    elseif scanner.py_triple ~= nil then
+      scanner.step_py(line)
+      py_lines[i], code_mask[i] = line, true
     else
-      local is_blank = line:match("^%s*$") ~= nil
       local is_cell_magic = false
-      if not cell_seen_nonblank and not is_blank then
+      if not cell_seen_nonblank and line:match("^%s*$") == nil then
         cell_seen_nonblank = true
         local cmagic = line:match("^%s*%%%%([%w_]+)")
         if cmagic then
@@ -120,24 +86,18 @@ function M.plaintext_to_python(lines)
       end
 
       if is_cell_magic then
-        py_lines[i] = ""
-        code_mask[i] = false
+        py_lines[i], code_mask[i] = "", false
       else
         local indent = line:match("^(%s*)") or ""
         local trimmed = line:sub(#indent + 1)
-        local is_magic = trimmed:match("^%%[%a_]")
-          or trimmed == "!"
-          or trimmed:match("^![^=]")
-          or trimmed:match("^%?")
-          or trimmed:match("^[%w_.]+%?+%s*$")
-
+        local is_magic = trimmed:match("^%%[%a_]") or trimmed == "!" or trimmed:match("^![^=]")
+          or trimmed:match("^%?") or trimmed:match("^[%w_.]+%?+%s*$")
         if is_magic then
           py_lines[i] = (indent ~= "") and (indent .. "pass  # pyo:magic") or ""
           code_mask[i] = false
         else
-          py_triple = notebook.scan_python_triple(line, nil)
-          py_lines[i] = line
-          code_mask[i] = true
+          scanner.step_py(line)
+          py_lines[i], code_mask[i] = line, true
         end
       end
     end
@@ -212,9 +172,7 @@ local function norm_file_uri(uri)
   if not ok or type(fn) ~= "string" or fn == "" then
     return nil
   end
-  local uv = vim.uv or vim.loop
-  local real = (uv and uv.fs_realpath and uv.fs_realpath(fn)) or fn
-  return vim.fs.normalize(real)
+  return vim.fs.normalize(util.canon_path(fn))
 end
 
 --- Recursively rewrite matching URIs (exact or normalized realpath file://) in LSP payloads.
@@ -222,51 +180,33 @@ end
 ---@param from_uri string
 ---@param to_uri string
 ---@return any
-function M._rewrite_uris(val, from_uri, to_uri, _norm_from, _seen)
-  if val == nil or val == vim.NIL then
-    return val
-  end
-  local norm_from = _norm_from
-  if norm_from == nil then
-    norm_from = norm_file_uri(from_uri) or false
-  end
-  local tv = type(val)
-  if tv == "string" then
-    if val == from_uri then
+function M._rewrite_uris(val, from_uri, to_uri)
+  local norm_from = norm_file_uri(from_uri)
+  local seen = {}
+  local function rewrite_str(s)
+    if s == from_uri or (norm_from and s:sub(1, 7) == "file://" and norm_file_uri(s) == norm_from) then
       return to_uri
     end
-    if norm_from and val:sub(1, 7) == "file://" then
-      local nv = norm_file_uri(val)
-      if nv and nv == norm_from then
-        return to_uri
-      end
+    return s
+  end
+  local function walk(v)
+    if v == nil or v == vim.NIL then
+      return v
+    elseif type(v) == "string" then
+      return rewrite_str(v)
+    elseif type(v) ~= "table" or next(v) == nil then
+      return v
+    elseif seen[v] then
+      return seen[v]
     end
-    return val
-  end
-  if tv ~= "table" then
-    return val
-  end
-  if next(val) == nil then
-    return val
-  end
-  local seen = _seen or {}
-  if seen[val] then
-    return seen[val]
-  end
-  local out = {}
-  seen[val] = out
-  for k, v in pairs(val) do
-    local nk = k
-    if type(k) == "string" then
-      if k == from_uri then
-        nk = to_uri
-      elseif norm_from and k:sub(1, 7) == "file://" and norm_file_uri(k) == norm_from then
-        nk = to_uri
-      end
+    local out = {}
+    seen[v] = out
+    for k, sub in pairs(v) do
+      out[type(k) == "string" and rewrite_str(k) or k] = walk(sub)
     end
-    out[nk] = M._rewrite_uris(v, from_uri, to_uri, norm_from, seen)
+    return out
   end
-  return out
+  return walk(val)
 end
 
 local function buf_name_exists(path)
@@ -294,12 +234,8 @@ local function virtual_path_for(filepath, src_buf)
 end
 
 local function stop_sync_timer(entry)
-  if entry and entry.sync_timer then
-    pcall(function()
-      entry.sync_timer:stop()
-      entry.sync_timer:close()
-    end)
-    entry.sync_timer = nil
+  if entry then
+    entry.sync_timer = util.stop_timer(entry.sync_timer)
   end
 end
 
@@ -326,9 +262,11 @@ local function byte_col_to_lsp(vbuf_lines, lnum, byte_col, enc)
   if enc == "utf-8" then
     return col
   end
-  local ok11, idx = pcall(vim.str_utfindex, line, enc, col)
-  if ok11 and type(idx) == "number" then
-    return idx
+  if HAS_NVIM_011 then
+    local ok11, idx = pcall(vim.str_utfindex, line, enc, col)
+    if ok11 and type(idx) == "number" then
+      return idx
+    end
   end
   local ok10, u32, u16 = pcall(vim.str_utfindex, line, col)
   if ok10 then
@@ -517,54 +455,45 @@ end
 local function make_proxy_cmd(entry)
   return function(dispatchers, _config)
     entry.proxy_dispatchers = dispatchers
-    local closing = false
-    local next_id = 0
-    local pending_cancels = {}
+    local closing, next_id, pending_cancels = false, 0, {}
+    local function do_close()
+      if not closing then
+        closing = true
+        dispatchers.on_exit(0, 0)
+      end
+    end
+    local function reply_async(msg_id, callback, notify_reply_callback, res_fn)
+      vim.schedule(function()
+        callback(nil, res_fn and res_fn() or nil)
+        if notify_reply_callback then
+          notify_reply_callback(msg_id)
+        end
+      end)
+      return true, msg_id
+    end
 
     return {
       request = function(method, params, callback, notify_reply_callback)
         next_id = next_id + 1
         local msg_id = next_id
-
         if method == "initialize" then
-          vim.schedule(function()
-            callback(nil, {
-              capabilities = build_merged_caps(entry.vbuf),
-              serverInfo = { name = "pyo_lsp" },
-            })
-            if notify_reply_callback then
-              notify_reply_callback(msg_id)
-            end
-            vim.schedule(function()
-              publish_diagnostics(entry)
-            end)
+          return reply_async(msg_id, callback, notify_reply_callback, function()
+            vim.schedule(function() publish_diagnostics(entry) end)
+            return { capabilities = build_merged_caps(entry.vbuf), serverInfo = { name = "pyo_lsp" } }
           end)
-          return true, msg_id
         end
-
         if method == "shutdown" then
-          vim.schedule(function()
-            callback(nil, vim.NIL)
-            if notify_reply_callback then
-              notify_reply_callback(msg_id)
-            end
-          end)
-          return true, msg_id
+          return reply_async(msg_id, callback, notify_reply_callback, function() return vim.NIL end)
         end
 
-        pcall(M.sync, entry.src_buf, false)
-
+        local ok_sync, sync_err = pcall(M.sync, entry.src_buf, false)
+        if not ok_sync then
+          util.notify_err("LSP sync", sync_err)
+        end
         local backend = find_backend_client(entry, method)
         if not backend then
-          vim.schedule(function()
-            callback(nil, nil)
-            if notify_reply_callback then
-              notify_reply_callback(msg_id)
-            end
-          end)
-          return true, msg_id
+          return reply_async(msg_id, callback, notify_reply_callback)
         end
-
         if method == "textDocument/completion" then
           entry.last_completion_client_id = backend.id
         end
@@ -572,12 +501,12 @@ local function make_proxy_cmd(entry)
         local fwd_params = M._rewrite_uris(params, entry.src_uri, entry.virt_uri)
         local ok, breq_id = backend:request(method, fwd_params, function(err, res)
           pending_cancels[msg_id] = nil
+          if closing then
+            return
+          end
           local mapped = (res ~= nil) and M._rewrite_uris(res, entry.virt_uri, entry.src_uri) or res
           local guard_err, safe_mapped = filter_safe_result(entry, method, mapped)
-          if guard_err and not err then
-            err = guard_err
-          end
-          callback(err, safe_mapped)
+          callback((guard_err and not err) and guard_err or err, safe_mapped)
           if notify_reply_callback then
             notify_reply_callback(msg_id)
           end
@@ -586,96 +515,60 @@ local function make_proxy_cmd(entry)
         if ok and breq_id then
           pending_cancels[msg_id] = { backend = backend, breq_id = breq_id }
         elseif not ok then
-          vim.schedule(function()
-            callback(nil, nil)
-            if notify_reply_callback then
-              notify_reply_callback(msg_id)
-            end
-          end)
+          reply_async(msg_id, callback, notify_reply_callback)
         end
-
         return true, msg_id
       end,
-
       notify = function(method, params)
         if method == "exit" then
-          if not closing then
-            closing = true
-            dispatchers.on_exit(0, 0)
-          end
-          return true
-        end
-        if method == "$/cancelRequest" and params and params.id then
+          do_close()
+        elseif method == "$/cancelRequest" and params and params.id then
           local item = pending_cancels[params.id]
           pending_cancels[params.id] = nil
           if item and item.backend then
             pcall(item.backend.cancel_request, item.backend, item.breq_id)
           end
-          return true
-        end
-        if method == "textDocument/didChange" then
+        elseif method == "textDocument/didChange" then
           M.schedule_sync(entry.src_buf)
         end
         return true
       end,
-
-      is_closing = function()
-        return closing
-      end,
-
-      terminate = function()
-        if not closing then
-          closing = true
-          dispatchers.on_exit(0, 0)
-        end
-      end,
+      is_closing = function() return closing end,
+      terminate = do_close,
     }
   end
 end
 
+local function refresh_proxy(entry, merge)
+  if not entry or not entry.proxy_client_id or not vim.api.nvim_buf_is_valid(entry.vbuf) then
+    return false
+  end
+  local proxy = vim.lsp.get_client_by_id(entry.proxy_client_id)
+  if proxy and not proxy:is_stopped() then
+    local merged = build_merged_caps(entry.vbuf)
+    proxy.server_capabilities = merge and vim.tbl_deep_extend("force", proxy.server_capabilities or {}, merged) or merged
+    publish_diagnostics(entry)
+    return true
+  end
+  entry.proxy_client_id = nil
+  return false
+end
+
 local function ensure_proxy_client(src_buf, backend_client_id)
   local entry = entries[src_buf]
-  if not entry or not enabled then
+  if not entry or not enabled or not vim.api.nvim_buf_is_valid(src_buf) or not vim.api.nvim_buf_is_valid(entry.vbuf) then
     return
   end
-  if not vim.api.nvim_buf_is_valid(src_buf) or not vim.api.nvim_buf_is_valid(entry.vbuf) then
-    return
-  end
-
   local backend = backend_client_id and vim.lsp.get_client_by_id(backend_client_id) or nil
-  if backend and backend.name == "pyo_lsp" then
+  if (backend and backend.name == "pyo_lsp") or refresh_proxy(entry, true) then
     return
   end
-
-  if entry.proxy_client_id then
-    local existing = vim.lsp.get_client_by_id(entry.proxy_client_id)
-    if existing and not existing:is_stopped() then
-      existing.server_capabilities = vim.tbl_deep_extend(
-        "force",
-        existing.server_capabilities or {},
-        build_merged_caps(entry.vbuf)
-      )
-      publish_diagnostics(entry)
-      return
-    end
-    entry.proxy_client_id = nil
-  end
-
-  local root_dir = (backend and backend.root_dir)
-    or vim.fn.fnamemodify(entry.filepath, ":p:h")
-
-  local cid = vim.lsp.start({
+  entry.proxy_client_id = vim.lsp.start({
     name = "pyo_lsp",
     cmd = make_proxy_cmd(entry),
-    root_dir = root_dir,
+    root_dir = (backend and backend.root_dir) or vim.fn.fnamemodify(entry.filepath, ":p:h"),
     capabilities = backend and backend.capabilities or nil,
-  }, {
-    bufnr = src_buf,
-    reuse_client = function()
-      return false
-    end,
-  })
-  entry.proxy_client_id = cid
+  }, { bufnr = src_buf, reuse_client = function() return false end })
 end
 
 local function ensure_global_autocmds()
@@ -683,33 +576,28 @@ local function ensure_global_autocmds()
     return
   end
   global_augroup_ready = true
-
   local aug = vim.api.nvim_create_augroup("PyoLspBridge", { clear = true })
+  local function schedule_detach(bufnr, cid)
+    vim.schedule(function()
+      if vim.api.nvim_buf_is_valid(bufnr) then
+        pcall(vim.lsp.buf_detach_client, bufnr, cid)
+      end
+    end)
+  end
 
   vim.api.nvim_create_autocmd("LspAttach", {
     group = aug,
     callback = function(args)
-      local bufnr = args.buf
-      local cid = args.data and args.data.client_id
+      local bufnr, cid = args.buf, args.data and args.data.client_id
       local client = cid and vim.lsp.get_client_by_id(cid) or nil
       if vbuf_to_src[bufnr] then
         if is_python_lsp_client(client) then
           ensure_proxy_client(vbuf_to_src[bufnr], cid)
         elseif client and client.name ~= "pyo_lsp" then
-          vim.schedule(function()
-            if vim.api.nvim_buf_is_valid(bufnr) then
-              pcall(vim.lsp.buf_detach_client, bufnr, cid)
-            end
-          end)
+          schedule_detach(bufnr, cid)
         end
-      elseif entries[bufnr] and cid then
-        if is_python_lsp_client(client) then
-          vim.schedule(function()
-            if vim.api.nvim_buf_is_valid(bufnr) then
-              pcall(vim.lsp.buf_detach_client, bufnr, cid)
-            end
-          end)
-        end
+      elseif entries[bufnr] and cid and is_python_lsp_client(client) then
+        schedule_detach(bufnr, cid)
       end
     end,
   })
@@ -719,16 +607,7 @@ local function ensure_global_autocmds()
     callback = function(args)
       local src_buf = vbuf_to_src[args.buf]
       if src_buf and entries[src_buf] then
-        vim.schedule(function()
-          local entry = entries[src_buf]
-          if entry and entry.proxy_client_id and vim.api.nvim_buf_is_valid(entry.vbuf) then
-            local proxy = vim.lsp.get_client_by_id(entry.proxy_client_id)
-            if proxy and not proxy:is_stopped() then
-              proxy.server_capabilities = build_merged_caps(entry.vbuf)
-              publish_diagnostics(entry)
-            end
-          end
-        end)
+        vim.schedule(function() refresh_proxy(entries[src_buf], false) end)
       end
     end,
   })
@@ -748,26 +627,20 @@ end
 ---@param opts? table { lsp?: { enabled?: boolean, clients?: string[], ignore_clients?: string[] } }
 function M.setup(opts)
   opts = opts or {}
-  explicit_clients = {}
-  ignored_clients = {}
+  explicit_clients, ignored_clients = {}, {}
+  local function fill_set(src, dst)
+    for _, name in ipairs(type(src) == "table" and src or {}) do
+      if type(name) == "string" and name ~= "" then
+        dst[name] = true
+      end
+    end
+  end
   if type(opts.lsp) == "table" then
     if opts.lsp.enabled ~= nil then
       enabled = (opts.lsp.enabled == true)
     end
-    if type(opts.lsp.clients) == "table" then
-      for _, name in ipairs(opts.lsp.clients) do
-        if type(name) == "string" and name ~= "" then
-          explicit_clients[name] = true
-        end
-      end
-    end
-    if type(opts.lsp.ignore_clients) == "table" then
-      for _, name in ipairs(opts.lsp.ignore_clients) do
-        if type(name) == "string" and name ~= "" then
-          ignored_clients[name] = true
-        end
-      end
-    end
+    fill_set(opts.lsp.clients, explicit_clients)
+    fill_set(opts.lsp.ignore_clients, ignored_clients)
   end
   if not enabled then
     M.cleanup_all()
@@ -789,16 +662,24 @@ function M.get_virtual_buf(src_buf)
   return nil
 end
 
+local function write_vbuf(src_buf, vbuf, entry, initial_lines)
+  local py_lines, code_mask = M.plaintext_to_python(initial_lines or vim.api.nvim_buf_get_lines(src_buf, 0, -1, false))
+  local tick = vim.api.nvim_buf_get_changedtick(src_buf)
+  if entry then
+    entry.code_mask, entry.last_tick = code_mask, tick
+  end
+  vim.api.nvim_buf_set_lines(vbuf, 0, -1, false, py_lines)
+  vim.bo[vbuf].modified = false
+  return code_mask, tick
+end
+
 --- Attach a hidden virtual .py LSP bridge buffer to a plaintext .ipynb buffer.
 --- Must be called before setting vim.bo[src_buf].filetype = "python".
 ---@param src_buf integer
 ---@param filepath string
 ---@param initial_lines? string[]
 function M.attach(src_buf, filepath, initial_lines)
-  if not enabled then
-    return
-  end
-  if not src_buf or not vim.api.nvim_buf_is_valid(src_buf) then
+  if not enabled or not src_buf or not vim.api.nvim_buf_is_valid(src_buf) then
     return
   end
   if type(filepath) ~= "string" or filepath == "" or filepath:match("^[%w+.-]+://") then
@@ -817,21 +698,11 @@ function M.attach(src_buf, filepath, initial_lines)
 
   local virt_path = virtual_path_for(filepath, src_buf)
   local vbuf = vim.api.nvim_create_buf(false, true)
-  vim.bo[vbuf].buftype = ""
-  vim.bo[vbuf].buflisted = false
-  vim.bo[vbuf].swapfile = false
-  vim.bo[vbuf].bufhidden = "hide"
-  vim.bo[vbuf].undofile = false
-  local name_ok = pcall(vim.api.nvim_buf_set_name, vbuf, virt_path)
-  if not name_ok then
+  vim.bo[vbuf].buftype, vim.bo[vbuf].buflisted, vim.bo[vbuf].swapfile = "", false, false
+  vim.bo[vbuf].bufhidden, vim.bo[vbuf].undofile = "hide", false
+  if not pcall(vim.api.nvim_buf_set_name, vbuf, virt_path) then
     local abs = vim.fn.fnamemodify(filepath, ":p")
-    virt_path = string.format(
-      "%s/.pyo_lsp_%s_%d_%d.py",
-      vim.fn.fnamemodify(abs, ":h"),
-      vim.fn.fnamemodify(abs, ":t:r"),
-      src_buf,
-      vbuf
-    )
+    virt_path = string.format("%s/.pyo_lsp_%s_%d_%d.py", vim.fn.fnamemodify(abs, ":h"), vim.fn.fnamemodify(abs, ":t:r"), src_buf, vbuf)
     pcall(vim.api.nvim_buf_set_name, vbuf, virt_path)
   end
 
@@ -857,12 +728,8 @@ function M.attach(src_buf, filepath, initial_lines)
     end,
   })
 
-  local src_lines = initial_lines or vim.api.nvim_buf_get_lines(src_buf, 0, -1, false)
-  local py_lines, code_mask = M.plaintext_to_python(src_lines)
-  vim.api.nvim_buf_set_lines(vbuf, 0, -1, false, py_lines)
-  vim.bo[vbuf].modified = false
-
-  local entry = {
+  local code_mask, last_tick = write_vbuf(src_buf, vbuf, nil, initial_lines)
+  entries[src_buf] = {
     src_buf = src_buf,
     vbuf = vbuf,
     filepath = vim.fn.fnamemodify(filepath, ":p"),
@@ -870,14 +737,12 @@ function M.attach(src_buf, filepath, initial_lines)
     src_uri = vim.uri_from_bufnr(src_buf),
     virt_uri = vim.uri_from_bufnr(vbuf),
     code_mask = code_mask,
-    last_tick = vim.api.nvim_buf_get_changedtick(src_buf),
+    last_tick = last_tick,
     proxy_client_id = nil,
     proxy_dispatchers = nil,
     last_completion_client_id = nil,
     sync_timer = nil,
   }
-
-  entries[src_buf] = entry
   vbuf_to_src[vbuf] = src_buf
 
   -- Trigger user's Python LSP configs (e.g. pyright, pylsp, ruff) onto vbuf
@@ -889,24 +754,13 @@ end
 ---@param force? boolean
 function M.sync(src_buf, force)
   local entry = entries[src_buf]
-  if not entry then
+  if not entry or not vim.api.nvim_buf_is_valid(src_buf) or not vim.api.nvim_buf_is_valid(entry.vbuf) then
     return
   end
-  if not vim.api.nvim_buf_is_valid(src_buf) or not vim.api.nvim_buf_is_valid(entry.vbuf) then
+  if not force and vim.api.nvim_buf_get_changedtick(src_buf) == entry.last_tick then
     return
   end
-
-  local tick = vim.api.nvim_buf_get_changedtick(src_buf)
-  if not force and tick == entry.last_tick then
-    return
-  end
-
-  local src_lines = vim.api.nvim_buf_get_lines(src_buf, 0, -1, false)
-  local py_lines, code_mask = M.plaintext_to_python(src_lines)
-  entry.code_mask = code_mask
-  entry.last_tick = tick
-  vim.api.nvim_buf_set_lines(entry.vbuf, 0, -1, false, py_lines)
-  vim.bo[entry.vbuf].modified = false
+  write_vbuf(src_buf, entry.vbuf, entry)
 end
 
 --- Debounced sync for live typing diagnostics.
@@ -916,17 +770,8 @@ function M.schedule_sync(src_buf)
   if not entry then
     return
   end
-  stop_sync_timer(entry)
-  local uv = vim.uv or vim.loop
-  local timer = uv and uv.new_timer()
-  if not timer then
-    return
-  end
-  entry.sync_timer = timer
-  timer:start(80, 0, vim.schedule_wrap(function()
-    if entry.sync_timer == timer then
-      stop_sync_timer(entry)
-    end
+  entry.sync_timer = util.arm_timer(entry.sync_timer, 80, vim.schedule_wrap(function()
+    stop_sync_timer(entry)
     if entries[src_buf] == entry then
       M.sync(src_buf, false)
     end

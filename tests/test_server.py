@@ -645,6 +645,96 @@ class ServerUnitTests(unittest.TestCase):
         finally:
             sess.close()
 
+    def test_ast_type_alias_augassign_except_and_locking_regressions(self) -> None:
+        import threading
+
+        # 1. AST: visit_TypeAlias (3.12+), visit_AugAssign with global, visit_ExceptHandler unbinding
+        if sys.version_info >= (3, 12):
+            ta = srv.analyze_cell_ast("type Alias[T] = list[T]\n")
+            self.assertIn("Alias", ta.defs)
+            self.assertNotIn("T", ta.uses)
+
+        ga = srv.analyze_cell_ast("def fn():\n    global g\n    g += 1\n")
+        self.assertIn("g", ga.uses)
+        self.assertIn("g", ga.mutates)
+
+        ex = srv.analyze_cell_ast("try:\n    pass\nexcept Exception as err_var:\n    _ = err_var\n_ = err_var\n")
+        self.assertNotIn("err_var", ex.defs)
+        self.assertIn("err_var", ex.uses)
+
+        # 2. Fake session helpers for close() waking idle_events & non-deadlocking install_packages()
+        class FakeChan:
+            def send(self, _msg: dict[str, object]) -> None:
+                pass
+
+        class FakeClient:
+            def __init__(self) -> None:
+                self.shell_channel = FakeChan()
+
+            def execute(self, *_a: object, **_kw: object) -> str:
+                return "e1"
+
+            def get_iopub_msg(self, timeout: float = 0.25) -> dict[str, object]:
+                raise srv.Empty
+
+            def stop_channels(self) -> None:
+                pass
+
+        class FakeKM:
+            def is_alive(self) -> bool:
+                return True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            nb_path = os.path.join(tmp, "lock_test.ipynb")
+            with open(nb_path, "w", encoding="utf-8") as f:
+                f.write('{"cells":[],"metadata":{},"nbformat":4,"nbformat_minor":5}\n')
+
+            sess = srv.NotebookKernelSession(nb_path, "k_close", FakeKM(), FakeClient(), repo_root=tmp)  # type: ignore[arg-type]
+            wait_ev = threading.Event()
+            with sess.lock:
+                sess.idle_events["req-wait"] = wait_ev
+            sess.close()
+            self.assertTrue(wait_ev.is_set(), "close() must wake waiting idle_events")
+
+            # 3. install_packages must not deadlock when an active session holds batch_lock
+            server = srv.PyoServer()
+            sess2 = srv.NotebookKernelSession(nb_path, "k_lock", FakeKM(), FakeClient(), repo_root=os.path.realpath(tmp))  # type: ignore[arg-type]
+            with server.session_lock:
+                server.sessions[srv._canon_nb(nb_path)] = sess2
+            server._ensure_session_venv = lambda _rr, _nb: sys.executable  # type: ignore[method-assign]
+            server._pip_install_with_fallback = lambda *_a, **_kw: None  # type: ignore[method-assign]
+
+            result: list[tuple[bool, str]] = []
+            sess2.batch_lock.acquire()
+            try:
+                t = threading.Thread(target=lambda: result.append(server.install_packages(nb_path, ["demo"], [])))
+                t.start()
+                t.join(timeout=3.0)
+                self.assertFalse(t.is_alive(), "install_packages deadlocked against held batch_lock")
+                self.assertEqual(len(result), 1)
+                self.assertTrue(result[0][0], result[0])
+                self.assertTrue(sess2._needs_cache_invalidation.is_set())
+            finally:
+                sess2.batch_lock.release()
+                sess2.close()
+                server.shutdown_all()
+
+            # 4. _cmd_execute rejects empty notebook cleanly
+            emitted: list[dict[str, object]] = []
+            orig_emit = srv.emit
+            srv.emit = lambda ev: emitted.append(ev)
+            try:
+                s_cmd = srv.PyoServer()
+                try:
+                    srv._cmd_execute(s_cmd, 99, {})
+                finally:
+                    s_cmd.shutdown_all()
+            finally:
+                srv.emit = orig_emit
+            self.assertEqual(len(emitted), 1)
+            self.assertEqual(emitted[0].get("event"), "server_error")
+            self.assertEqual(emitted[0].get("id"), 99)
+
 
 if __name__ == "__main__":
     unittest.main()

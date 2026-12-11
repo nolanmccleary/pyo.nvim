@@ -4,6 +4,7 @@
 local driver = require("pyo.driver")
 
 local M = {}
+local NS_FONT_PICKER = vim.api.nvim_create_namespace("pyo_font_picker")
 
 local default_cfg = {
   name = "Computer Modern",
@@ -105,13 +106,20 @@ function M.select_by_name(query, on_done)
   end)
 end
 
+local function apply_selection(entry, on_selected)
+  if entry then
+    M.apply_entry(entry)
+    if on_selected then
+      on_selected(active)
+    end
+  end
+end
+
 local function format_display(entry)
-  local is_act = (entry.name == active.name)
-  local mark = is_act and "* " or "  "
+  local mark = (entry.name == active.name) and "* " or "  "
   local src = entry.source == "bundled" and "[bundled]" or "[system]"
   local has_math = type(entry.mathtext_fontset) == "string" and entry.mathtext_fontset ~= ""
-  local scope = has_math and "(headings + math)" or "(headings)"
-  return string.format("%s%-28s %-10s %s", mark, tostring(entry.name or ""), src, scope)
+  return string.format("%s%-28s %-10s %s", mark, tostring(entry.name or ""), src, has_math and "(headings + math)" or "(headings)")
 end
 
 local function open_telescope_picker(fonts, on_selected)
@@ -125,7 +133,6 @@ local function open_telescope_picker(fonts, on_selected)
     return false
   end
 
-  local conf = conf_mod.values
   local previewer = previewers.new_buffer_previewer({
     title = "Font Details",
     define_preview = function(self, entry)
@@ -136,22 +143,17 @@ local function open_telescope_picker(fonts, on_selected)
       if not e then
         return
       end
-      local status = (e.name == active.name) and "Active" or "Available"
       local math_fs_str = type(e.mathtext_fontset) == "string" and e.mathtext_fontset ~= "" and e.mathtext_fontset or nil
-      local math_fs = math_fs_str
-        and string.format("%s (updates headings + LaTeX math)", math_fs_str)
-        or string.format("keeps '%s' for math; updates headings", default_cfg.mathtext_fontset or "cm")
-      local reg_str = type(e.regular) == "string" and e.regular ~= "" and e.regular or "(fallback)"
-      local bold_str = type(e.bold) == "string" and e.bold ~= "" and e.bold or "(fallback)"
-      local lines = {
+      vim.api.nvim_buf_set_lines(self.state.bufnr, 0, -1, false, {
         "Family:   " .. tostring(e.name or ""),
-        "Status:   " .. status,
+        "Status:   " .. ((e.name == active.name) and "Active" or "Available"),
         "Source:   " .. (type(e.source) == "string" and e.source or "system"),
-        "Math:     " .. math_fs,
-        "Regular:  " .. reg_str,
-        "Bold:     " .. bold_str,
-      }
-      vim.api.nvim_buf_set_lines(self.state.bufnr, 0, -1, false, lines)
+        "Math:     " .. (math_fs_str
+          and string.format("%s (updates headings + LaTeX math)", math_fs_str)
+          or string.format("keeps '%s' for math; updates headings", default_cfg.mathtext_fontset or "cm")),
+        "Regular:  " .. (type(e.regular) == "string" and e.regular ~= "" and e.regular or "(fallback)"),
+        "Bold:     " .. (type(e.bold) == "string" and e.bold ~= "" and e.bold or "(fallback)"),
+      })
     end,
   })
 
@@ -160,31 +162,20 @@ local function open_telescope_picker(fonts, on_selected)
     initial_mode = "insert",
     sorting_strategy = "ascending",
     scroll_strategy = "cycle",
-    layout_config = {
-      prompt_position = "top",
-    },
+    layout_config = { prompt_position = "top" },
     finder = finders.new_table({
       results = fonts,
       entry_maker = function(entry)
-        return {
-          value = entry,
-          display = format_display(entry),
-          ordinal = string.format("%s %s", entry.name or "", entry.source or ""),
-        }
+        return { value = entry, display = format_display(entry), ordinal = string.format("%s %s", entry.name or "", entry.source or "") }
       end,
     }),
-    sorter = conf.generic_sorter({}),
+    sorter = conf_mod.values.generic_sorter({}),
     previewer = previewer,
     attach_mappings = function(prompt_bufnr, map)
       actions.select_default:replace(function()
         local selection = action_state.get_selected_entry()
         actions.close(prompt_bufnr)
-        if selection and selection.value then
-          M.apply_entry(selection.value)
-          if on_selected then
-            on_selected(active)
-          end
-        end
+        apply_selection(selection and selection.value, on_selected)
       end)
       for _, mode in ipairs({ "i", "n" }) do
         map(mode, "<Down>", actions.move_selection_next)
@@ -198,64 +189,50 @@ local function open_telescope_picker(fonts, on_selected)
   return true
 end
 
-local function open_builtin_fuzzy_picker(fonts, on_selected)
-  local ui_w = math.max(20, vim.o.columns)
-  local ui_h = math.max(1, vim.o.lines)
-  local max_w = math.max(16, ui_w - 4)
+local function picker_layout()
+  local ui_w, ui_h = math.max(20, vim.o.columns), math.max(1, vim.o.lines)
+  local max_w, max_h = math.max(16, ui_w - 4), math.max(1, ui_h - 6)
   local win_w = math.min(max_w, math.max(math.min(46, max_w), math.floor(ui_w * 0.6)))
-  local max_h = math.max(1, ui_h - 6)
   local list_h = math.min(max_h, math.max(math.min(6, max_h), math.floor(ui_h * 0.45)))
-  local total_h = math.min(ui_h, list_h + 5)
-  local start_row = math.max(0, math.floor((ui_h - total_h) / 2))
+  local start_row = math.max(0, math.floor((ui_h - math.min(ui_h, list_h + 5)) / 2))
   local start_col = math.max(0, math.floor((ui_w - win_w) / 2))
+  return win_w, list_h, start_row, start_col
+end
 
+local function open_picker_windows()
+  local win_w, list_h, start_row, start_col = picker_layout()
   local pbuf = vim.api.nvim_create_buf(false, true)
   local lbuf = vim.api.nvim_create_buf(false, true)
   for _, b in ipairs({ pbuf, lbuf }) do
-    vim.bo[b].buftype = "nofile"
-    vim.bo[b].bufhidden = "wipe"
-    vim.bo[b].swapfile = false
+    vim.bo[b].buftype, vim.bo[b].bufhidden, vim.bo[b].swapfile = "nofile", "wipe", false
   end
-  vim.b[pbuf].completion = false
-  vim.b[pbuf].cmp_enabled = false
+  vim.b[pbuf].completion, vim.b[pbuf].cmp_enabled = false, false
 
   local pwin = vim.api.nvim_open_win(pbuf, true, {
-    relative = "editor",
-    width = win_w,
-    height = 1,
-    row = start_row,
-    col = start_col,
-    style = "minimal",
-    border = "rounded",
-    title = " Pyo Fonts (type to filter) ",
-    title_pos = "center",
+    relative = "editor", width = win_w, height = 1, row = start_row, col = start_col,
+    style = "minimal", border = "rounded", title = " Pyo Fonts (type to filter) ", title_pos = "center",
   })
   local lwin = vim.api.nvim_open_win(lbuf, false, {
-    relative = "editor",
-    width = win_w,
-    height = list_h,
-    row = start_row + 3,
-    col = start_col,
-    style = "minimal",
-    border = "rounded",
+    relative = "editor", width = win_w, height = list_h, row = start_row + 3, col = start_col,
+    style = "minimal", border = "rounded",
   })
+  return pbuf, lbuf, pwin, lwin
+end
 
-  local ns = vim.api.nvim_create_namespace("pyo_font_picker")
-  local filtered = vim.list_extend({}, fonts)
-  local sel_idx = 1
-  local closed = false
+local function open_builtin_fuzzy_picker(fonts, on_selected)
+  local pbuf, lbuf, pwin, lwin = open_picker_windows()
+  local filtered, sel_idx, closed = vim.list_extend({}, fonts), 1, false
 
   local function close_picker()
     if closed then
       return
     end
     closed = true
-    pcall(vim.cmd, "stopinsert")
-    if vim.api.nvim_win_is_valid(lwin) then
-      pcall(vim.api.nvim_win_close, lwin, true)
-    end
-    if vim.api.nvim_win_is_valid(pwin) then
-      pcall(vim.api.nvim_win_close, pwin, true)
+    pcall(vim.cmd.stopinsert)
+    for _, w in ipairs({ lwin, pwin }) do
+      if vim.api.nvim_win_is_valid(w) then
+        pcall(vim.api.nvim_win_close, w, true)
+      end
     end
   end
 
@@ -268,28 +245,21 @@ local function open_builtin_fuzzy_picker(fonts, on_selected)
     end
     local names = {}
     for i, entry in ipairs(filtered) do
-      local prefix = (i == sel_idx) and "> " or "  "
-      names[i] = prefix .. format_display(entry)
-    end
-    if #names == 0 then
-      names = { "  (no matching fonts)" }
+      names[i] = ((i == sel_idx) and "> " or "  ") .. format_display(entry)
     end
     vim.bo[lbuf].modifiable = true
-    vim.api.nvim_buf_set_lines(lbuf, 0, -1, false, names)
+    vim.api.nvim_buf_set_lines(lbuf, 0, -1, false, #names > 0 and names or { "  (no matching fonts)" })
     vim.bo[lbuf].modifiable = false
-    vim.api.nvim_buf_clear_namespace(lbuf, ns, 0, -1)
+    vim.api.nvim_buf_clear_namespace(lbuf, NS_FONT_PICKER, 0, -1)
     if #filtered > 0 then
-      vim.api.nvim_buf_set_extmark(lbuf, ns, sel_idx - 1, 0, {
-        line_hl_group = "CursorLine",
-      })
+      vim.api.nvim_buf_set_extmark(lbuf, NS_FONT_PICKER, sel_idx - 1, 0, { line_hl_group = "CursorLine" })
       if vim.api.nvim_win_is_valid(lwin) then
         vim.api.nvim_win_set_cursor(lwin, { sel_idx, 0 })
       end
     end
   end
 
-  local by_name = {}
-  local all_names = {}
+  local by_name, all_names = {}, {}
   for _, e in ipairs(fonts) do
     if type(e.name) == "string" and e.name ~= "" and not by_name[e.name] then
       table.insert(all_names, e.name)
@@ -305,9 +275,8 @@ local function open_builtin_fuzzy_picker(fonts, on_selected)
     if q == "" then
       filtered = vim.list_extend({}, fonts)
     else
-      local matched = vim.fn.matchfuzzy(all_names, q)
       filtered = {}
-      for _, name in ipairs(matched) do
+      for _, name in ipairs(vim.fn.matchfuzzy(all_names, q)) do
         if by_name[name] then
           table.insert(filtered, by_name[name])
         end
@@ -318,45 +287,39 @@ local function open_builtin_fuzzy_picker(fonts, on_selected)
   end
 
   local function move_sel(delta)
-    if #filtered == 0 then
-      return
+    if #filtered > 0 then
+      sel_idx = ((sel_idx - 1 + delta) % #filtered) + 1
+      render_list()
     end
-    sel_idx = ((sel_idx - 1 + delta) % #filtered) + 1
-    render_list()
   end
 
   local function accept_sel()
     local chosen = filtered[sel_idx]
     close_picker()
-    if chosen then
-      M.apply_entry(chosen)
-      if on_selected then
-        on_selected(active)
-      end
+    apply_selection(chosen, on_selected)
+  end
+
+  vim.api.nvim_create_autocmd({ "TextChangedI", "TextChanged" }, { buffer = pbuf, callback = update_filter })
+  vim.api.nvim_create_autocmd({ "BufLeave", "WinClosed" }, { buffer = pbuf, callback = close_picker })
+
+  local kopts = { buffer = pbuf, silent = true, nowait = true }
+  local binds = {
+    ["<C-n>"] = function() move_sel(1) end,
+    ["<Down>"] = function() move_sel(1) end,
+    ["<C-p>"] = function() move_sel(-1) end,
+    ["<Up>"] = function() move_sel(-1) end,
+    ["<CR>"] = accept_sel,
+    ["<Esc>"] = close_picker,
+    ["<C-c>"] = close_picker,
+  }
+  for _, mode in ipairs({ "i", "n" }) do
+    for lhs, fn in pairs(binds) do
+      vim.keymap.set(mode, lhs, fn, kopts)
     end
   end
 
-  vim.api.nvim_create_autocmd({ "TextChangedI", "TextChanged" }, {
-    buffer = pbuf,
-    callback = update_filter,
-  })
-  vim.api.nvim_create_autocmd({ "BufLeave", "WinClosed" }, {
-    buffer = pbuf,
-    callback = close_picker,
-  })
-
-  for _, mode in ipairs({ "i", "n" }) do
-    vim.keymap.set(mode, "<C-n>", function() move_sel(1) end, { buffer = pbuf, silent = true, nowait = true })
-    vim.keymap.set(mode, "<Down>", function() move_sel(1) end, { buffer = pbuf, silent = true, nowait = true })
-    vim.keymap.set(mode, "<C-p>", function() move_sel(-1) end, { buffer = pbuf, silent = true, nowait = true })
-    vim.keymap.set(mode, "<Up>", function() move_sel(-1) end, { buffer = pbuf, silent = true, nowait = true })
-    vim.keymap.set(mode, "<CR>", accept_sel, { buffer = pbuf, silent = true, nowait = true })
-    vim.keymap.set(mode, "<Esc>", close_picker, { buffer = pbuf, silent = true, nowait = true })
-    vim.keymap.set(mode, "<C-c>", close_picker, { buffer = pbuf, silent = true, nowait = true })
-  end
-
   render_list()
-  vim.cmd("startinsert")
+  vim.cmd.startinsert()
 end
 
 --- Open interactive Telescope font picker (falling back to built-in floating fuzzy picker).

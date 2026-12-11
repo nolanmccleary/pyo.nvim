@@ -162,6 +162,7 @@ Defaults passed to `require("pyo").setup(opts)`: >lua
     requirements_file = "pyoreqs.txt", -- repo-root auto-install (or false)
     cache = false,                -- persist per-repo venvs across sessions
     cache_dir = nil,              -- custom cache dir (stdpath("cache")/pyo)
+    dirty_on_execute = false,     -- mark .ipynb buffer modified on cell execution
     cell_width = nil,             -- legacy alias for max_width
     max_width = nil,              -- nil = fit full window width
     max_image_rows = 22,          -- max terminal rows per figure

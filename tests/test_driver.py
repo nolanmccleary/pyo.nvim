@@ -388,6 +388,68 @@ class DriverUnitTests(unittest.TestCase):
         for item in ext_res["results"]:
             self.assertTrue(item["ok"], item)
 
+        # Phase 5 regressions: label/tag stripping, deeply nested \boxed, and \xrightarrow[sub] without {sup}
+        stripped = drv._normalize_tex(r"\label{eq:foo} x + \tag{1}")
+        self.assertNotIn("eq:foo", stripped)
+        self.assertNotIn("\\label", stripped)
+        self.assertNotIn("\\tag", stripped)
+        self.assertIn("x", stripped)
+
+        boxed4 = r"\boxed{\boxed{\boxed{\boxed{x}}}}"
+        deep_boxed = "x"
+        for _ in range(22):
+            deep_boxed = rf"\boxed{{{deep_boxed}}}"
+        reg_blocks = [
+            {
+                "key": "reg-label-tag",
+                "kind": "math",
+                "tex": r"\label{eq:foo} a = b \tag{1}",
+                "max_cols": 80,
+                "scale": 1.0,
+                "base_factor": 1.46,
+                "mathtext_fontset": "cm",
+                "fg": "#e6e6e6",
+            },
+            {
+                "key": "reg-boxed4",
+                "kind": "math",
+                "tex": boxed4,
+                "max_cols": 80,
+                "scale": 1.0,
+                "base_factor": 1.46,
+                "mathtext_fontset": "cm",
+                "fg": "#e6e6e6",
+            },
+            {
+                "key": "reg-deep-boxed-22",
+                "kind": "math",
+                "tex": deep_boxed,
+                "max_cols": 80,
+                "scale": 1.0,
+                "base_factor": 1.46,
+                "mathtext_fontset": "cm",
+                "fg": "#e6e6e6",
+            },
+            {
+                "key": "reg-xrightarrow-sub-only",
+                "kind": "math",
+                "tex": r"A \xrightarrow[sub] B",
+                "max_cols": 80,
+                "scale": 1.0,
+                "base_factor": 1.46,
+                "mathtext_fontset": "cm",
+                "fg": "#e6e6e6",
+            },
+        ]
+        reg_res = drv._handle_render_blocks({"id": 24, "cell_w": 10.0, "cell_h": 20.0, "blocks": reg_blocks})
+        by_key = {item["key"]: item for item in reg_res["results"]}
+        for k in ("reg-label-tag", "reg-boxed4", "reg-xrightarrow-sub-only"):
+            self.assertTrue(by_key[k]["ok"], by_key[k])
+            png = base64.b64decode(by_key[k]["png_b64"])
+            self.assertTrue(png.startswith(b"\x89PNG"))
+        # 22-deep \boxed stops at MAX_DEPTH cleanly without raising RecursionError
+        self.assertIn("ok", by_key["reg-deep-boxed-22"])
+
 
 if __name__ == "__main__":
     unittest.main()

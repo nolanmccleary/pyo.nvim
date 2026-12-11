@@ -1,6 +1,9 @@
 -- Session-bound Python Jupyter kernel server lifecycle and sequential cell queue.
 
+local util = require("pyo.util")
+
 local M = {}
+local uv = vim.uv
 
 M.job_id = nil
 M.running = false
@@ -24,8 +27,9 @@ function M.set_event_handler(fn)
   event_handler = fn
 end
 
-local function first_executable(candidates)
-  for _, cand in ipairs(candidates) do
+function M._first_executable(first, ...)
+  local list = (type(first) == "table") and first or { first, ... }
+  for _, cand in ipairs(list) do
     if cand and cand ~= "" and vim.fn.executable(cand) == 1 then
       return cand
     end
@@ -35,55 +39,83 @@ end
 
 function M.resolve_python(opts)
   opts = opts or {}
-  if opts.python_path and opts.python_path ~= "" and vim.fn.executable(opts.python_path) == 1 then
-    return opts.python_path
+  local direct = M._first_executable(opts.python_path)
+  if direct then
+    return direct
   end
 
-  local data_venv = vim.fn.stdpath("data") .. "/pyo-venv"
-  local candidates = {
-    data_venv .. "/bin/python",
-    data_venv .. "/Scripts/python.exe",
-  }
-
-  local venv_env = vim.env.VIRTUAL_ENV
-  if venv_env and venv_env ~= "" then
-    table.insert(candidates, venv_env .. "/bin/python")
-    table.insert(candidates, venv_env .. "/Scripts/python.exe")
+  local candidates = {}
+  local function add_env(dir, include_root)
+    if dir and dir ~= "" then
+      table.insert(candidates, dir .. "/bin/python")
+      if include_root then
+        table.insert(candidates, dir .. "/python.exe")
+      end
+      table.insert(candidates, dir .. "/Scripts/python.exe")
+    end
   end
 
-  local conda_env = vim.env.CONDA_PREFIX
-  if conda_env and conda_env ~= "" then
-    table.insert(candidates, conda_env .. "/bin/python")
-    table.insert(candidates, conda_env .. "/python.exe")
-    table.insert(candidates, conda_env .. "/Scripts/python.exe")
-  end
+  add_env(vim.fn.stdpath("data") .. "/pyo-venv", false)
+  add_env(vim.env.VIRTUAL_ENV, false)
+  add_env(vim.env.CONDA_PREFIX, true)
 
-  local found = first_executable(candidates)
+  local found = M._first_executable(candidates)
   if found then
     return found
   end
-
   local p3 = vim.fn.exepath("python3")
   if p3 and p3 ~= "" then
     return p3
   end
   local p = vim.fn.exepath("python")
-  if p and p ~= "" then
-    return p
-  end
-  return ""
+  return (p and p ~= "") and p or ""
 end
 
-local function send_json(tbl)
-  if not M.running or not M.job_id then
+function M._send_json(jid, tbl)
+  if not jid then
     return false
   end
   local ok, line = pcall(vim.json.encode, tbl)
   if not ok then
     return false
   end
-  local sent_ok, sent = pcall(vim.fn.chansend, M.job_id, line .. "\n")
-  return sent_ok and (sent or 0) > 0
+  local sent_ok = pcall(vim.api.nvim_chan_send, jid, line .. "\n")
+  return sent_ok
+end
+
+local function send_json(tbl)
+  return M.running and M._send_json(M.job_id, tbl)
+end
+
+function M._make_line_reader(get_jid, is_active, on_line)
+  local buf = ""
+  local function on_data(jid, data, _)
+    local cur_jid = get_jid()
+    if not data or (cur_jid ~= nil and jid ~= cur_jid) then
+      return
+    end
+    for i, chunk in ipairs(data) do
+      if i == 1 then
+        buf = buf .. chunk
+      else
+        local completed = buf
+        buf = chunk
+        if completed ~= "" then
+          vim.schedule(function()
+            if is_active(jid) then
+              on_line(completed)
+            end
+          end)
+        end
+      end
+    end
+  end
+  local function take_buf()
+    local rem = buf
+    buf = ""
+    return rem
+  end
+  return on_data, take_buf
 end
 
 local function pump_batch(norm_path)
@@ -168,34 +200,13 @@ function M.cache_dir(opts)
 end
 
 function M.find_repo_root(path)
-  local uv = vim.uv or vim.loop
-  local raw = (path and path ~= "") and path or vim.fn.getcwd()
-  local abs = vim.fn.fnamemodify(raw, ":p")
-  if #abs > 1 then
-    abs = abs:gsub("/+$", "")
-  end
-  local st = (uv and uv.fs_stat) and uv.fs_stat(abs) or nil
+  local abs = vim.fn.fnamemodify((path and path ~= "") and path or vim.fn.getcwd(), ":p")
+  abs = (#abs > 1) and abs:gsub("/+$", "") or abs
+  local st = uv.fs_stat(abs)
   local start_dir = (st and st.type == "directory") and abs or vim.fn.fnamemodify(abs, ":h")
-  if #start_dir > 1 then
-    start_dir = start_dir:gsub("/+$", "")
-  end
-  local cur = start_dir
-  for _ = 1, 64 do
-    local git_path = (cur == "/") and "/.git" or (cur .. "/.git")
-    local has_git = (uv and uv.fs_stat and uv.fs_stat(git_path) ~= nil)
-      or vim.fn.isdirectory(git_path) == 1
-      or vim.fn.filereadable(git_path) == 1
-    if has_git then
-      local real = (uv and uv.fs_realpath and uv.fs_realpath(cur)) or cur
-      return vim.fs.normalize(real)
-    end
-    local parent = vim.fn.fnamemodify(cur, ":h")
-    if parent == cur then
-      break
-    end
-    cur = parent
-  end
-  local real = (uv and uv.fs_realpath and uv.fs_realpath(start_dir)) or start_dir
+  start_dir = (#start_dir > 1) and start_dir:gsub("/+$", "") or start_dir
+  local root = vim.fs.root(start_dir, ".git") or start_dir
+  local real = uv.fs_realpath(root) or root
   return vim.fs.normalize(real)
 end
 
@@ -226,60 +237,28 @@ function M.start(opts)
   end
 
   M.python_path = py
-  local job_stdout = ""
-  local job_stderr = ""
-  local spawned_job = nil
+  local is_active = function(jid)
+    return M.running and M.job_id == jid
+  end
+  local on_stdout = M._make_line_reader(function() return M.job_id end, is_active, handle_line)
+  local on_stderr, take_err = M._make_line_reader(function() return M.job_id end, is_active, function(line)
+    local msg = vim.trim(line)
+    if msg ~= "" then
+      vim.notify("pyo server stderr: " .. msg, vim.log.levels.WARN)
+    end
+  end)
   local job_opts = {
     detach = true,
     stdout_buffered = false,
     stderr_buffered = false,
-    on_stdout = function(jid, data, _)
-      if not data or (M.job_id ~= nil and jid ~= M.job_id) then
-        return
-      end
-      for i, chunk in ipairs(data) do
-        if i == 1 then
-          job_stdout = job_stdout .. chunk
-        else
-          local completed = job_stdout
-          job_stdout = chunk
-          if completed ~= "" then
-            vim.schedule(function()
-              if M.running and M.job_id == jid then
-                handle_line(completed)
-              end
-            end)
-          end
-        end
-      end
-    end,
-    on_stderr = function(jid, data, _)
-      if not data or (spawned_job and M.job_id ~= jid) then
-        return
-      end
-      for i, chunk in ipairs(data) do
-        if i == 1 then
-          job_stderr = job_stderr .. chunk
-        else
-          local completed = vim.trim(job_stderr)
-          job_stderr = chunk
-          if completed ~= "" then
-            vim.schedule(function()
-              if M.running and M.job_id == jid then
-                vim.notify("pyo server stderr: " .. completed, vim.log.levels.WARN)
-              end
-            end)
-          end
-        end
-      end
-    end,
+    on_stdout = on_stdout,
+    on_stderr = on_stderr,
     on_exit = function(jid, code, _)
       vim.schedule(function()
         if M.job_id ~= jid then
           return
         end
-        local trailing_err = vim.trim(job_stderr)
-        job_stderr = ""
+        local trailing_err = vim.trim(take_err())
         if M.running and trailing_err ~= "" then
           vim.notify("pyo server stderr: " .. trailing_err, vim.log.levels.WARN)
         end
@@ -310,7 +289,7 @@ function M.start(opts)
     job_env.PYO_REQUIREMENTS_FILE = opts.requirements_file
   end
   job_opts.env = job_env
-  spawned_job = vim.fn.jobstart({ py, server_py }, job_opts)
+  local spawned_job = vim.fn.jobstart({ py, server_py }, job_opts)
 
   if spawned_job <= 0 then
     vim.notify("pyo: failed to start Jupyter server", vim.log.levels.ERROR)
@@ -336,7 +315,6 @@ function M.clear_cache(target_path, opts)
   if not (opts and opts.cache == true) then
     return false, "pyo: cache is disabled (set cache = true to use :Jclear)"
   end
-  local uv = vim.uv or vim.loop
   local canon_root = M.find_repo_root(target_path)
   local cdir = M.cache_dir(opts)
   local map_path = cdir .. "/venv_cache.json"
@@ -367,8 +345,8 @@ function M.clear_cache(target_path, opts)
     M.stop({ silent = true })
   end
 
-  local real_venvs = (uv and uv.fs_realpath and uv.fs_realpath(venvs_dir)) or venvs_dir
-  local real_entry = (uv and uv.fs_realpath and uv.fs_realpath(entry.venv_dir)) or entry.venv_dir
+  local real_venvs = uv.fs_realpath(venvs_dir) or venvs_dir
+  local real_entry = uv.fs_realpath(entry.venv_dir) or entry.venv_dir
   if real_entry:sub(1, #real_venvs + 1) == (real_venvs .. "/") then
     vim.fn.delete(entry.venv_dir, "rf")
   end
@@ -377,12 +355,9 @@ function M.clear_cache(target_path, opts)
   local payload = (next(cache_map) == nil) and vim.empty_dict() or cache_map
   local ok_enc, encoded = pcall(vim.json.encode, payload)
   if ok_enc then
-    local tmp_path = map_path .. ".tmp." .. tostring(vim.fn.getpid())
-    local wf = io.open(tmp_path, "wb")
-    if wf then
-      wf:write(encoded .. "\n")
-      wf:close()
-      os.rename(tmp_path, map_path)
+    local ok_w, werr = util.atomic_write(map_path, encoded .. "\n")
+    if not ok_w then
+      return false, "pyo: failed updating cache map: " .. tostring(werr)
     end
   end
 
@@ -506,28 +481,21 @@ function M.restart(filepath, opts)
   return true, nil
 end
 
-function M.send_comm_update(filepath, comm_id, state)
-  if not M.running then
-    return false
-  end
-  return send_json({
-    cmd = "comm_update",
+local function send_comm(filepath, cmd, comm_id, extra_key, extra_val)
+  return M.running and send_json({
+    cmd = cmd,
     notebook = vim.fs.normalize(filepath),
     comm_id = comm_id,
-    state = state,
+    [extra_key] = extra_val,
   })
 end
 
+function M.send_comm_update(filepath, comm_id, state)
+  return send_comm(filepath, "comm_update", comm_id, "state", state)
+end
+
 function M.send_comm_custom(filepath, comm_id, content)
-  if not M.running then
-    return false
-  end
-  return send_json({
-    cmd = "comm_custom",
-    notebook = vim.fs.normalize(filepath),
-    comm_id = comm_id,
-    content = content,
-  })
+  return send_comm(filepath, "comm_custom", comm_id, "content", content)
 end
 
 return M

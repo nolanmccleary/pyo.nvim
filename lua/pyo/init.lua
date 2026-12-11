@@ -9,6 +9,7 @@ local graphics = require("pyo.graphics")
 local lsp_bridge = require("pyo.lsp")
 local render = require("pyo.render")
 local server = require("pyo.server")
+local util = require("pyo.util")
 
 local M = {}
 
@@ -19,6 +20,7 @@ local defaults = {
   requirements_file = "pyoreqs.txt", -- repo-root file auto-installed in session venv (false/nil to disable)
   cache = false,                     -- persist per-repo session venvs across Neovim sessions
   cache_dir = nil,                   -- optional custom cache dir (defaults to stdpath("cache")/pyo)
+  dirty_on_execute = false,          -- mark .ipynb buffer modified when cell execution updates outputs/counts
   cell_width = nil,
   max_width = nil,
   max_image_rows = 22,
@@ -70,7 +72,7 @@ function M.setup(opts)
 
   render.setup_highlights()
   server.set_event_handler(buffer.on_server_event)
-  commands.register(cfg)
+  commands.register()
 
   local aug = vim.api.nvim_create_augroup("PyoCore", { clear = true })
 
@@ -89,53 +91,22 @@ function M.setup(opts)
     end,
   })
 
-  vim.api.nvim_create_autocmd({ "BufReadCmd", "BufNewFile" }, {
-    group = aug,
-    pattern = "*.ipynb",
-    callback = function(args)
-      if type(args.match) == "string" and args.match:match("^[%w+.-]+://") then
-        return
-      end
-      local filepath = vim.fn.fnamemodify(args.match, ":p")
-      buffer.on_buf_read(args.buf, filepath)
-    end,
-  })
+  local function file_au(events, pattern, fn)
+    vim.api.nvim_create_autocmd(events, {
+      group = aug,
+      pattern = pattern,
+      callback = function(args)
+        if not (type(args.match) == "string" and args.match:match("^[%w+.-]+://")) then
+          fn(args.buf, vim.fn.fnamemodify(args.match, ":p"))
+        end
+      end,
+    })
+  end
 
-  vim.api.nvim_create_autocmd("BufWriteCmd", {
-    group = aug,
-    pattern = "*.ipynb",
-    callback = function(args)
-      if type(args.match) == "string" and args.match:match("^[%w+.-]+://") then
-        return
-      end
-      local filepath = vim.fn.fnamemodify(args.match, ":p")
-      buffer.on_buf_write(args.buf, filepath)
-    end,
-  })
-
-  vim.api.nvim_create_autocmd({ "BufReadPost", "BufNewFile" }, {
-    group = aug,
-    pattern = { "*.md", "*.markdown" },
-    callback = function(args)
-      if type(args.match) == "string" and args.match:match("^[%w+.-]+://") then
-        return
-      end
-      local filepath = vim.fn.fnamemodify(args.match, ":p")
-      buffer.attach_markdown(args.buf, filepath)
-    end,
-  })
-
-  vim.api.nvim_create_autocmd("BufFilePost", {
-    group = aug,
-    pattern = "*",
-    callback = function(args)
-      if type(args.match) == "string" and args.match:match("^[%w+.-]+://") then
-        return
-      end
-      local filepath = vim.fn.fnamemodify(args.match, ":p")
-      buffer.on_buf_rename(args.buf, filepath)
-    end,
-  })
+  file_au({ "BufReadCmd", "BufNewFile" }, "*.ipynb", buffer.on_buf_read)
+  file_au("BufWriteCmd", "*.ipynb", buffer.on_buf_write)
+  file_au({ "BufReadPost", "BufNewFile" }, { "*.md", "*.markdown" }, buffer.attach_markdown)
+  file_au("BufFilePost", "*", buffer.on_buf_rename)
 
   vim.api.nvim_create_autocmd({ "BufDelete", "BufWipeout" }, {
     group = aug,
@@ -148,24 +119,12 @@ function M.setup(opts)
   vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
     group = aug,
     callback = function()
-      if resize_timer then
-        resize_timer:stop()
-        resize_timer:close()
-        resize_timer = nil
-      end
-      local uv = vim.uv or vim.loop
-      local timer = uv and uv.new_timer()
-      if timer then
-        resize_timer = timer
-        timer:start(50, 0, vim.schedule_wrap(function()
-          if resize_timer == timer then
-            resize_timer:stop()
-            resize_timer:close()
-            resize_timer = nil
-            buffer.reflow_visible()
-          end
-        end))
-      end
+      resize_timer = util.arm_timer(resize_timer, 50, vim.schedule_wrap(function()
+        resize_timer = util.stop_timer(resize_timer)
+        if vim.v.exiting == vim.NIL then
+          buffer.reflow_visible()
+        end
+      end))
     end,
   })
 
@@ -190,34 +149,17 @@ function M.stop()
   return commands.stop({ silent = false })
 end
 
-function M.interrupt()
-  return commands.interrupt()
-end
-
-function M.restart()
-  return commands.restart()
-end
-
-function M.run_cells(arg, opts)
-  return commands.run_range(arg, opts)
-end
-
-function M.run_all()
-  return commands.run_all()
-end
+M.interrupt = commands.interrupt
+M.restart = commands.restart
+M.run_cells = commands.run_range
+M.run_all = commands.run_all
 
 function M.toggle_view(bufnr)
-  bufnr = bufnr or vim.api.nvim_get_current_buf()
-  return buffer.toggle_view(bufnr)
+  return buffer.toggle_view(bufnr or vim.api.nvim_get_current_buf())
 end
 
-function M.set_latex_scale(args_str)
-  return commands.set_latex_scale(args_str)
-end
-
-function M.select_font(arg)
-  return commands.select_font(arg)
-end
+M.set_latex_scale = commands.set_latex_scale
+M.select_font = commands.select_font
 
 function M.install(opts)
   return require("pyo.install").install(vim.tbl_extend("force", M.config or {}, opts or {}))
