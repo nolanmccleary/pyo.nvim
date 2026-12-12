@@ -133,7 +133,8 @@ local function check_graphics_and_integrations(health)
       health.warn("tmux allow-passthrough is '" .. pt .. "' — add `set -gq allow-passthrough on` to ~/.tmux.conf or allow `tmux set -p allow-passthrough on`")
     end
   end
-  if pcall(vim.treesitter.language.add, "python") then
+  local ok_ts, ts_added = pcall(vim.treesitter.language.add, "python")
+  if ok_ts and ts_added then
     health.ok("Treesitter python parser available")
   else
     health.warn("Treesitter python parser not installed")

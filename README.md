@@ -25,7 +25,7 @@ Here is an example:
   - `:Jr <N>` analyzes preceding cells via Python AST and auto-executes unexecuted/edited prerequisites (`:Jr! <N>` and reverse ranges like `:Jr 3-1` skip prerequisite resolution).
 - **VS Code-Style Live-Synced Preview (`:Jview` / `<Plug>(PyoToggleView)`)**:
   - Opens a window-scoped, read-only `nofile` preview buffer (`pyo://preview/...`) that updates in real time as you type in a side-by-side raw split and reflows automatically on `WinResized` / `VimResized`.
-  - Real-time Kitty graphics driver (`python/pyo_driver.py`) renders transparent, theme-matched scaled `H1`–`H3` headings (bundled **Computer Modern** by default), numbered display LaTeX (`[1]`, `[2]`, … including matrices and aligned environments), and local `.png`/`.jpg`/`.webp`/`.gif` images.
+  - **Real-time Kitty graphics driver** (`python/pyo_driver.py`) renders transparent, theme-matched scaled `H1`–`H3` headings (bundled **Computer Modern** by default), numbered display LaTeX (`[1]`, `[2]`, … including matrices and aligned environments), and local/cell-output `.png`/`.jpg`/`.webp`/`.gif` images (`input()`/`getpass()` prompts work interactively inside Neovim).
   - Degrades cleanly to styled Unicode headings, tables, code boxes, and math text in non-Kitty terminals or headless sessions.
 - **Hot Links & `<C-o>` Navigation**:
   - `<CR>`, `gx`, `gf`, and `<LeftMouse>` follow relative `.ipynb` / `.md` links (plus `#anchor` fragments and `<a id="...">` HTML anchors) straight into their rendered preview, open external URLs via `vim.ui.open`, and restore graphics cleanly when navigating back with `<C-o>` / `<C-i>`.
@@ -44,7 +44,7 @@ Here is an example:
 | **Typography & Math** | `Pillow`, `matplotlib` | `>= 10.1`, `>= 3.7` | Optional (Recommended) | Scaled headings, bundled Computer Modern / STIX / DejaVu fonts, LaTeX math (with `numpy`), non-PNG images; degrades to styled text |
 | **Terminal Graphics** | **Kitty** (`>= 0.28`), **Ghostty**, or **WezTerm** | Kitty Graphics + Unicode Placeholders (`U+10EEEE`) | Optional (Recommended) | Inline figures, headings, and LaTeX math; other terminals show styled text stubs |
 | **Multiplexer** | `tmux` | `>= 3.3a` (`allow-passthrough on`) | Optional | Inline graphics inside `tmux` |
-| **Fast Venvs** | `uv` | any recent | Optional | Fast `:Jinstall` and ephemeral `requirements.txt` installs; falls back to `python -m venv` + `pip` (requires `python3-venv` on Debian/Ubuntu) |
+| **Fast Venvs** | `uv` | any recent | Optional | Fast `:Jinstall` and ephemeral `pyoreqs.txt` installs; falls back to `python -m venv` + `pip` (requires `python3-venv` on Debian/Ubuntu) |
 | **Font Picker UI** | `nvim-telescope/telescope.nvim` + `plenary.nvim` | any recent | Optional | Telescope `:Jf` picker with preview; falls back to built-in floating fuzzy picker |
 | **Syntax Highlighting** | `nvim-treesitter` (`python` parser, etc.) | any recent | Optional | Code-box syntax highlighting in rendered previews |
 | **Linux Fonts** | `fontconfig` (`fc-list`) | any | Optional (Linux/BSD) | Fast system font discovery for `:Jf` (falls back to directory scan) |
@@ -118,10 +118,11 @@ Run `:Jinstall!` to delete and recreate the virtualenv cleanly. If you already m
 | `:Jr [-auto] <A>-<B>` | Run code cells `A..B` (supports reverse order like `:Jr 3-1`; errors if out of range) |
 | `:Ja [-auto]` | Run all code cells (`-auto` installs missing modules on the fly and retries) |
 | `:Jview` | Toggle current window between editable source and dedicated live-synced preview buffer |
-| `:Jsl <size>` | Set session-wide LaTeX render scale (default bounds `0.5`–`3.0`) |
+| `:Jsl [size]` | Show or set session-wide LaTeX render scale (default bounds `0.5`–`3.0`) |
 | `:Jsl <index> <size>` | Override LaTeX scale for numbered LaTeX block `<index>` in the current file |
+| `:Jsi [size]` | Show or set session-wide inline `$...$` LaTeX render scale (default bounds `0.5`–`3.0`) |
 | `:Jf [name\|reset]` | Open Telescope / fuzzy font picker, select by family name, or `reset` to default |
-| `:Jinstall[!]` | Bootstrap or recreate `pyo.nvim`'s own plugin runtime in `stdpath("data")/pyo-venv` |
+| `:Jinstall[!] [--sync]` | Bootstrap or recreate `pyo.nvim`'s own plugin runtime in `stdpath("data")/pyo-venv` (`--sync` blocks until finished) |
 | `:Jinstall <pkg> [...]` | Install pip packages into the active hermetic ephemeral session venv |
 | `:Jinstall -<file.txt>` | Run `pip install -r <file.txt>` into the active hermetic ephemeral session venv (also accepts `-r <file.txt>`) |
 
@@ -156,6 +157,7 @@ require("pyo").setup({
   max_width = nil,              -- nil = fill full window width
   max_image_rows = 22,          -- max terminal rows per rendered image
   graphics = "auto",            -- "auto" | "kitty" | "off"
+  force_direct = false,         -- force chunked direct base64 (t=d) graphics even off SSH
   tmux_auto_passthrough = true, -- automatically run `tmux set -p allow-passthrough on`
   lsp = {
     enabled = true,             -- virtual .py LSP bridge for .ipynb buffers
@@ -164,9 +166,11 @@ require("pyo").setup({
   },
   latex = {
     default_scale = 1.0,
+    inline_default_scale = 1.0, -- session multiplier for inline $...$ LaTeX (:Jsi)
     min_scale = 0.5,
     max_scale = 3.0,
     base_factor = 1.46,
+    inline_base_factor = 1.32,  -- baseline inline $...$ scale relative to cell height
     mathtext_fontset = "cm",    -- "cm" | "stix" | "stixsans" | "dejavusans" | "dejavuserif"
   },
   driver = {
@@ -244,5 +248,8 @@ vim.lsp.enable("pyright")
 
 ## Known Limitations
 
+- **Python-first by design**: Notebook execution targets `ipykernel`, with Python AST dependency resolution, hermetic Python session venvs, and a virtual `.py` LSP bridge. Non-Python Jupyter kernelspecs (e.g. Julia, R) are out of scope.
+- **Terminal-native outputs only**: Cell execution renders text streams, ANSI errors, `ipywidgets` controls, `text/html` tables & markup, `image/png`, `image/jpeg`, `image/webp`, and `image/gif` outputs. Interactive JavaScript/WebGL widgets (Plotly, Bokeh, Altair) require a webview and fall back to `text/html` or `text/plain`.
+- **Remote execution model**: Running Neovim directly over SSH works end-to-end with chunked Kitty graphics (`t=d`), whereas attaching local Neovim to a remote or external Jupyter server URL is not yet supported.
 - **macOS & Linux** are officially supported; Windows support is experimental (POSIX process groups, `fcntl` cache-map file locking / `0o700` directory permissions, and `/dev/tty` Kitty graphics passthrough are skipped on Windows, while notebook editing, kernel execution, and styled text preview still function).
 - **Same preview in multiple splits**: Viewing the *exact same* preview buffer simultaneously in two windows of different widths renders at the narrowest visible window width to avoid reflow oscillation.

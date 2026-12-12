@@ -1267,7 +1267,9 @@ def _prepare_math_ctx(
 
     if is_inline:
         max_cols = max(4, min(256, int(block.get("max_cols", 60))))
-        fontsize = max(10.0 * scale, sch * 0.88) * 72.0 / dpi
+        user_scale = max(0.1, min(10.0, float(block.get("scale") or 1.0)))
+        inline_base = max(0.3, min(4.0, float(block.get("base_factor") or 1.32)))
+        fontsize = max(6.0 * scale, sch * inline_base * user_scale) * 72.0 / dpi
     else:
         max_cols = max(8, min(512, int(block.get("max_cols", 80))))
         user_scale = max(0.1, min(10.0, float(block.get("scale") or 1.0)))
@@ -1592,7 +1594,7 @@ def _render_inline_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -
     content = _fit_image(
         content,
         max(int(round(scw)), int(round(max_cols * scw)) - max(2, int(round(2 * scale)))),
-        max(4, int(round(sch * 0.94))),
+        max(4, int(round(sch * 0.96))),
     )
     cols = min(max_cols, max(1, int(math.ceil((content.width + 2.0 * scale) / scw))))
     canvas = _center_on_canvas(content, max(1, int(round(cols * scw))), max(1, int(round(sch))))
@@ -1600,17 +1602,23 @@ def _render_inline_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -
 
 
 def _render_image(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[str, t.Any]:
-    """Convert local non-PNG image (JPEG/WebP/GIF/BMP/TIFF) to PNG sized within max_cols x max_rows."""
-    key, path = str(block.get("key") or ""), str(block.get("path") or "")
+    """Convert local file or base64 non-PNG image (JPEG/WebP/GIF/BMP/TIFF) to PNG."""
+    key = str(block.get("key") or "")
+    path = str(block.get("path") or "")
+    data_b64 = block.get("data_b64")
     if not _HAS_PIL:
         return _err_block(key, "Pillow not available")
-    if not path or not os.path.isfile(path):
-        return _err_block(key, f"image not found: {path}")
 
     max_cols = max(8, min(512, int(block.get("max_cols") or 80)))
     max_rows = max(2, min(127, int(block.get("max_rows") or 22)))
     try:
-        with Image.open(path) as im:
+        if isinstance(data_b64, str) and data_b64 != "":
+            src: t.Any = io.BytesIO(base64.b64decode(data_b64, validate=False))
+        elif path and os.path.isfile(path):
+            src = path
+        else:
+            return _err_block(key, f"image not found: {path}")
+        with Image.open(src) as im:
             try:
                 im_t = ImageOps.exif_transpose(im)
             except (AttributeError, OSError, TypeError, ValueError):
@@ -1711,10 +1719,12 @@ def _handle_warmup(req: dict[str, t.Any]) -> dict[str, t.Any]:
                     return
                 with matplotlib.rc_context({"mathtext.fontset": "cm"}):
                     _render_mathtext_atom("x", 288.0, 12.0, (230, 230, 230))
+        except (ImportError, OSError, RuntimeError, ValueError):
+            pass
+        finally:
+            if not _SHUTTING_DOWN.is_set():
                 with _WARMUP_LOCK:
                     _WARMUP_DONE = True
-        except Exception:
-            pass
 
     with _WARMUP_LOCK:
         if not _WARMUP_DONE and not _SHUTTING_DOWN.is_set() and (_WARMUP_THREAD is None or not _WARMUP_THREAD.is_alive()):
@@ -1722,6 +1732,49 @@ def _handle_warmup(req: dict[str, t.Any]) -> dict[str, t.Any]:
             _WARMUP_THREAD = wt
             wt.start()
     return {"id": req.get("id"), "event": "warmup_ok"}
+
+
+def _cmd_shutdown(req: dict[str, t.Any]) -> bool:
+    emit({"id": req.get("id"), "event": "shutdown_ok"})
+    _SHUTTING_DOWN.set()
+    return True
+
+
+def _cmd_ping(req: dict[str, t.Any]) -> bool:
+    emit({"id": req.get("id"), "event": "pong", "pil": _HAS_PIL, "matplotlib": _has_matplotlib()})
+    return False
+
+
+def _cmd_clear_cache(req: dict[str, t.Any]) -> bool:
+    for cache_dict in (_CACHE, _FONT_CACHE, _NOTDEF_CACHE, _GLYPH_CACHE):
+        cache_dict.clear()
+    emit({"id": req.get("id"), "event": "cache_cleared"})
+    return False
+
+
+def _cmd_list_fonts(req: dict[str, t.Any]) -> bool:
+    emit({"id": req.get("id"), "event": "fonts_list", "fonts": _list_fonts()})
+    return False
+
+
+def _cmd_warmup(req: dict[str, t.Any]) -> bool:
+    emit(_handle_warmup(req))
+    return False
+
+
+def _cmd_render_blocks(req: dict[str, t.Any]) -> bool:
+    emit(_handle_render_blocks(req))
+    return False
+
+
+_COMMANDS: dict[str, t.Callable[[dict[str, t.Any]], bool]] = {
+    "shutdown": _cmd_shutdown,
+    "ping": _cmd_ping,
+    "clear_cache": _cmd_clear_cache,
+    "list_fonts": _cmd_list_fonts,
+    "warmup": _cmd_warmup,
+    "render_blocks": _cmd_render_blocks,
+}
 
 
 def main() -> int:
@@ -1735,24 +1788,11 @@ def main() -> int:
         "invalid json",
     ):
         cmd, rid = req.get("cmd"), req.get("id")
-        if cmd == "shutdown":
-            emit({"id": rid, "event": "shutdown_ok"})
-            _SHUTTING_DOWN.set()
-            break
-        elif cmd == "ping":
-            emit({"id": rid, "event": "pong", "pil": _HAS_PIL, "matplotlib": _has_matplotlib()})
-        elif cmd == "clear_cache":
-            for cache_dict in (_CACHE, _FONT_CACHE, _NOTDEF_CACHE, _GLYPH_CACHE):
-                cache_dict.clear()
-            emit({"id": rid, "event": "cache_cleared"})
-        elif cmd == "list_fonts":
-            emit({"id": rid, "event": "fonts_list", "fonts": _list_fonts()})
-        elif cmd == "warmup":
-            emit(_handle_warmup(req))
-        elif cmd == "render_blocks":
-            emit(_handle_render_blocks(req))
-        else:
+        handler = _COMMANDS.get(cmd) if isinstance(cmd, str) else None
+        if handler is None:
             emit({"id": rid, "event": "driver_error", "error": f"unknown cmd: {cmd}"})
+        elif handler(req):
+            break
 
     _SHUTTING_DOWN.set()
     with _WARMUP_LOCK:

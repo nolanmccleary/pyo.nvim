@@ -50,7 +50,7 @@ end
 ---@return table[]|nil, string|nil, string|nil
 function M.build_plan(opts)
   opts = opts or {}
-  local req_file = opts.requirements_file or (server.plugin_root() .. "/python/requirements.txt")
+  local req_file = opts.plugin_requirements_file or (server.plugin_root() .. "/python/requirements.txt")
   if vim.fn.filereadable(req_file) ~= 1 then
     return nil, nil, "pyo: missing requirements file at " .. req_file
   end

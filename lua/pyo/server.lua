@@ -205,7 +205,9 @@ function M.find_repo_root(path)
   local st = uv.fs_stat(abs)
   local start_dir = (st and st.type == "directory") and abs or vim.fn.fnamemodify(abs, ":h")
   start_dir = (#start_dir > 1) and start_dir:gsub("/+$", "") or start_dir
-  local root = vim.fs.root(start_dir, ".git") or start_dir
+  local root = vim.fs.root(start_dir, ".git")
+    or vim.fs.root(start_dir, { "requirements.txt", "pyproject.toml" })
+    or start_dir
   local real = uv.fs_realpath(root) or root
   return vim.fs.normalize(real)
 end
@@ -438,7 +440,6 @@ function M.execute_batch(_bufnr, filepath, targets, all_cells, opts)
     resolve_deps = opts.resolve_deps ~= false,
     stop_on_error = opts.stop_on_error ~= false,
     auto_install = opts.auto_install == true,
-    kernelspec = opts.kernelspec,
   })
   if not pump_batch(norm) then
     return false, "pyo: failed to send batch to Jupyter server"
@@ -462,18 +463,16 @@ function M.interrupt(filepath)
   return true, nil
 end
 
-function M.restart(filepath, opts)
+function M.restart(filepath)
   if not M.running then
     return false, "pyo: Jupyter server not started — run :Jstart first"
   end
-  opts = opts or {}
   local norm = vim.fs.normalize(filepath)
   batch_queues[norm] = {}
   batch_active[norm] = nil
   local ok = send_json({
     cmd = "restart",
     notebook = norm,
-    kernelspec = opts.kernelspec,
   })
   if not ok then
     return false, "pyo: failed to send restart command"
@@ -496,6 +495,18 @@ end
 
 function M.send_comm_custom(filepath, comm_id, content)
   return send_comm(filepath, "comm_custom", comm_id, "content", content)
+end
+
+function M.send_input_reply(filepath, input_id, value)
+  if not M.running or type(filepath) ~= "string" or filepath == "" then
+    return false
+  end
+  return send_json({
+    cmd = "input_reply",
+    notebook = vim.fs.normalize(filepath),
+    input_id = tostring(input_id or ""),
+    value = tostring(value or ""),
+  })
 end
 
 return M

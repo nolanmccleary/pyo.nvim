@@ -22,6 +22,7 @@ local preview_to_source = {} -- preview_buf -> src_buf
 local last_editing_buf = nil
 local prewarm_timer = nil
 local latex_default_scale = 1.0
+local latex_inline_scale = 1.0
 local latex_min_scale = 0.5
 local latex_max_scale = 3.0
 
@@ -55,6 +56,8 @@ function M.setup(opts)
   latex_max_scale = max_s
   local def_s = util.finite_num(tonumber(l.default_scale)) or 1.0
   latex_default_scale = math.max(min_s, math.min(max_s, def_s))
+  local def_is = util.finite_num(tonumber(l.inline_default_scale)) or 1.0
+  latex_inline_scale = math.max(min_s, math.min(max_s, def_is))
 
   for src_buf, st in pairs(states) do
     if vim.api.nvim_buf_is_valid(src_buf) then
@@ -486,9 +489,9 @@ local function render_preview(src_buf, state, target_win, opts)
   local pending_blocks
   state.graphics_cleared = false
   if state.kind == "markdown" then
-    pending_blocks = render.render_markdown_buffer(pbuf, state, M.opts, pwin, latex_default_scale)
+    pending_blocks = render.render_markdown_buffer(pbuf, state, M.opts, pwin, latex_default_scale, latex_inline_scale)
   else
-    pending_blocks = render.render_buffer(pbuf, state, M.opts, pwin, latex_default_scale)
+    pending_blocks = render.render_buffer(pbuf, state, M.opts, pwin, latex_default_scale, latex_inline_scale)
   end
   vim.bo[pbuf].modified = false
 
@@ -890,12 +893,30 @@ local function attach_sync_autocmds(src_buf, state)
   })
 end
 
+local function canonical_path(path)
+  if type(path) ~= "string" or path == "" then
+    return ""
+  end
+  local abs = vim.fn.fnamemodify(path, ":p")
+  local real = vim.uv.fs_realpath(abs)
+  if real and real ~= "" then
+    return vim.fs.normalize(real)
+  end
+  local dir = vim.fn.fnamemodify(abs, ":h")
+  local tail = vim.fn.fnamemodify(abs, ":t")
+  local real_dir = (dir ~= "") and vim.uv.fs_realpath(dir) or nil
+  if real_dir and real_dir ~= "" then
+    return vim.fs.normalize(real_dir .. "/" .. tail)
+  end
+  return vim.fs.normalize(abs)
+end
+
 local function new_state(kind, bufnr, filepath, extra)
   local st = {
     kind = kind,
     bufnr = bufnr,
     filepath = filepath,
-    norm_path = vim.fs.normalize(filepath),
+    norm_path = canonical_path(filepath),
     link_lines = {},
     link_spans = {},
     anchors = {},
@@ -918,7 +939,7 @@ function M.attach_markdown(bufnr, filepath)
     })
   else
     states[bufnr].filepath = filepath
-    states[bufnr].norm_path = vim.fs.normalize(filepath)
+    states[bufnr].norm_path = canonical_path(filepath)
   end
   last_editing_buf = bufnr
   install_toggle_keymap(bufnr)
@@ -994,7 +1015,7 @@ function M.on_buf_read(bufnr, filepath)
     saved_wrap_by_win = {},
   })
   state.kind, state.bufnr, state.filepath = "ipynb", bufnr, filepath
-  state.norm_path, state.nb, state.preview_ranges, state.pending_clear = vim.fs.normalize(filepath), nb, {}, {}
+  state.norm_path, state.nb, state.preview_ranges, state.pending_clear = canonical_path(filepath), nb, {}, {}
   states[bufnr] = state
   last_editing_buf = bufnr
 
@@ -1038,7 +1059,7 @@ function M.on_buf_rename(bufnr, new_path)
 
   local old_path = state.filepath
   state.filepath = new_path
-  state.norm_path = vim.fs.normalize(new_path)
+  state.norm_path = canonical_path(new_path)
   if ext == "ipynb" then
     if state.kind ~= "ipynb" then
       local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
@@ -1078,24 +1099,6 @@ function M.on_buf_rename(bufnr, new_path)
     pcall(vim.api.nvim_buf_set_name, pbuf, pname)
     attach_rendered_keymaps(pbuf, state.kind)
   end
-end
-
-local function canonical_path(path)
-  if type(path) ~= "string" or path == "" then
-    return ""
-  end
-  local abs = vim.fn.fnamemodify(path, ":p")
-  local real = vim.uv.fs_realpath(abs)
-  if real and real ~= "" then
-    return vim.fs.normalize(real)
-  end
-  local dir = vim.fn.fnamemodify(abs, ":h")
-  local tail = vim.fn.fnamemodify(abs, ":t")
-  local real_dir = (dir ~= "") and vim.uv.fs_realpath(dir) or nil
-  if real_dir and real_dir ~= "" then
-    return vim.fs.normalize(real_dir .. "/" .. tail)
-  end
-  return vim.fs.normalize(abs)
 end
 
 function M.on_buf_write(bufnr, filepath)
@@ -1159,7 +1162,7 @@ function M.on_buf_write(bufnr, filepath)
       return
     end
   else
-    if filepath and filepath ~= "" and state.filepath ~= filepath then
+    if write_norm ~= "" and write_norm ~= state.norm_path then
       M.on_buf_rename(bufnr, filepath)
     end
     M.sync_from_plaintext(bufnr)
@@ -1362,6 +1365,10 @@ function M.get_latex_scale()
   return latex_default_scale
 end
 
+function M.get_inline_latex_scale()
+  return latex_inline_scale
+end
+
 function M.get_latex_bounds()
   return latex_min_scale, latex_max_scale
 end
@@ -1370,13 +1377,28 @@ function M.rerender_visible()
   rerender_visible_previews()
 end
 
+local function clamp_latex_scale(size)
+  local clean = util.finite_num(tonumber(size))
+  return clean and math.max(latex_min_scale, math.min(latex_max_scale, clean)) or nil
+end
+
 --- Set session-wide default LaTeX scale and refresh visible previews.
 function M.set_latex_scale(size)
-  local clean = util.finite_num(tonumber(size))
-  if not clean then
+  local clamped = clamp_latex_scale(size)
+  if not clamped then
     return
   end
-  latex_default_scale = math.max(latex_min_scale, math.min(latex_max_scale, clean))
+  latex_default_scale = clamped
+  rerender_visible_previews()
+end
+
+--- Set session-wide inline ($...$) LaTeX scale and refresh visible previews.
+function M.set_inline_latex_scale(size)
+  local clamped = clamp_latex_scale(size)
+  if not clamped then
+    return
+  end
+  latex_inline_scale = clamped
   rerender_visible_previews()
 end
 
@@ -1407,6 +1429,7 @@ end
 
 --- Clear cached rendered headings/math and re-render visible previews on theme change.
 function M.on_colorscheme()
+  graphics.refresh_highlights()
   render.clear_render_caches()
   driver.clear_cache(false)
   rerender_visible_previews()
@@ -1442,7 +1465,7 @@ function M.on_buf_unload(bufnr)
 end
 
 local function find_buffers_for_notebook(notebook_path)
-  local norm = vim.fs.normalize(notebook_path)
+  local norm = canonical_path(notebook_path)
   local out = {}
   for bufnr, st in pairs(states) do
     if st.kind == "ipynb" and st.norm_path == norm and vim.api.nvim_buf_is_valid(bufnr) then
@@ -1544,11 +1567,56 @@ local function handle_cell_event(ev, kind)
   end
 end
 
+local input_handler = nil
+
+function M._set_input_handler(fn)
+  input_handler = fn
+end
+
 function M.on_server_event(ev)
   local kind = ev.event
   if kind == "server_exited" or kind == "server_stopped" then
     widgets.clear_all()
     reset_running_cells(nil, false)
+    return
+  elseif kind == "input_request" and type(ev.notebook) == "string" and ev.notebook ~= "" then
+    vim.schedule(function()
+      local prompt = tostring(ev.prompt or "")
+      if prompt == "" then
+        prompt = "Input: "
+      end
+      local val, cancelled = "", false
+      if type(input_handler) == "function" then
+        local ok_h, res_h = pcall(input_handler, prompt, ev.password == true, ev)
+        if not ok_h then
+          cancelled = true
+        elseif res_h ~= nil then
+          val = tostring(res_h)
+        end
+      elseif #vim.api.nvim_list_uis() > 0 then
+        if ev.password then
+          local ok_in, res_in = pcall(vim.fn.inputsecret, prompt)
+          if not ok_in then
+            cancelled = true
+          elseif res_in ~= nil then
+            val = tostring(res_in)
+          end
+        else
+          local sentinel = "\0PYO_INPUT_CANCELLED\0"
+          local ok_in, res_in = pcall(vim.fn.input, { prompt = prompt, cancelreturn = sentinel })
+          if not ok_in or res_in == sentinel then
+            cancelled = true
+          elseif res_in ~= nil then
+            val = tostring(res_in)
+          end
+        end
+      end
+      if cancelled then
+        server.interrupt(ev.notebook)
+      else
+        server.send_input_reply(ev.notebook, ev.input_id or "", val)
+      end
+    end)
     return
   elseif kind == "kernel_started" and ev.notebook then
     vim.notify("pyo: kernel ready (" .. tostring(ev.python or "python") .. ")", vim.log.levels.INFO)

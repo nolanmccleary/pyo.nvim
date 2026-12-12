@@ -733,8 +733,8 @@ local function parse_inline_math(st, text, i)
       kind = "inline_math",
       tex = norm_tex,
       max_cols = math.max(8, math.min(64, (inline_ctx.width or 80) - 4)),
-      scale = inline_ctx.latex_default_scale or 1.0,
-      base_factor = inline_ctx.latex_base_factor,
+      scale = inline_ctx.latex_inline_scale or 1.0,
+      base_factor = inline_ctx.latex_inline_base_factor or 1.32,
       mathtext_fontset = inline_ctx.mathtext_fontset,
       fg = inline_ctx.math_fg,
     }
@@ -2191,6 +2191,251 @@ function M.render(raw_lines, ctx)
     else
       i = consume_list_or_para(raw_lines, ref_lines, i, n, width, ctx)
     end
+  end
+end
+
+local HTML_ENTITIES = {
+  amp = "&",
+  lt = "<",
+  gt = ">",
+  quot = '"',
+  apos = "'",
+  nbsp = " ",
+  ndash = "–",
+  mdash = "—",
+}
+
+local function decode_html_entities(s)
+  return (tostring(s or ""):gsub("&(#?x?[A-Za-z0-9]+);", function(ent)
+    local named = HTML_ENTITIES[ent:lower()]
+    if named then
+      return named
+    end
+    local num = ent:match("^#x([0-9a-fA-F]+)$")
+    local cp = num and tonumber(num, 16) or tonumber(ent:match("^#(%d+)$"))
+    if cp and cp >= 32 and cp <= 0x10FFFF and not (cp >= 0xD800 and cp <= 0xDFFF) then
+      return vim.fn.nr2char(cp)
+    end
+    if cp == 9 or cp == 10 or cp == 13 then
+      return " "
+    end
+    return ""
+  end))
+end
+
+local function strip_html_tag_blocks(s, tag)
+  local open_pat = "<" .. tag
+  local close_pat = "</" .. tag .. ">"
+  local out, pos, n = {}, 1, #s
+  local low = s:lower()
+  while pos <= n do
+    local s0 = low:find(open_pat, pos, true)
+    if not s0 then
+      table.insert(out, s:sub(pos))
+      break
+    end
+    local nxt = low:sub(s0 + #open_pat, s0 + #open_pat)
+    if nxt ~= "" and not nxt:match("[%s>/]") then
+      table.insert(out, s:sub(pos, s0 + #open_pat - 1))
+      pos = s0 + #open_pat
+    else
+      table.insert(out, s:sub(pos, s0 - 1))
+      local _, c1 = low:find(close_pat, s0 + #open_pat, true)
+      if not c1 then
+        break
+      end
+      pos = c1 + 1
+    end
+  end
+  return table.concat(out)
+end
+
+local function strip_html_comments(s)
+  local out, pos, n = {}, 1, #s
+  while pos <= n do
+    local s0 = s:find("<!--", pos, true)
+    if not s0 then
+      table.insert(out, s:sub(pos))
+      break
+    end
+    table.insert(out, s:sub(pos, s0 - 1))
+    local _, c1 = s:find("-->", s0 + 4, true)
+    if not c1 then
+      break
+    end
+    pos = c1 + 1
+  end
+  return table.concat(out)
+end
+
+local function find_html_tag_span(src, low, tag, start_pos)
+  local pat = "<" .. tag
+  local pos, n = start_pos, #low
+  while pos <= n do
+    local s0 = low:find(pat, pos, true)
+    if not s0 then
+      return nil
+    end
+    local nxt = low:sub(s0 + #pat, s0 + #pat)
+    if nxt == ">" or nxt:match("%s") then
+      local gt = low:find(">", s0 + #pat, true)
+      if not gt then
+        return nil
+      end
+      return s0, gt
+    end
+    pos = s0 + #pat
+  end
+  return nil
+end
+
+local function find_matching_close_tag(low, tag, content_start)
+  local cpat = "</" .. tag
+  local pos, n = content_start, #low
+  while pos <= n do
+    local c0 = low:find(cpat, pos, true)
+    if not c0 then
+      return nil
+    end
+    local gt = low:find(">", c0 + #cpat, true)
+    if not gt then
+      return nil
+    end
+    if vim.trim(low:sub(c0 + #cpat, gt - 1)) == "" then
+      return c0, gt
+    end
+    pos = c0 + #cpat
+  end
+  return nil
+end
+
+local function extract_html_cells(row_html)
+  local low = row_html:lower()
+  local cells, pos, n = {}, 1, #low
+  while pos <= n do
+    local th_s, th_g = find_html_tag_span(row_html, low, "th", pos)
+    local td_s, td_g = find_html_tag_span(row_html, low, "td", pos)
+    local tag, s_open, g_open
+    if th_s and (not td_s or th_s <= td_s) then
+      tag, s_open, g_open = "th", th_s, th_g
+    elseif td_s then
+      tag, s_open, g_open = "td", td_s, td_g
+    else
+      break
+    end
+    local c0, c1 = find_matching_close_tag(low, tag, g_open + 1)
+    local raw_inner = c0 and row_html:sub(g_open + 1, c0 - 1) or row_html:sub(g_open + 1)
+    local txt = decode_html_entities(html_inner_to_md(raw_inner))
+    txt = vim.trim((txt:gsub("[%z\r\n%s]+", " ")))
+    table.insert(cells, txt)
+    pos = c1 and (c1 + 1) or (n + 1)
+  end
+  return cells
+end
+
+local function parse_html_table(tbl_html)
+  local low = tbl_html:lower()
+  local caption = nil
+  local cap_s, cap_g = find_html_tag_span(tbl_html, low, "caption", 1)
+  if cap_s then
+    local cc0 = find_matching_close_tag(low, "caption", cap_g + 1)
+    if cc0 then
+      caption = vim.trim((decode_html_entities(tbl_html:sub(cap_g + 1, cc0 - 1):gsub("<[^>]*>", " ")):gsub("[%z\r\n%s]+", " ")))
+    end
+  end
+
+  local rows, max_cols, pos, n = {}, 0, 1, #low
+  while pos <= n do
+    local tr_s, tr_g = find_html_tag_span(tbl_html, low, "tr", pos)
+    if not tr_s then
+      break
+    end
+    local c0, c1 = find_matching_close_tag(low, "tr", tr_g + 1)
+    local row_inner = c0 and tbl_html:sub(tr_g + 1, c0 - 1) or tbl_html:sub(tr_g + 1)
+    local cells = extract_html_cells(row_inner)
+    if #cells > 0 then
+      max_cols = math.max(max_cols, #cells)
+      table.insert(rows, cells)
+    end
+    pos = c1 and (c1 + 1) or (n + 1)
+  end
+
+  if #rows == 0 or max_cols == 0 then
+    return caption, nil, nil
+  end
+  for _, r in ipairs(rows) do
+    while #r < max_cols do
+      table.insert(r, "")
+    end
+  end
+  local aligns = {}
+  for c = 1, max_cols do
+    aligns[c] = "left"
+  end
+  return caption, rows, aligns
+end
+
+local function emit_html_fragment(raw_frag, width, ctx)
+  local s = tostring(raw_frag or ""):gsub("[%z\r]", "")
+  s = s:gsub("<[bB][rR]%s*/?>", "\n"):gsub("<[hH][rR]%s*/?>", "\n")
+  s = s:gsub("<[lL][iI][^>]*>", "\n• ")
+  s = s:gsub("</([pPdDlLhHbBtT][iIvrRlLhHbBoOuU1-6]*)%s*>", function(tag)
+    local t = tag:lower()
+    if t == "p" or t == "div" or t == "li" or t:match("^h[1-6]$") or t == "blockquote" or t == "tr" or t == "ul" or t == "ol" then
+      return "\n"
+    end
+    return ""
+  end)
+  s = s:gsub("<[^>]*>", "")
+  s = decode_html_entities(s)
+
+  for _, raw_ln in ipairs(vim.split(s, "\n", { plain = true })) do
+    local trimmed = vim.trim((raw_ln:gsub("[%z\r\n]+", " ")))
+    if trimmed ~= "" then
+      wrap_styled({ text = trimmed, spans = {}, links = {} }, math.max(8, width), "", "", nil, "PyoOutputText", ctx)
+    end
+  end
+end
+
+--- Render an HTML output fragment (tables and basic text/lists) into preview lines/highlights.
+---@param raw_html string
+---@param width integer
+---@param ctx table { lines: string[], hl_ops: table[] }
+function M.render_html(raw_html, width, ctx)
+  local cleaned = tostring(raw_html or ""):gsub("[%z\r]", "")
+  cleaned = strip_html_comments(cleaned)
+  cleaned = strip_html_tag_blocks(cleaned, "style")
+  cleaned = strip_html_tag_blocks(cleaned, "script")
+
+  local low = cleaned:lower()
+  local pos, n = 1, #cleaned
+  while pos <= n do
+    local t0, tg = find_html_tag_span(cleaned, low, "table", pos)
+    if not t0 then
+      emit_html_fragment(cleaned:sub(pos), width, ctx)
+      break
+    end
+    if t0 > pos then
+      emit_html_fragment(cleaned:sub(pos, t0 - 1), width, ctx)
+    end
+    local c0, c1 = find_matching_close_tag(low, "table", tg + 1)
+    if not c0 then
+      emit_html_fragment(cleaned:sub(t0), width, ctx)
+      break
+    end
+    local caption, rows, aligns = parse_html_table(cleaned:sub(tg + 1, c0 - 1))
+    if caption and caption ~= "" then
+      local cap = fit_width(caption, width)
+      local idx = #ctx.lines + 1
+      table.insert(ctx.lines, cap)
+      table.insert(ctx.hl_ops, { line = idx - 1, col = 0, end_col = #cap, hl = "PyoMdBold", priority = 200 })
+    end
+    if rows and aligns then
+      render_table(rows, aligns, width, ctx)
+    else
+      emit_html_fragment(cleaned:sub(t0, c1), width, ctx)
+    end
+    pos = c1 + 1
   end
 end
 

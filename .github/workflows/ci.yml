@@ -5,8 +5,13 @@ on:
     branches: [main, master]
   pull_request:
 
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
 jobs:
   test:
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -29,23 +34,31 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
-
-      - name: Install Python dependencies
-        run: python -m pip install --upgrade pip && pip install -r python/requirements.txt
-
       - uses: rhysd/action-setup-vim@v1
         with:
           neovim: true
           version: ${{ matrix.nvim-version }}
 
-      - name: Validate Vim helptags
-        run: nvim --headless -u NONE -i NONE -c "try | helptags doc | catch | cquit 1 | endtry" -c "qa!"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: python/requirements.txt
 
-      - name: Run Python unit tests
-        run: python -W default -m unittest discover -s tests -v
+      - name: Install Python dependencies
+        run: python -m pip install --upgrade pip && pip install -r python/requirements.txt
 
-      - name: Run headless Neovim test suite
-        run: nvim --headless -u NONE -i NONE --cmd "set rtp+=." -l tests/test_nvim.lua
+      - name: Log toolchain paths and versions
+        run: |
+          nvim --version | head -n 2
+          which python python3 || true
+          python -V && python3 -V
+
+      - name: Run static checks and helptags validation
+        run: python tests/ci/check_static.py
+
+      - name: Run Python unit, fuzz, and contract suite
+        run: python -W default tests/ci/run_py.py
+
+      - name: Run headless Neovim, 0.10-compat, and Lua fuzz suites
+        run: bash tests/ci/run_nvim.sh

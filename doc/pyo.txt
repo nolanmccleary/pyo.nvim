@@ -24,7 +24,7 @@ CONTENTS                                                        *pyo.nvim* *pyo*
   language servers.
 - Session-bound Jupyter kernel execution (`:Jstart`, `:Jr`, `:Ja`,
   `:Jinterrupt`, `:Jrestart`, `:Jstop`) with Python AST cell dependency
-  resolution and ephemeral per-session `requirements.txt` virtualenvs.
+  resolution and ephemeral per-session `pyoreqs.txt` virtualenvs.
 - Unified view-only rendered preview (`:Jview`) for both `.ipynb` and
   `.md`/`.markdown` files, backed by a dedicated live-synced `nofile` buffer
   that updates as you edit side-by-side and reflows on window resize/zoom.
@@ -111,17 +111,21 @@ recreate the virtualenv from scratch.
                         buffer and its dedicated live-synced preview buffer.
 
                                                                         *:Jsl*
-:Jsl {size}             Set session-wide LaTeX render scale (default bounds
-                        0.5..3.0; 1.0 is baseline).
+:Jsl [{size}]           Show or set session-wide LaTeX render scale (default
+                        bounds 0.5..3.0; 1.0 is baseline).
 :Jsl {idx} {size}       Override scale for numbered LaTeX block {idx} only.
+
+                                                                         *:Jsi*
+:Jsi [{size}]           Show or set session-wide inline `$...$` LaTeX scale
+                        (default bounds 0.5..3.0; 1.0 is baseline).
 
                                                                          *:Jf*
 :Jf [query|reset]       Open Telescope (or built-in) font picker, select by
                         name, or reset to the configured default font.
 
                                                                    *:Jinstall*
-:Jinstall[!]            Install or recreate `pyo.nvim`'s plugin runtime in
-                        `stdpath("data")/pyo-venv`.
+:Jinstall[!] [--sync]   Install or recreate `pyo.nvim`'s plugin runtime in
+                        `stdpath("data")/pyo-venv` (`--sync` runs synchronously).
 :Jinstall {pkg}...      Install pip packages into the active hermetic session
                         virtualenv (`:Jstart` or `auto_start = "on_command"`).
 :Jinstall -{file.txt}   Install requirements from `<file.txt>` (`pip -r`) into
@@ -167,6 +171,7 @@ Defaults passed to `require("pyo").setup(opts)`: >lua
     max_width = nil,              -- nil = fit full window width
     max_image_rows = 22,          -- max terminal rows per figure
     graphics = "auto",            -- "auto" | "kitty" | "off"
+    force_direct = false,         -- force chunked direct base64 (t=d) graphics
     tmux_auto_passthrough = true, -- run `tmux set -p allow-passthrough on`
     lsp = {
       enabled = true,             -- virtual .py LSP bridge for .ipynb buffers
@@ -175,9 +180,11 @@ Defaults passed to `require("pyo").setup(opts)`: >lua
     },
     latex = {
       default_scale = 1.0,
+      inline_default_scale = 1.0,
       min_scale = 0.5,
       max_scale = 3.0,
       base_factor = 1.46,
+      inline_base_factor = 1.32,
       mathtext_fontset = "cm",    -- cm | stix | stixsans | dejavusans | dejavuserif
     },
     driver = {
@@ -249,6 +256,15 @@ Run `:checkhealth pyo` to inspect Neovim/Python versions, packages, `uv`,
 transport mode (`t=f` vs `t=d`), tmux passthrough, and Treesitter parsers.
 
 Known limitations:
+- Python-first by design (`ipykernel`, Python AST prerequisite resolution,
+  hermetic Python venvs, and virtual `.py` LSP bridge; non-Python kernels
+  such as Julia/R are out of scope).
+- Terminal-native outputs only (streams, errors, `ipywidgets`, `text/html`
+  tables/markup, and PNG/JPEG/WebP/GIF images; JavaScript/WebGL widgets such as
+  Plotly or Bokeh fall back to `text/html` or `text/plain`).
+- Remote notebooks are supported by running Neovim over SSH (with chunked
+  base64 Kitty graphics); attaching local Neovim to an external/remote
+  Jupyter server URL is not yet supported.
 - Viewing the exact same preview buffer in two differently sized splits uses
   the narrowest visible window width to avoid reflow oscillation.
 - Windows support is experimental (kernel execution and text preview work;

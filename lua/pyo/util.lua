@@ -152,6 +152,16 @@ function M.strwidth(s)
   return n
 end
 
+--- NUL-safe SHA-256 hex digest (Neovim's vim.fn.sha256 rejects NUL-containing strings as Blobs).
+---@param s string
+---@return string
+function M.sha256(s)
+  if s:find("\0", 1, true) then
+    return vim.fn.sha256("pyo_nul_b64:" .. vim.base64.encode(s))
+  end
+  return vim.fn.sha256(s)
+end
+
 --- Emit a scheduled error notification prefixed with context.
 ---@param ctx string
 ---@param err any

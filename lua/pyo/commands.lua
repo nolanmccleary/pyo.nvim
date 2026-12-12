@@ -1,4 +1,4 @@
--- Official user commands (:Jstart, :Jstop, :Jinterrupt, :Jrestart, :Jr, :Ja, :Jview, :Jsl, :Jf, :Jinstall).
+-- Official user commands (:Jstart, :Jstop, :Jinterrupt, :Jrestart, :Jclear, :Jr, :Ja, :Jview, :Jsl, :Jsi, :Jf, :Jinstall).
 
 local buffer = require("pyo.buffer")
 local fonts = require("pyo.fonts")
@@ -6,14 +6,6 @@ local notebook = require("pyo.notebook")
 local server = require("pyo.server")
 
 local M = {}
-
-local function get_kernelspec_name(nb)
-  local ks = nb.metadata and nb.metadata.kernelspec
-  if type(ks) == "table" and type(ks.name) == "string" and ks.name ~= "" then
-    return ks.name
-  end
-  return nil
-end
 
 local function collect_code_cells(nb)
   local map = {}
@@ -92,7 +84,7 @@ function M.restart()
   if not bufnr then
     return false, nerr
   end
-  local ok, err = server.restart(state.filepath, { kernelspec = get_kernelspec_name(state.nb) })
+  local ok, err = server.restart(state.filepath)
   return ok and true or fail(err), err
 end
 
@@ -173,7 +165,6 @@ local function run_batch(arg, want_range, stop_on_error, opts)
     resolve_deps = resolve_deps,
     stop_on_error = stop_on_error,
     auto_install = auto_install,
-    kernelspec = get_kernelspec_name(state.nb),
   })
   return ok and true or fail(err), err
 end
@@ -214,6 +205,16 @@ local function parse_latex_scale(raw)
   return (val and val >= min_s and val <= max_s) and val or nil
 end
 
+local function apply_session_latex_scale(raw_size, setter, invalid_label, set_label, bounds)
+  local size = parse_latex_scale(raw_size)
+  if not size then
+    return fail(string.format("pyo: invalid %s '%s' (must be %s)", invalid_label, raw_size, bounds))
+  end
+  setter(size)
+  vim.notify(string.format("pyo: %s set to %.2f", set_label, size), vim.log.levels.INFO)
+  return true, nil
+end
+
 --- Set session default LaTeX scale (:Jsl <size>) or per-block override (:Jsl <index> <size>).
 ---@param args_str string|nil
 ---@return boolean, string|nil
@@ -226,13 +227,7 @@ function M.set_latex_scale(args_str)
   end
   local parts = vim.split(trimmed, "%s+", { trimempty = true })
   if #parts == 1 then
-    local size = parse_latex_scale(parts[1])
-    if not size then
-      return fail(string.format("pyo: invalid LaTeX size '%s' (must be %s)", parts[1], bounds))
-    end
-    buffer.set_latex_scale(size)
-    vim.notify(string.format("pyo: LaTeX default scale set to %.2f", size), vim.log.levels.INFO)
-    return true, nil
+    return apply_session_latex_scale(parts[1], buffer.set_latex_scale, "LaTeX size", "LaTeX default scale", bounds)
   elseif #parts == 2 then
     if not parts[1]:match("^%d+$") then
       return fail("pyo: invalid LaTeX index '" .. parts[1] .. "' (expected positive integer)")
@@ -253,6 +248,23 @@ function M.set_latex_scale(args_str)
     return true, nil
   end
   return fail(string.format("pyo: usage: :Jsl <size> | :Jsl <index> <size> (size in %s)", bounds))
+end
+
+--- Set session inline ($...$) LaTeX scale (:Jsi [size]).
+---@param args_str string|nil
+---@return boolean, string|nil
+function M.set_inline_latex_scale(args_str)
+  local trimmed = vim.trim(tostring(args_str or ""))
+  local bounds = fmt_bounds()
+  if trimmed == "" then
+    vim.notify(string.format("pyo: inline LaTeX scale = %.2f (range %s)", buffer.get_inline_latex_scale(), bounds), vim.log.levels.INFO)
+    return true, nil
+  end
+  local parts = vim.split(trimmed, "%s+", { trimempty = true })
+  if #parts == 1 then
+    return apply_session_latex_scale(parts[1], buffer.set_inline_latex_scale, "inline LaTeX size", "inline LaTeX scale", bounds)
+  end
+  return fail(string.format("pyo: usage: :Jsi <size> (size in %s)", bounds))
 end
 
 --- Open interactive font picker (:Jf) or select a font directly (:Jf <name|reset>).
@@ -361,6 +373,7 @@ function M.register()
   cmd("Ja", function(o) M.run_all(o.fargs) end, { nargs = "*", desc = "Run all code cells in current .ipynb notebook (:Ja -auto installs missing packages)" })
   cmd("Jview", function() M.toggle_view() end, { desc = "Toggle plaintext/rendered view for current .ipynb or markdown file" })
   cmd("Jsl", function(o) M.set_latex_scale(o.args) end, { nargs = "*", desc = "Set default or per-block LaTeX scale: :Jsl <size> | :Jsl <index> <size>" })
+  cmd("Jsi", function(o) M.set_inline_latex_scale(o.args) end, { nargs = "*", desc = "Set session inline $...$ LaTeX scale: :Jsi [size]" })
   cmd("Jf", function(o) M.select_font(o.args) end, { nargs = "?", desc = "Select renderer font (opens fuzzy picker, or pass font name / 'reset')" })
   cmd("Jinstall", function(o) M.install_args(o.fargs, { bang = o.bang }) end, { bang = true, nargs = "*", desc = "Bootstrap pyo-venv (:Jinstall[!]) or install packages/files into session venv (:Jinstall scipy -pyoreqs.txt)" })
 end

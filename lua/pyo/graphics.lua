@@ -2,6 +2,8 @@
 -- Supports local temp-file transmission (t=f), SSH-portable direct chunked transmission (t=d),
 -- dynamic terminal cell geometry via TIOCGWINSZ, and accurate outer-terminal detection.
 
+local util = require("pyo.util")
+
 local M = {}
 
 local PLACEHOLDER = vim.fn.nr2char(0x10EEEE)
@@ -214,6 +216,9 @@ local function ensure_tmux_passthrough(readonly)
     return finish(true)
   end
   if from_pane and qval == "off" then
+    if readonly and tmux_auto_passthrough then
+      return false
+    end
     return finish(false, "pyo: tmux pane allow-passthrough is off; figures will render as stubs")
   end
 
@@ -428,6 +433,13 @@ local function ensure_img_hl(img_id)
   return hl
 end
 
+--- Re-apply dynamic PyoImg_<hex> highlight groups after :colorscheme / :hi clear.
+function M.refresh_highlights()
+  for img_id, hl in pairs(img_hl_defined) do
+    vim.api.nvim_set_hl(0, hl, { fg = string.format("#%06x", img_id) })
+  end
+end
+
 local function ensure_session_tmp_dir()
   if session_tmp_dir and vim.fn.isdirectory(session_tmp_dir) == 1 then
     return session_tmp_dir
@@ -507,7 +519,7 @@ local function get_b64_meta(b64_data, need_hash)
     b64_meta_cache[b64_data] = meta
   end
   if need_hash and meta.base_hash == nil and meta.w and meta.h and meta.clean ~= "" then
-    meta.base_hash = vim.fn.sha256(meta.clean)
+    meta.base_hash = util.sha256(meta.clean)
   end
   return meta
 end
@@ -521,7 +533,7 @@ local function transmit_with_grid(bufnr, clean, w, h, cols, rows, base_key)
   end
 
   local remote = M.is_remote()
-  local key = string.format("%s:%dx%d:%s", base_key or vim.fn.sha256(clean), cols, rows, remote and "d" or "f")
+  local key = string.format("%s:%dx%d:%s", base_key or util.sha256(clean), cols, rows, remote and "d" or "f")
   local cached = hash_cache[key]
   if cached then
     mark_buf_id(bufnr, cached.id)
@@ -564,7 +576,7 @@ local function transmit_with_grid(bufnr, clean, w, h, cols, rows, base_key)
       return rollback_upload(nil)
     end
   else
-    tmp_path = write_temp_png(vim.fn.sha256(key):sub(1, 16), clean)
+    tmp_path = write_temp_png(util.sha256(key):sub(1, 16), clean)
     if not tmp_path then
       return fail_result()
     end

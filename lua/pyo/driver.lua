@@ -32,6 +32,7 @@ local MAX_CACHE = 2048
 local DISK_CACHE_VER = "v1"
 local MAX_DISK_CACHE_FILES = 4096
 local disk_cache_enabled = true
+local configured_cache_dir = nil
 local disk_cache_dir = nil
 local disk_write_count = 0
 local cache = util.new_fifo_cache(MAX_CACHE)
@@ -72,6 +73,7 @@ function M.setup(opts)
     font_bold = d.font_bold,
   }
   disk_cache_enabled = (d.enabled ~= false) and (d.disk_cache ~= false)
+  configured_cache_dir = opts.cache_dir
   disk_cache_dir = resolve_disk_cache_dir(opts)
 end
 
@@ -111,7 +113,7 @@ function M.reset()
   unavailable = false
   exiting = false
   crash_count = 0
-  disk_cache_dir = nil
+  disk_cache_dir = resolve_disk_cache_dir({ cache_dir = configured_cache_dir })
 end
 
 function M.mark_exiting()
@@ -122,16 +124,17 @@ end
 function M.make_key(block, cell_w, cell_h)
   local cw = math.floor((cell_w or 10) * 10 + 0.5)
   local ch = math.floor((cell_h or 20) * 10 + 0.5)
+  local def_bf = (block.kind == "inline_math") and 1.32 or 1.46
   local parts = {
     tostring(block.kind or ""),
     tostring(block.level or ""),
-    tostring(block.text or block.tex or block.path or ""),
+    tostring(block.text or block.tex or block.data_hash or block.path or ""),
     tostring(block.mtime or ""),
     tostring(block.size or ""),
     tostring(block.max_cols or ""),
     tostring(block.max_rows or ""),
     string.format("%.3f", tonumber(block.scale) or 1.0),
-    string.format("%.3f", tonumber(block.base_factor) or 1.46),
+    string.format("%.3f", tonumber(block.base_factor) or def_bf),
     tostring(cw),
     tostring(ch),
     tostring(block.fg or ""),
@@ -141,7 +144,7 @@ function M.make_key(block, cell_w, cell_h)
     tostring(block.font_regular or ""),
     tostring(block.mathtext_fontset or ""),
   }
-  return vim.fn.sha256(table.concat(parts, "\31"))
+  return util.sha256(table.concat(parts, "\31"))
 end
 
 local function is_valid_hex_key(key)
@@ -302,6 +305,21 @@ local function clear_job_state(notify_block_waiters)
   end
 end
 
+local function release_pending_request(req_id, cbs, seen)
+  local pr = req_id and pending_reqs[req_id] or nil
+  if not pr then
+    return
+  end
+  pending_reqs[req_id] = nil
+  for _, k in ipairs(pr.keys or {}) do
+    in_flight[k] = nil
+    local waiters = key_waiters[k]
+    key_waiters[k] = nil
+    collect_callbacks(waiters, cbs, seen)
+  end
+  collect_callbacks(pr.callbacks, cbs, seen)
+end
+
 local function handle_line(line)
   if not line or line == "" then
     return
@@ -313,6 +331,22 @@ local function handle_line(line)
 
   if ev.event == "shutdown_ok" then
     running = false
+    return
+  end
+
+  if ev.event == "driver_error" then
+    if ev.id then
+      local cbs, seen = {}, {}
+      release_pending_request(ev.id, cbs, seen)
+      for _, fn in ipairs(cbs) do
+        invoke_cb(fn)
+      end
+      local fwaiters = fonts_waiters[ev.id]
+      fonts_waiters[ev.id] = nil
+      for _, fn in ipairs(fwaiters or {}) do
+        invoke_cb(fn, {})
+      end
+    end
     return
   end
 
@@ -340,17 +374,7 @@ local function handle_line(line)
         collect_callbacks(waiters, cbs, seen)
       end
     end
-    if ev.id and pending_reqs[ev.id] then
-      local pr = pending_reqs[ev.id]
-      pending_reqs[ev.id] = nil
-      for _, k in ipairs(pr.keys or {}) do
-        in_flight[k] = nil
-        local waiters = key_waiters[k]
-        key_waiters[k] = nil
-        collect_callbacks(waiters, cbs, seen)
-      end
-      collect_callbacks(pr.callbacks, cbs, seen)
-    end
+    release_pending_request(ev.id, cbs, seen)
     for _, fn in ipairs(cbs) do
       invoke_cb(fn)
     end
@@ -411,12 +435,12 @@ local function ensure_started()
 end
 
 local function strip_wire_block(b)
-  if b.line == nil then
+  if b.line == nil and b.mime == nil and b.data_hash == nil then
     return b
   end
   local copy = {}
   for k, v in pairs(b) do
-    if k ~= "line" then
+    if k ~= "line" and k ~= "mime" and k ~= "data_hash" then
       copy[k] = v
     end
   end

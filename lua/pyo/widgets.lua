@@ -6,6 +6,23 @@ local util = require("pyo.util")
 
 local M = {}
 
+M._SUPPORTED_MODELS = {
+  "VBoxModel",
+  "HBoxModel",
+  "OutputModel",
+  "IntSliderModel",
+  "FloatSliderModel",
+  "CheckboxModel",
+  "DropdownModel",
+  "ToggleButtonsModel",
+  "ButtonModel",
+  "LabelModel",
+  "HTMLModel",
+  "HTMLMathModel",
+}
+
+M._ACTIONS = { "inc", "dec", "inc_big", "dec_big", "toggle", "click", "drag" }
+
 -- notebook_path (norm) -> { [comm_id] = { model_name = str, state = table } }
 local stores = {}
 

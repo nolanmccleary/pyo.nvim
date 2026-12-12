@@ -16,9 +16,11 @@ local NS_RENDER = vim.api.nvim_create_namespace("pyo_rendered")
 local NS_PLAINTEXT_HL = vim.api.nvim_create_namespace("pyo_plaintext_hl")
 
 local md_cell_cache = util.new_fifo_cache(256)
+local b64_meta_cache = util.new_fifo_cache(64)
 
 function M.clear_render_caches()
   md_cell_cache.clear()
+  b64_meta_cache.clear()
   markdown.clear_caches()
 end
 
@@ -335,6 +337,27 @@ function M.highlight_plaintext(bufnr)
   end
 end
 
+local NON_PNG_IMAGE_MIMES = { "image/jpeg", "image/webp", "image/gif" }
+
+M._OUTPUT_MIMES = {
+  "application/vnd.jupyter.widget-view+json",
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+  "text/html",
+  "text/plain",
+}
+
+local function first_non_png_mime(data)
+  for _, mime in ipairs(NON_PNG_IMAGE_MIMES) do
+    if type(data[mime]) == "string" or type(data[mime]) == "table" then
+      return mime
+    end
+  end
+  return nil
+end
+
 --- Attach compact virtual-line output/figure/widget stubs under code cells in plaintext mode.
 function M.render_plaintext_stubs(bufnr, state)
   if not vim.api.nvim_buf_is_valid(bufnr) then
@@ -367,6 +390,14 @@ function M.render_plaintext_stubs(bufnr, state)
         return vim.fn.strcharpart(s_lines[1], 0, max_chars), (#s_lines - 1)
       end
 
+      local function emit_plain_stub(data)
+        if type(data["text/plain"]) == "string" or type(data["text/plain"]) == "table" then
+          local first, extra = stub_first_line(text_from_field(data["text/plain"]), 60)
+          local suffix = (extra > 0) and string.format(" (%d lines)", extra + 1) or ""
+          table.insert(vlines, { { "  ▸ [result] " .. first .. suffix, "PyoStub" } })
+        end
+      end
+
       for _, out in ipairs(cell.outputs or {}) do
         local ot = out.output_type
         if ot == "stream" then
@@ -395,10 +426,31 @@ function M.render_plaintext_stubs(bufnr, state)
             local w, h = graphics.png_dimensions(text_from_field(data["image/png"]))
             local dims = (w and h) and string.format(" %dx%d", w, h) or ""
             table.insert(vlines, { { "  ▸ [figure] image/png" .. dims, "PyoStub" } })
-          elseif type(data["text/plain"]) == "string" or type(data["text/plain"]) == "table" then
-            local first, extra = stub_first_line(text_from_field(data["text/plain"]), 60)
-            local suffix = (extra > 0) and string.format(" (%d lines)", extra + 1) or ""
-            table.insert(vlines, { { "  ▸ [result] " .. first .. suffix, "PyoStub" } })
+          else
+            local img_mime = first_non_png_mime(data)
+            if img_mime then
+              table.insert(vlines, { { "  ▸ [figure] " .. img_mime, "PyoStub" } })
+            elseif type(data["text/html"]) == "string" or type(data["text/html"]) == "table" then
+              local raw_html = text_from_field(data["text/html"])
+              local hctx = { lines = {}, hl_ops = {} }
+              markdown.render_html(raw_html, 60, hctx)
+              if #hctx.lines > 0 then
+                local first = ""
+                for _, hl in ipairs(hctx.lines) do
+                  if not hl:match("^[┌┐├┼└┴┬─]+$") then
+                    first = vim.trim((hl:gsub("│", " "):gsub("%s+", " ")))
+                    if first ~= "" then break end
+                  end
+                end
+                local kind_tag = raw_html:lower():find("<table", 1, true) and "html table" or "html"
+                local preview = (first ~= "") and vim.fn.strcharpart(first, 0, 56) or string.format("%d lines", #hctx.lines)
+                table.insert(vlines, { { string.format("  ▸ [%s] %s", kind_tag, preview), "PyoStub" } })
+              else
+                emit_plain_stub(data)
+              end
+            else
+              emit_plain_stub(data)
+            end
           end
         end
       end
@@ -679,7 +731,7 @@ function M.resolve_hl_hex(hl_name, fallback_hex)
   return (vim.o.background == "light") and "#222222" or "#e6e6e6"
 end
 
-local function build_driver_ctx(opts, state, latex_default_scale)
+local function build_driver_ctx(opts, state, latex_default_scale, latex_inline_scale)
   local cs = graphics.get_cell_size()
   local default_fg = M.resolve_hl_hex("Normal")
   local active_font = fonts.get_active()
@@ -707,7 +759,9 @@ local function build_driver_ctx(opts, state, latex_default_scale)
     font_regular = active_font.regular,
     mathtext_fontset = active_font.mathtext_fontset or l_opts.mathtext_fontset or "cm",
     latex_base_factor = tonumber(l_opts.base_factor) or 1.46,
+    latex_inline_base_factor = tonumber(l_opts.inline_base_factor) or 1.32,
     latex_default_scale = latex_default_scale or tonumber(l_opts.default_scale) or 1.0,
+    latex_inline_scale = latex_inline_scale or tonumber(l_opts.inline_default_scale) or 1.0,
     latex_overrides = (state and state.latex_sizes) or {},
     pending_driver_blocks = {},
   }
@@ -779,7 +833,7 @@ local function finalize_render(bufnr, state, lines, hl_ops, link_lines, link_spa
   return dctx.pending_driver_blocks
 end
 
-function M.render_markdown_buffer(bufnr, state, opts, target_win, latex_default_scale)
+function M.render_markdown_buffer(bufnr, state, opts, target_win, latex_default_scale, latex_inline_scale)
   if not vim.api.nvim_buf_is_valid(bufnr) then
     return {}
   end
@@ -787,7 +841,7 @@ function M.render_markdown_buffer(bufnr, state, opts, target_win, latex_default_
 
   local win = (target_win and vim.api.nvim_win_is_valid(target_win)) and target_win or vim.fn.bufwinid(bufnr)
   local width = markdown.compute_width(win, opts)
-  local dctx = build_driver_ctx(opts, state, latex_default_scale)
+  local dctx = build_driver_ctx(opts, state, latex_default_scale, latex_inline_scale)
   local math_counter = { count = 0 }
 
   graphics.begin_render(bufnr)
@@ -824,6 +878,102 @@ local function emit_prefixed_text(ctx, text, hl)
   end
 end
 
+local function emit_image_placeholders(ctx, img)
+  for _, pl in ipairs(graphics.placeholder_lines(img)) do
+    local idx = #ctx.lines + 1
+    local fl = "  " .. pl
+    table.insert(ctx.lines, fl)
+    table.insert(ctx.hl_ops, { line = idx - 1, col = 2, end_col = #fl, hl = img.hl, priority = 200 })
+  end
+end
+
+local function emit_stub_line(ctx, text)
+  local idx = #ctx.lines + 1
+  table.insert(ctx.lines, text)
+  table.insert(ctx.hl_ops, { line = idx - 1, col = 2, end_col = #text, hl = "PyoStub", priority = 200 })
+end
+
+local function get_b64_clean_and_hash(raw_field)
+  local raw = text_from_field(raw_field)
+  local hit = b64_meta_cache.get(raw)
+  if hit then
+    return hit.clean, hit.hash
+  end
+  local clean = raw:gsub("%s+", "")
+  local hash = (clean ~= "") and util.sha256(clean) or ""
+  local entry = { clean = clean, hash = hash }
+  b64_meta_cache.put(raw, entry)
+  return clean, hash
+end
+
+local function emit_non_png_output(ctx, mime, raw_field)
+  local clean_b64, data_hash = get_b64_clean_and_hash(raw_field)
+  local dctx = ctx.dctx
+  if clean_b64 == "" or not dctx then
+    emit_stub_line(ctx, string.format("  [figure: %s]", mime))
+    return
+  end
+  local spec = {
+    kind = "image",
+    mime = mime,
+    data_hash = data_hash,
+    data_b64 = clean_b64,
+    max_cols = ctx.max_img_cols,
+    max_rows = ctx.max_img_rows,
+  }
+  spec.key = driver.make_key(spec, dctx.cell_w, dctx.cell_h)
+  local cached = driver.get_cached(spec.key)
+  if cached and cached.ok and cached.png_b64 then
+    local img = graphics.transmit_png_exact(ctx.bufnr, cached.png_b64, cached.cols, cached.rows, spec.key)
+    if img.supported then
+      emit_image_placeholders(ctx, img)
+      return
+    end
+  elseif cached == nil and dctx.use_driver_images and dctx.pending_driver_blocks then
+    spec.line = #ctx.lines + 1
+    table.insert(dctx.pending_driver_blocks, spec)
+    emit_stub_line(ctx, string.format("  [figure: %s (rendering...)]", mime))
+    return
+  end
+  emit_stub_line(ctx, string.format("  [figure: %s]", mime))
+end
+
+local function emit_html_output(ctx, raw_field)
+  local hctx = { lines = {}, hl_ops = {} }
+  markdown.render_html(text_from_field(raw_field), math.max(16, ctx.box_width - 2), hctx)
+  if #hctx.lines == 0 then
+    return false
+  end
+  local base_idx = #ctx.lines
+  local by_line = {}
+  for _, op in ipairs(hctx.hl_ops or {}) do
+    if type(op.line) == "number" then
+      by_line[op.line] = by_line[op.line] or {}
+      table.insert(by_line[op.line], op)
+    end
+  end
+  for i, hl_line in ipairs(hctx.lines) do
+    local fl = "  " .. hl_line
+    local out_l0 = base_idx + i - 1
+    table.insert(ctx.lines, fl)
+    local line_ops = by_line[i - 1]
+    if line_ops and #line_ops > 0 then
+      for _, op in ipairs(line_ops) do
+        table.insert(ctx.hl_ops, {
+          line = out_l0,
+          col = 2 + (op.col or 0),
+          end_col = 2 + (op.end_col or #hl_line),
+          hl = op.hl,
+          priority = op.priority or 200,
+        })
+      end
+    elseif #fl > 2 then
+      table.insert(ctx.hl_ops, { line = out_l0, col = 2, end_col = #fl, hl = "PyoOutputText", priority = 200 })
+    end
+  end
+  return true
+end
+
 local function emit_cell_outputs(ctx, outputs)
   for _, out in ipairs(outputs or {}) do
     local ot = out.output_type
@@ -849,21 +999,21 @@ local function emit_cell_outputs(ctx, outputs)
       elseif type(data["image/png"]) == "string" or type(data["image/png"]) == "table" then
         local img = graphics.transmit_png(ctx.bufnr, text_from_field(data["image/png"]), ctx.max_img_cols, ctx.max_img_rows)
         if img.supported then
-          for _, pl in ipairs(graphics.placeholder_lines(img)) do
-            local idx = #ctx.lines + 1
-            local fl = "  " .. pl
-            table.insert(ctx.lines, fl)
-            table.insert(ctx.hl_ops, { line = idx - 1, col = 2, end_col = #fl, hl = img.hl, priority = 200 })
-          end
+          emit_image_placeholders(ctx, img)
         else
           local dims = (img.width and img.height) and string.format("%dx%d", img.width, img.height) or "png"
-          local stub = string.format("  [figure: image/png %s]", dims)
-          local idx = #ctx.lines + 1
-          table.insert(ctx.lines, stub)
-          table.insert(ctx.hl_ops, { line = idx - 1, col = 2, end_col = #stub, hl = "PyoStub", priority = 200 })
+          emit_stub_line(ctx, string.format("  [figure: image/png %s]", dims))
         end
-      elseif type(data["text/plain"]) == "string" or type(data["text/plain"]) == "table" then
-        emit_prefixed_text(ctx, text_from_field(data["text/plain"]), "PyoOutputText")
+      else
+        local non_png_mime = first_non_png_mime(data)
+        if non_png_mime then
+          emit_non_png_output(ctx, non_png_mime, data[non_png_mime])
+        elseif (type(data["text/html"]) == "string" or type(data["text/html"]) == "table")
+          and emit_html_output(ctx, data["text/html"]) then
+          -- rendered via emit_html_output
+        elseif type(data["text/plain"]) == "string" or type(data["text/plain"]) == "table" then
+          emit_prefixed_text(ctx, text_from_field(data["text/plain"]), "PyoOutputText")
+        end
       end
     end
   end
@@ -896,7 +1046,9 @@ local function build_dctx_sig(dctx, box_width, max_img_rows)
     tostring(dctx.font_regular or ""),
     tostring(dctx.mathtext_fontset or ""),
     tostring(dctx.latex_base_factor),
+    tostring(dctx.latex_inline_base_factor),
     tostring(dctx.latex_default_scale),
+    tostring(dctx.latex_inline_scale),
     table.concat(ov_parts, ","),
   }, "\31")
 end
@@ -983,8 +1135,9 @@ end
 ---@param opts? table
 ---@param target_win? integer
 ---@param latex_default_scale? number
+---@param latex_inline_scale? number
 ---@return table[]
-function M.render_buffer(bufnr, state, opts, target_win, latex_default_scale)
+function M.render_buffer(bufnr, state, opts, target_win, latex_default_scale, latex_inline_scale)
   if not vim.api.nvim_buf_is_valid(bufnr) then
     return {}
   end
@@ -994,7 +1147,7 @@ function M.render_buffer(bufnr, state, opts, target_win, latex_default_scale)
   local box_width = markdown.compute_width(win, opts)
   local max_img_cols, max_img_rows = math.max(16, box_width - 2), opts.max_image_rows or 22
   local base_dir = vim.fn.fnamemodify(state.filepath or "", ":p:h")
-  local dctx = build_driver_ctx(opts, state, latex_default_scale)
+  local dctx = build_driver_ctx(opts, state, latex_default_scale, latex_inline_scale)
   local dctx_sig = build_dctx_sig(dctx, box_width, max_img_rows)
   local math_counter = { count = 0 }
 
@@ -1005,6 +1158,7 @@ function M.render_buffer(bufnr, state, opts, target_win, latex_default_scale)
   local out_ctx = {
     bufnr = bufnr,
     filepath = state.filepath,
+    dctx = dctx,
     box_width = box_width,
     max_img_cols = max_img_cols,
     max_img_rows = max_img_rows,

@@ -17,7 +17,7 @@ local defaults = {
   python_path = nil,
   uv_path = nil,
   auto_start = "manual",             -- "manual" | "on_open" | "on_command"
-  requirements_file = "pyoreqs.txt", -- repo-root file auto-installed in session venv (false/nil to disable)
+  requirements_file = "pyoreqs.txt", -- repo-root file auto-installed in session venv (false/"" to disable)
   cache = false,                     -- persist per-repo session venvs across Neovim sessions
   cache_dir = nil,                   -- optional custom cache dir (defaults to stdpath("cache")/pyo)
   dirty_on_execute = false,          -- mark .ipynb buffer modified when cell execution updates outputs/counts
@@ -25,6 +25,7 @@ local defaults = {
   max_width = nil,
   max_image_rows = 22,
   graphics = "auto", -- "auto" | "kitty" | "off"
+  force_direct = false,
   tmux_auto_passthrough = true,
   lsp = {
     enabled = true,
@@ -33,9 +34,11 @@ local defaults = {
   },
   latex = {
     default_scale = 1.0,
+    inline_default_scale = 1.0,
     min_scale = 0.5,
     max_scale = 3.0,
     base_factor = 1.46,
+    inline_base_factor = 1.32,
     mathtext_fontset = "cm", -- "cm" | "stix" | "stixsans" | "dejavusans" | "dejavuserif"
   },
   driver = {
@@ -55,6 +58,12 @@ local defaults = {
 
 M.config = vim.deepcopy(defaults)
 M._did_setup = false
+
+--- Return a fresh deep copy of default plugin options.
+---@return table
+function M.defaults()
+  return vim.deepcopy(defaults)
+end
 
 function M.setup(opts)
   M.config = vim.tbl_deep_extend("force", vim.deepcopy(defaults), opts or {})
@@ -159,6 +168,7 @@ function M.toggle_view(bufnr)
 end
 
 M.set_latex_scale = commands.set_latex_scale
+M.set_inline_latex_scale = commands.set_inline_latex_scale
 M.select_font = commands.select_font
 
 function M.install(opts)

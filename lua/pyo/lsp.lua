@@ -9,6 +9,41 @@ local util = require("pyo.util")
 local M = {}
 local HAS_NVIM_011 = vim.fn.has("nvim-0.11") == 1
 
+local function client_supports_method(c, method, bufnr)
+  if HAS_NVIM_011 then
+    return c.supports_method(c, method, bufnr)
+  end
+  return c.supports_method(method, { bufnr = bufnr })
+end
+
+local function client_request(c, method, params, handler, bufnr)
+  if HAS_NVIM_011 then
+    return c.request(c, method, params, handler, bufnr)
+  end
+  return c.request(method, params, handler, bufnr)
+end
+
+local function client_cancel_request(c, id)
+  if HAS_NVIM_011 then
+    return pcall(c.cancel_request, c, id)
+  end
+  return pcall(c.cancel_request, id)
+end
+
+local function client_is_stopped(c)
+  if HAS_NVIM_011 then
+    return c.is_stopped(c)
+  end
+  return c.is_stopped()
+end
+
+local function client_stop(c, force)
+  if HAS_NVIM_011 then
+    return pcall(c.stop, c, force)
+  end
+  return pcall(c.stop, force)
+end
+
 local enabled = true
 local entries = {} -- src_buf -> entry
 local vbuf_to_src = {} -- vbuf -> src_buf
@@ -356,14 +391,14 @@ local function find_backend_client(entry, method)
     for _, c in ipairs(clients) do
       if is_python_lsp_client(c)
         and c.id == entry.last_completion_client_id
-        and c:supports_method(method, entry.vbuf) then
+        and client_supports_method(c, method, entry.vbuf) then
         return c
       end
     end
   end
   if method == "textDocument/codeAction" or method == "codeAction/resolve" then
     for _, c in ipairs(clients) do
-      if is_python_lsp_client(c) and c:supports_method(method, entry.vbuf) then
+      if is_python_lsp_client(c) and client_supports_method(c, method, entry.vbuf) then
         return c
       end
     end
@@ -372,7 +407,7 @@ local function find_backend_client(entry, method)
   local best_client = nil
   local best_score = -1
   for _, c in ipairs(clients) do
-    if is_python_lsp_client(c) and c:supports_method(method, entry.vbuf) then
+    if is_python_lsp_client(c) and client_supports_method(c, method, entry.vbuf) then
       local score = client_semantic_score(c)
       if score > best_score then
         best_score = score
@@ -499,7 +534,7 @@ local function make_proxy_cmd(entry)
         end
 
         local fwd_params = M._rewrite_uris(params, entry.src_uri, entry.virt_uri)
-        local ok, breq_id = backend:request(method, fwd_params, function(err, res)
+        local ok, breq_id = client_request(backend, method, fwd_params, function(err, res)
           pending_cancels[msg_id] = nil
           if closing then
             return
@@ -526,7 +561,7 @@ local function make_proxy_cmd(entry)
           local item = pending_cancels[params.id]
           pending_cancels[params.id] = nil
           if item and item.backend then
-            pcall(item.backend.cancel_request, item.backend, item.breq_id)
+            client_cancel_request(item.backend, item.breq_id)
           end
         elseif method == "textDocument/didChange" then
           M.schedule_sync(entry.src_buf)
@@ -544,7 +579,7 @@ local function refresh_proxy(entry, merge)
     return false
   end
   local proxy = vim.lsp.get_client_by_id(entry.proxy_client_id)
-  if proxy and not proxy:is_stopped() then
+  if proxy and not client_is_stopped(proxy) then
     local merged = build_merged_caps(entry.vbuf)
     proxy.server_capabilities = merge and vim.tbl_deep_extend("force", proxy.server_capabilities or {}, merged) or merged
     publish_diagnostics(entry)
@@ -803,7 +838,10 @@ function M.detach(src_buf)
   stop_sync_timer(entry)
 
   if entry.proxy_client_id then
-    pcall(vim.lsp.stop_client, entry.proxy_client_id, true)
+    local proxy = vim.lsp.get_client_by_id(entry.proxy_client_id)
+    if proxy then
+      client_stop(proxy, true)
+    end
     entry.proxy_client_id = nil
   end
   entry.proxy_dispatchers = nil

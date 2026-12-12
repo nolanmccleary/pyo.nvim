@@ -79,7 +79,8 @@ class PyoKernelManager(KernelManager):
 
 def find_repo_root(notebook_path: str) -> str:
     """Find nearest ancestor .git root, falling back to requirements/pyproject root."""
-    nb_dir = os.path.dirname(os.path.abspath(notebook_path)) or os.getcwd()
+    abs_p = os.path.abspath(notebook_path)
+    nb_dir = abs_p if os.path.isdir(abs_p) else (os.path.dirname(abs_p) or os.getcwd())
     cur = nb_dir
     pkg_root: str | None = None
 
@@ -762,6 +763,7 @@ class NotebookKernelSession:
         self._needs_cache_invalidation = threading.Event()
         self.msg_to_cell: dict[str, int] = {}
         self.idle_events: dict[str, threading.Event] = {}
+        self._pending_stdin: dict[str, tuple[threading.Event, list[str]]] = {}
         self.msg_last_error: dict[str, tuple[str, str]] = {}
         self.last_cell_error: tuple[str, str] | None = None
         self.output_msg_id_to_comm: dict[str, str] = {}
@@ -793,10 +795,81 @@ class NotebookKernelSession:
         )
         return self.stop_event.is_set() or self.restarting_event.is_set() or shut
 
+    def provide_input(self, input_id: str, value: str) -> bool:
+        """Supply user input to an awaiting kernel input_request."""
+        with self.lock:
+            entry = self._pending_stdin.get(input_id)
+            if entry is None and not input_id and len(self._pending_stdin) == 1:
+                entry = next(iter(self._pending_stdin.values()))
+            if entry is None:
+                return False
+            ev, vals = entry
+            vals.append(value)
+            ev.set()
+            return True
+
+    def _wake_pending_stdin(self) -> None:
+        with self.lock:
+            for ev, _ in self._pending_stdin.values():
+                ev.set()
+
+    def _handle_stdin_request(
+        self,
+        stdin_msg: dict[str, t.Any],
+        cell_num: int,
+        expected_parent_id: str | None = None,
+    ) -> None:
+        mtype = stdin_msg.get("msg_type") or (stdin_msg.get("header") or {}).get("msg_type") or ""
+        if mtype != "input_request":
+            return
+        parent_id = (stdin_msg.get("parent_header") or {}).get("msg_id")
+        if expected_parent_id is not None and parent_id != expected_parent_id:
+            return
+        content = stdin_msg.get("content") or {}
+        req_key = str((stdin_msg.get("header") or {}).get("msg_id") or uuid.uuid4().hex)
+        ev = threading.Event()
+        vals: list[str] = []
+        with self.lock:
+            self._pending_stdin[req_key] = (ev, vals)
+        try:
+            emit(
+                {
+                    "event": "input_request",
+                    "notebook": self.notebook_path,
+                    "cell_num": cell_num,
+                    "input_id": req_key,
+                    "prompt": str(content.get("prompt") or ""),
+                    "password": bool(content.get("password", False)),
+                }
+            )
+            while (
+                not self._inactive(check_global=True)
+                and not self.interrupt_event.is_set()
+                and self.km.is_alive()
+            ):
+                if ev.wait(timeout=0.1):
+                    break
+            if vals and not self._inactive(check_global=True) and not self.interrupt_event.is_set():
+                with self.shell_lock:
+                    if not self._inactive() and not self.interrupt_event.is_set():
+                        try:
+                            self.client.input(vals[0])
+                        except Exception:
+                            pass
+        finally:
+            with self.lock:
+                self._pending_stdin.pop(req_key, None)
+
     def _wait_shell_reply(
-        self, msg_id: str, deadline: float, *, report_errors: bool = False
+        self,
+        msg_id: str,
+        deadline: float,
+        *,
+        report_errors: bool = False,
+        cell_num: int | None = None,
     ) -> tuple[dict[str, t.Any] | None, dict[str, t.Any] | None]:
         while time.monotonic() < deadline and not self._inactive(check_global=True):
+            stdin_msg: dict[str, t.Any] | None = None
             with self.shell_lock:
                 if self._inactive():
                     break
@@ -813,6 +886,14 @@ class NotebookKernelSession:
                             "traceback": [str(exc)],
                         }
                     return None, None
+                if reply is None and cell_num is not None:
+                    try:
+                        stdin_msg = self.client.get_stdin_msg(timeout=0)
+                    except (queue.Empty, AttributeError):
+                        stdin_msg = None
+            if stdin_msg is not None and cell_num is not None:
+                self._handle_stdin_request(stdin_msg, cell_num, msg_id)
+                continue
             if reply is None:
                 if not self.km.is_alive():
                     if report_errors:
@@ -842,6 +923,7 @@ class NotebookKernelSession:
                         "import importlib; importlib.invalidate_caches()",
                         silent=True,
                         store_history=False,
+                        allow_stdin=False,
                     )
                 except Exception:
                     return
@@ -1132,12 +1214,17 @@ class NotebookKernelSession:
                 if self._inactive():
                     return "error"
                 with self.lock:
-                    msg_id = self.client.execute(code, silent=False, store_history=True)
+                    msg_id = self.client.execute(
+                        code, silent=False, store_history=True, allow_stdin=True
+                    )
                     self.msg_to_cell[msg_id] = cell_num
                     self.idle_events[msg_id] = idle_ev
 
             reply, reply_error = self._wait_shell_reply(
-                msg_id, time.monotonic() + 3600.0, report_errors=True
+                msg_id,
+                time.monotonic() + 3600.0,
+                report_errors=True,
+                cell_num=cell_num,
             )
             status = "error"
             execution_count: int | None = None
@@ -1243,6 +1330,7 @@ class NotebookKernelSession:
 
     def interrupt(self) -> None:
         self.interrupt_event.set()
+        self._wake_pending_stdin()
         self._reset_comm_state()
         self.km.interrupt_kernel()
 
@@ -1251,6 +1339,7 @@ class NotebookKernelSession:
         with self.lock:
             for ev in self.idle_events.values():
                 ev.set()
+        self._wake_pending_stdin()
         self._reset_comm_state()
         try:
             self.client.stop_channels()
@@ -1424,7 +1513,7 @@ class PyoServer:
     @staticmethod
     def _resolve_target_root(target_path: str) -> tuple[str, str]:
         norm = os.path.abspath(target_path) if target_path else os.getcwd()
-        root_raw = norm if os.path.isdir(norm) else find_repo_root(norm)
+        root_raw = find_repo_root(norm)
         return norm, os.path.realpath(root_raw)
 
     def _cache_venv_dir_for(self, canon_root: str) -> str:
@@ -1459,17 +1548,23 @@ class PyoServer:
 
     def _read_cache_map(self) -> dict[str, t.Any]:
         with self._cache_file_lock:
-            return self._read_cache_map_unlocked()
+            os.makedirs(self._cache_dir, exist_ok=True)
+            with _acquire_file_lock(self._cache_map_path + ".lock"):
+                return self._read_cache_map_unlocked()
 
     def _write_cache_map(self, data: dict[str, t.Any]) -> None:
         with self._cache_file_lock:
-            self._write_cache_map_unlocked(data)
+            os.makedirs(self._cache_dir, exist_ok=True)
+            with _acquire_file_lock(self._cache_map_path + ".lock"):
+                self._write_cache_map_unlocked(data)
 
     def _update_cache_map(self, canon_root: str, entry: dict[str, t.Any]) -> None:
         with self._cache_file_lock:
-            data = self._read_cache_map_unlocked()
-            data[canon_root] = entry
-            self._write_cache_map_unlocked(data)
+            os.makedirs(self._cache_dir, exist_ok=True)
+            with _acquire_file_lock(self._cache_map_path + ".lock"):
+                data = self._read_cache_map_unlocked()
+                data[canon_root] = entry
+                self._write_cache_map_unlocked(data)
 
     def _get_nb_lock(self, canon_nb: str) -> threading.Lock:
         return self._get_lock(self.session_lock, self._nb_locks, canon_nb)
@@ -1770,7 +1865,11 @@ class PyoServer:
 
         uv_bin = _find_uv()
         cmds = [["-r", rf] for rf in clean_reqs] + ([list(clean_pkgs)] if clean_pkgs else [])
-        with self._get_repo_lock(repo_root):
+        file_lock_ctx: t.Any = _NullCtx()
+        if self._cache_enabled:
+            os.makedirs(self._cache_venvs_dir, exist_ok=True)
+            file_lock_ctx = _acquire_file_lock(self._cache_venv_dir_for(repo_root) + ".lock")
+        with self._get_repo_lock(repo_root), file_lock_ctx:
             for args in cmds:
                 if self._is_shutting_down():
                     return False, "pyo: server is shutting down"
@@ -1864,6 +1963,7 @@ class PyoServer:
             if sess is not None and sess.km.is_alive():
                 sess.interrupt_event.set()
                 sess.restarting_event.set()
+                sess._wake_pending_stdin()
                 with sess.exec_lock:
                     sess.close()
                     client = None
@@ -2260,6 +2360,13 @@ def _cmd_shutdown(server: PyoServer, req_id: t.Any, _req: dict[str, t.Any]) -> b
     return True
 
 
+def _cmd_input_reply(server: PyoServer, _req_id: t.Any, req: dict[str, t.Any]) -> bool:
+    sess = server.get_session(str(req.get("notebook") or ""))
+    if sess is not None:
+        sess.provide_input(str(req.get("input_id") or ""), str(req.get("value") or ""))
+    return False
+
+
 _COMMANDS: dict[str, Callable[[PyoServer, t.Any, dict[str, t.Any]], bool]] = {
     "ping": _cmd_ping,
     "shutdown": _cmd_shutdown,
@@ -2269,6 +2376,7 @@ _COMMANDS: dict[str, Callable[[PyoServer, t.Any, dict[str, t.Any]], bool]] = {
     "interrupt": _cmd_interrupt,
     "restart": _cmd_restart,
     "install_packages": _cmd_install_packages,
+    "input_reply": _cmd_input_reply,
     "comm_update": lambda srv, _rid, req: _send_comm(srv, req, custom=False),
     "comm_custom": lambda srv, _rid, req: _send_comm(srv, req, custom=True),
 }
