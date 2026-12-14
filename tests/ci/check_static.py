@@ -103,7 +103,7 @@ def check_python_syntax_and_deps(errors: list[str]) -> set[str]:
 
         imported_names: dict[str, str] = {}
         for node in ast.walk(tree):
-            if isinstance(node, ast.JoinedStr):
+            if sys.version_info >= (3, 12) and isinstance(node, ast.JoinedStr):
                 jseg = ast.get_source_segment(src, node) or ""
                 m_q = re.match(r'^[fFrRuUbB]*("""|\'\'\'|"|\')', jseg)
                 fquote = m_q.group(1) if m_q else ""
