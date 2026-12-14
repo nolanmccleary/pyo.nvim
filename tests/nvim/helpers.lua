@@ -225,19 +225,27 @@ function M.make_stub_lsp(name, fts, caps, on_hover, extra_handlers)
       on_dir(vim.fn.fnamemodify(vim.api.nvim_buf_get_name(bufnr), ":p:h"))
     end,
     cmd = function(dispatchers)
+      local nid = 0
       return {
-        request = function(method, params, cb)
-          if method == "initialize" then
-            cb(nil, { capabilities = caps })
-          elseif method == "textDocument/hover" then
-            local msg = on_hover and on_hover(params) or "stub hover"
-            cb(nil, { contents = { kind = "markdown", value = msg } })
-          elseif extra_handlers and extra_handlers[method] then
-            cb(nil, extra_handlers[method](params))
-          else
-            cb(nil, vim.NIL)
-          end
-          return true, 1
+        request = function(method, params, cb, notify_reply)
+          nid = nid + 1
+          local mid = nid
+          vim.schedule(function()
+            if method == "initialize" then
+              cb(nil, { capabilities = caps })
+            elseif method == "textDocument/hover" then
+              local msg = on_hover and on_hover(params) or "stub hover"
+              cb(nil, { contents = { kind = "markdown", value = msg } })
+            elseif extra_handlers and extra_handlers[method] then
+              cb(nil, extra_handlers[method](params))
+            else
+              cb(nil, vim.NIL)
+            end
+            if notify_reply then
+              notify_reply(mid)
+            end
+          end)
+          return true, mid
         end,
         notify = function() return true end,
         is_closing = function() return closed_flag end,

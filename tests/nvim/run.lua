@@ -262,7 +262,7 @@ print(string.format("LUA_SUITE_SUMMARY passed=%d failed=%d elapsed_ms=%.1f", pas
 if failed > 0 then
   for _, f in ipairs(failures) do
     if vim.env.GITHUB_ACTIONS == "true" then
-      io.stderr:write(string.format("::error title=%s::%s\n", f.name, f.err:gsub("\n", " | ")))
+      io.stderr:write(string.format("\n::error title=%s::%s\n", f.name, f.err:gsub("\n", " | ")))
     end
     io.stderr:write(string.format("\n--- FAILURE: %s ---\n%s\n", f.name, f.err))
   end
