@@ -124,11 +124,23 @@ end
 function M.make_key(block, cell_w, cell_h)
   local cw = math.floor((cell_w or 10) * 10 + 0.5)
   local ch = math.floor((cell_h or 20) * 10 + 0.5)
-  local def_bf = (block.kind == "inline_math") and 1.32 or 1.46
+  local def_bf = (block.kind == "inline_math" or block.kind == "math_prose") and 1.32 or 1.46
+  local body_id
+  if type(block.runs) == "table" then
+    local rp = {}
+    for _, r in ipairs(block.runs) do
+      if type(r) == "table" then
+        table.insert(rp, tostring(r.t or "") .. "\30" .. tostring(r.style or "") .. "\30" .. tostring(r.s or ""))
+      end
+    end
+    body_id = table.concat(rp, "\29")
+  else
+    body_id = tostring(block.text or block.tex or block.data_hash or block.path or "")
+  end
   local parts = {
     tostring(block.kind or ""),
     tostring(block.level or ""),
-    tostring(block.text or block.tex or block.data_hash or block.path or ""),
+    body_id,
     tostring(block.mtime or ""),
     tostring(block.size or ""),
     tostring(block.max_cols or ""),
@@ -139,6 +151,7 @@ function M.make_key(block, cell_w, cell_h)
     tostring(ch),
     tostring(block.fg or ""),
     tostring(block.accent or ""),
+    tostring(block.code_fg or ""),
     tostring(block.font_family or ""),
     tostring(block.font_bold or ""),
     tostring(block.font_regular or ""),

@@ -199,6 +199,81 @@ class DriverRenderTests(unittest.TestCase):
         im_rc = Image.open(io.BytesIO(H.assert_png_ok(self, rc_res["results"][0])))
         self.assertEqual(im_rc.getpixel((0, 0))[3], 0)
 
+    def test_math_prose_continuous_scaling_baseline_and_styles(self) -> None:
+        self._require_imaging()
+        from PIL import Image
+
+        scales = [0.6, 1.0, 1.5, 2.2]
+        blocks = [
+            {
+                "key": f"mp-scale-{s}",
+                "kind": "math_prose",
+                "runs": [
+                    {"t": "text", "s": "Value "},
+                    {"t": "math", "s": r"\frac{1}{4} + \hat{D}(\alpha)"},
+                    {"t": "text", "s": " in prose."},
+                ],
+                "max_cols": 64,
+                "scale": s,
+                "base_factor": 1.32,
+                "fg": "#ece1d7",
+                "accent": "#7f91b2",
+                "code_fg": "#e49b5d",
+            }
+            for s in scales
+        ]
+        res = drv._handle_render_blocks({"id": 92, "cell_w": 10.0, "cell_h": 22.0, "blocks": blocks})
+        by_k = {r["key"]: r for r in res["results"]}
+        heights = {}
+        for s in scales:
+            item = by_k[f"mp-scale-{s}"]
+            png = H.assert_png_ok(self, item)
+            im = Image.open(io.BytesIO(png))
+            self.assertEqual(im.mode, "RGBA")
+            self.assertEqual(im.getpixel((0, 0))[3], 0)
+            bb = im.getbbox()
+            assert bb is not None
+            heights[s] = bb[3] - bb[1]
+        self.assertLess(heights[0.6], heights[1.0])
+        self.assertLess(heights[1.0], heights[1.5])
+        self.assertLess(heights[1.5], heights[2.2])
+        self.assertGreater(by_k["mp-scale-2.2"]["rows"], 1)
+
+        styled_res = drv._handle_render_blocks({
+            "id": 93,
+            "cell_w": 10.0,
+            "cell_h": 22.0,
+            "blocks": [
+                {
+                    "key": "mp-styled-wrap",
+                    "kind": "math_prose",
+                    "max_cols": 24,
+                    "fg": "#ece1d7",
+                    "accent": "#7f91b2",
+                    "code_fg": "#e49b5d",
+                    "runs": [
+                        {"t": "text", "s": "Bold ", "style": "bold"},
+                        {"t": "text", "s": "italic ", "style": "italic"},
+                        {"t": "text", "s": "code", "style": "code"},
+                        {"t": "text", "s": " "},
+                        {"t": "text", "s": "link", "style": "link"},
+                        {"t": "text", "s": " "},
+                        {"t": "text", "s": "old", "style": "strike"},
+                        {"t": "text", "s": " and math "},
+                        {"t": "math", "s": r"\alpha_k"},
+                        {"t": "text", "s": " plus bad "},
+                        {"t": "math", "s": r"\frac{1}{"},
+                        {"t": "text", "s": " fallback."},
+                    ],
+                },
+                {"key": "mp-empty", "kind": "math_prose", "runs": []},
+            ],
+        })
+        sby_k = {r["key"]: r for r in styled_res["results"]}
+        H.assert_png_ok(self, sby_k["mp-styled-wrap"])
+        self.assertGreater(sby_k["mp-styled-wrap"]["rows"], 1)
+        self.assertFalse(sby_k["mp-empty"]["ok"])
+
     def test_images_formats_modes_downscale_b64_and_negative_cache_skip(self) -> None:
         if not drv._HAS_PIL:
             self.skipTest("Pillow not installed")

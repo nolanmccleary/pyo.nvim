@@ -61,7 +61,7 @@ end
 ---@param has_nonblank boolean
 ---@return string|nil, boolean, boolean
 function M.step_md_triple(line, in_triple, has_nonblank)
-  local q3 = line:match('^%s*(""")%s*$') or line:match("^%s*(''')%s*$")
+  local q3 = line:match('^(""")%s*$') or line:match("^(''')%s*$")
   if q3 then
     if in_triple == q3 then
       return nil, true, true
@@ -81,16 +81,17 @@ local uv = vim.uv
 --- Create a stateful line scanner tracking percent cell headers and triple quotes.
 ---@return table
 function M.new_line_scanner()
-  local st = { cell_type = "code", in_md_triple = nil, md_has_nonblank = false, py_triple = nil }
+  local st = { cell_type = "code", in_md_triple = nil, md_has_nonblank = false, py_triple = nil, py_short_q = nil }
   function st.reset(ctype)
     st.cell_type = ctype or "code"
     st.in_md_triple = nil
     st.md_has_nonblank = false
     st.py_triple = nil
+    st.py_short_q = nil
   end
   function st.header_or_triple(line)
     local inside = (st.cell_type ~= "code" and st.in_md_triple ~= nil)
-      or (st.cell_type == "code" and st.py_triple ~= nil)
+      or (st.cell_type == "code" and (st.py_triple ~= nil or st.py_short_q ~= nil))
     if not inside then
       local ctype, hint_num = M.parse_cell_header(line)
       if ctype ~= nil then
@@ -106,7 +107,7 @@ function M.new_line_scanner()
     return is_delim
   end
   function st.step_py(line)
-    st.py_triple = M.scan_python_triple(line, st.py_triple)
+    st.py_triple, st.py_short_q = M.scan_python_triple(line, st.py_triple, st.py_short_q)
     return st.py_triple
   end
   return st
@@ -137,15 +138,16 @@ end
 
 --- Scan a Python source line tracking triple-quoted string delimiters (''' or """).
 --- Ignores delimiters inside # comments or single/double short string literals.
---- Returns the still-open triple delimiter at end of line, or nil.
+--- Returns the still-open triple delimiter at end of line, or nil, plus open short quote if line-continued.
 ---@param line string
 ---@param open_delim string|nil
----@return string|nil
-function M.scan_python_triple(line, open_delim)
+---@param open_short_q string|nil
+---@return string|nil, string|nil
+function M.scan_python_triple(line, open_delim, open_short_q)
   local i = 1
   local n = #line
   local delim = open_delim
-  local short_q = nil
+  local short_q = open_short_q
 
   while i <= n do
     local ch = line:sub(i, i)
@@ -153,8 +155,17 @@ function M.scan_python_triple(line, open_delim)
       if ch == "\\" then
         i = i + 2
       elseif line:sub(i, i + 2) == delim then
+        local q = delim:sub(1, 1)
+        local run = 3
+        while i + run <= n and line:sub(i + run, i + run) == q do
+          run = run + 1
+        end
         delim = nil
-        i = i + 3
+        if run == 4 or run == 5 then
+          i = i + run
+        else
+          i = i + 3
+        end
       else
         i = i + 1
       end
@@ -182,13 +193,31 @@ function M.scan_python_triple(line, open_delim)
     end
   end
 
-  return delim
+  local cont_short = nil
+  if short_q then
+    local bs = 0
+    for k = n, 1, -1 do
+      if line:sub(k, k) == "\\" then
+        bs = bs + 1
+      else
+        break
+      end
+    end
+    if bs % 2 == 1 then
+      cont_short = short_q
+    end
+  end
+
+  return delim, cont_short
 end
 
 --- Parse raw .ipynb JSON text into an in-memory notebook table.
 ---@param raw_text string
 ---@return table|nil, string|nil
 function M.parse_ipynb(raw_text)
+  if type(raw_text) == "string" and raw_text:sub(1, 3) == "\239\187\191" then
+    raw_text = raw_text:sub(4)
+  end
   if not raw_text or raw_text:match("^%s*$") then
     return M.new(), nil
   end
@@ -368,6 +397,7 @@ function M.to_plaintext(nb)
     local body = (src == "" and not cell.had_trailing_nl) and {} or vim.split(src, "\n", { plain = true })
 
     if cell.cell_type == "code" then
+      cell._last_hint_num = cell.code_num
       table.insert(lines, string.format("# %%%% [%d]", cell.code_num))
       if #body == 0 then
         table.insert(lines, "")
@@ -379,8 +409,14 @@ function M.to_plaintext(nb)
     else
       local tag = (cell.cell_type == "markdown") and "markdown" or "raw"
       table.insert(lines, string.format("# %%%% [%s]", tag))
-      local has_dquote = src:find('"""', 1, true) ~= nil
-      local has_squote = src:find("'''", 1, true) ~= nil
+      local has_dquote, has_squote = false, false
+      for _, l in ipairs(body) do
+        if l:match('^"""%s*$') then
+          has_dquote = true
+        elseif l:match("^'''%s*$") then
+          has_squote = true
+        end
+      end
       if not has_dquote then
         table.insert(lines, '"""')
         for _, l in ipairs(body) do
@@ -398,7 +434,13 @@ function M.to_plaintext(nb)
           table.insert(lines, "# ")
         else
           for _, l in ipairs(body) do
-            table.insert(lines, l == "" and "#" or ("# " .. l))
+            if l == "" then
+              table.insert(lines, "#")
+            elseif l:match("^%%%%") then
+              table.insert(lines, "#  " .. l)
+            else
+              table.insert(lines, "# " .. l)
+            end
           end
         end
       end
@@ -444,13 +486,13 @@ local function decode_noncode_body(raw_lines)
 
   -- Case 1: triple-quoted string block """ ... """ or ''' ... '''
   if #trimmed >= 2 then
-    if trimmed[1]:match('^%s*"""%s*$') and trimmed[#trimmed]:match('^%s*"""%s*$') then
+    if trimmed[1]:match('^"""%s*$') and trimmed[#trimmed]:match('^"""%s*$') then
       local inner = {}
       for i = 2, #trimmed - 1 do
         table.insert(inner, trimmed[i])
       end
       return table.concat(inner, "\n")
-    elseif trimmed[1]:match("^%s*'''%s*$") and trimmed[#trimmed]:match("^%s*'''%s*$") then
+    elseif trimmed[1]:match("^'''%s*$") and trimmed[#trimmed]:match("^'''%s*$") then
       local inner = {}
       for i = 2, #trimmed - 1 do
         table.insert(inner, trimmed[i])
@@ -465,19 +507,28 @@ local function decode_noncode_body(raw_lines)
     end
   end
 
-  -- Case 2: # prefixed comment block
-  local all_comments = true
+  -- Case 2: # prefixed comment block (ignores ## unquoted headings; allows blank lines)
+  local all_comments, has_comment = true, false
   for _, l in ipairs(trimmed) do
-    if not l:match("^%s*#") then
-      all_comments = false
-      break
+    if l ~= "" then
+      if l:match("^%s*#$") or l:match("^%s*# ") then
+        has_comment = true
+      else
+        all_comments = false
+        break
+      end
     end
   end
-  if all_comments then
+  if all_comments and has_comment then
     local inner = {}
     for _, l in ipairs(trimmed) do
-      local stripped = l:gsub("^%s*# ?", "", 1)
-      table.insert(inner, stripped)
+      if l == "" then
+        table.insert(inner, "")
+      elseif l:match("^%s*#  %%%%") then
+        table.insert(inner, (l:gsub("^%s*#  (%%%%)", "%1", 1)))
+      else
+        table.insert(inner, (l:gsub("^%s*# ?", "", 1)))
+      end
     end
     return table.concat(inner, "\n")
   end
@@ -580,8 +631,9 @@ local function same_source(a, b)
   return (a or ""):gsub("\n+$", "") == (b or ""):gsub("\n+$", "")
 end
 
-local function match_existing_cells(parsed, old_cells)
-  local old_code_by_num, old_code_ordered, old_noncode, used_ids = {}, {}, {}, {}
+local function match_existing_cells(parsed, old_cells, deleted_cells)
+  local old_code_by_num, old_code_by_hint, dup_hint = {}, {}, {}
+  local old_code_ordered, old_noncode, used_ids = {}, {}, {}
   for _, c in ipairs(old_cells or {}) do
     if c.id and c.id ~= "" then
       used_ids[c.id] = true
@@ -590,24 +642,42 @@ local function match_existing_cells(parsed, old_cells)
       if c.code_num then
         old_code_by_num[c.code_num] = c
       end
+      if c._last_hint_num then
+        if old_code_by_hint[c._last_hint_num] then
+          dup_hint[c._last_hint_num] = true
+          old_code_by_hint[c._last_hint_num] = nil
+        elseif not dup_hint[c._last_hint_num] then
+          old_code_by_hint[c._last_hint_num] = c
+        end
+      end
       table.insert(old_code_ordered, c)
     else
       table.insert(old_noncode, c)
     end
   end
+  for _, c in ipairs(deleted_cells or {}) do
+    if c.id and c.id ~= "" then
+      used_ids[c.id] = true
+    end
+  end
 
-  local matched, used_old_code, used_old_noncode = {}, {}, {}
-  for _, only_exact in ipairs({ true, false }) do
-    for i, item in ipairs(parsed) do
-      if item.cell_type == "code" and not matched[i] and item.hint_num then
-        local cand = old_code_by_num[item.hint_num]
-        if cand and not used_old_code[cand] and (not only_exact or same_source(cand.source, item.source)) then
-          matched[i], used_old_code[cand] = cand, true
-        end
+  local matched, used_old_code, used_old_noncode, used_deleted = {}, {}, {}, {}
+
+  -- Pass 1: exact code hint_num + exact source
+  for i, item in ipairs(parsed) do
+    if item.cell_type == "code" and not matched[i] and item.hint_num then
+      local cand_h = old_code_by_hint[item.hint_num]
+      local cand_n = old_code_by_num[item.hint_num]
+      local cand = (cand_h and not used_old_code[cand_h] and same_source(cand_h.source, item.source)) and cand_h
+        or (cand_n and not used_old_code[cand_n] and same_source(cand_n.source, item.source) and cand_n)
+        or nil
+      if cand then
+        matched[i], used_old_code[cand] = cand, true
       end
     end
   end
 
+  -- Pass 2: exact source across all remaining live cells (prevents shifted headers from stealing)
   for i, item in ipairs(parsed) do
     if item.cell_type == "code" and not matched[i] then
       for _, cand in ipairs(old_code_ordered) do
@@ -621,6 +691,21 @@ local function match_existing_cells(parsed, old_cells)
         if not used_old_noncode[k] and cand.cell_type == item.cell_type and same_source(cand.source, item.source) then
           matched[i], used_old_noncode[k] = cand, true
           break
+        end
+      end
+    end
+  end
+
+  -- Pass 3: fuzzy fallback for in-place edited live cells (code _last_hint_num/code_num, then noncode count-bounded)
+  for i, item in ipairs(parsed) do
+    if item.cell_type == "code" and not matched[i] and item.hint_num then
+      local cand = old_code_by_hint[item.hint_num]
+      if cand and not used_old_code[cand] then
+        matched[i], used_old_code[cand] = cand, true
+      elseif old_code_by_hint[item.hint_num] == nil and not dup_hint[item.hint_num] then
+        local cand_n = old_code_by_num[item.hint_num]
+        if cand_n and not used_old_code[cand_n] and (cand_n._last_hint_num == nil or cand_n._last_hint_num == item.hint_num) then
+          matched[i], used_old_code[cand_n] = cand_n, true
         end
       end
     end
@@ -649,15 +734,53 @@ local function match_existing_cells(parsed, old_cells)
     end
   end
 
-  return matched, used_ids
+  -- Pass 4: graveyard restore for undone / re-pasted deleted cells (most recent first)
+  local del_list = deleted_cells or {}
+  for i, item in ipairs(parsed) do
+    if not matched[i] and (item.source or ""):match("%S") then
+      for k = #del_list, 1, -1 do
+        local cand = del_list[k]
+        if not used_deleted[k] and cand.cell_type == item.cell_type and same_source(cand.source, item.source) then
+          matched[i], used_deleted[k] = cand, true
+          break
+        end
+      end
+    end
+  end
+
+  local next_deleted = {}
+  for k, cand in ipairs(del_list) do
+    if not used_deleted[k] then
+      table.insert(next_deleted, cand)
+    end
+  end
+  local noncode_idx = 0
+  for _, c in ipairs(old_cells or {}) do
+    if c.cell_type == "code" then
+      if not used_old_code[c] then
+        table.insert(next_deleted, c)
+      end
+    else
+      noncode_idx = noncode_idx + 1
+      if not used_old_noncode[noncode_idx] then
+        table.insert(next_deleted, c)
+      end
+    end
+  end
+  local cap = math.max(256, #(old_cells or {}) + 64)
+  while #next_deleted > cap do
+    table.remove(next_deleted, 1)
+  end
+
+  return matched, used_ids, next_deleted
 end
 
 --- Parse plaintext buffer lines back into nb.cells, preserving existing cell
 --- metadata, ids, outputs, execution counts, and widget state where matched.
 function M.from_plaintext(nb, lines)
   local parsed = scan_plaintext_cells(lines)
-  local matched, used_ids = match_existing_cells(parsed, nb.cells)
-  local new_cells, ranges, code_seq = {}, {}, 0
+  local matched, used_ids, next_deleted = match_existing_cells(parsed, nb.cells, nb._deleted_cells)
+  local new_cells, ranges, assigned_ids, code_seq = {}, {}, {}, 0
   local need_cell_id = (nb.nbformat or 4) > 4 or ((nb.nbformat or 4) == 4 and (nb.nbformat_minor or 5) >= 5)
 
   for i, item in ipairs(parsed) do
@@ -673,6 +796,13 @@ function M.from_plaintext(nb, lines)
         cell.had_trailing_nl = false
       end
       cell.source = item.source
+      if cell.id and cell.id ~= "" then
+        if assigned_ids[cell.id] then
+          cell.id = need_cell_id and generate_cell_id(used_ids) or nil
+        end
+      elseif need_cell_id then
+        cell.id = generate_cell_id(used_ids)
+      end
     else
       cell = {
         cell_type = item.cell_type,
@@ -684,12 +814,18 @@ function M.from_plaintext(nb, lines)
         extra = {},
       }
     end
+    if cell.id and cell.id ~= "" then
+      assigned_ids[cell.id] = true
+      used_ids[cell.id] = true
+    end
     cell.code_num = is_code and code_seq or nil
+    cell._last_hint_num = is_code and item.hint_num or nil
     table.insert(new_cells, cell)
     ranges[i] = { start_line = item.start_line, end_line = item.end_line, cell_idx = i, code_num = cell.code_num }
   end
 
   nb.cells = new_cells
+  nb._deleted_cells = next_deleted
   return ranges
 end
 

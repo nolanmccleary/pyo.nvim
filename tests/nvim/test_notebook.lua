@@ -150,5 +150,161 @@ return function(T)
       h.assert_eq(notebook.parse_range("5", 2), nil)
       h.assert_eq(notebook.parse_range("bad", 2), nil)
     end)
+
+    it("restores deleted cell metadata via graveyard and prevents stale-header output stealing", function()
+      local nb = assert(notebook.parse_ipynb([[{
+ "cells": [
+  {"cell_type": "code", "execution_count": 1, "id": "c1", "metadata": {},
+   "outputs": [{"name": "stdout", "output_type": "stream", "text": ["OUT_A\n"]}], "source": ["a = 1\n"]},
+  {"cell_type": "code", "execution_count": 2, "id": "c2", "metadata": {},
+   "outputs": [{"name": "stdout", "output_type": "stream", "text": ["OUT_B\n"]}], "source": ["b = 2\n"]}
+ ],
+ "metadata": {},
+ "nbformat": 4,
+ "nbformat_minor": 5
+}]]))
+
+      -- Delete cell 1 -> sync -> restore cell 1 -> sync (repeated cycles)
+      for _ = 1, 2 do
+        notebook.from_plaintext(nb, { "# %% [2]", "b = 2" })
+        h.assert_eq(#nb.cells, 1)
+        h.assert_eq(nb.cells[1].id, "c2")
+        h.assert_eq(nb.cells[1].execution_count, 2)
+        h.assert_tbl_eq(nb.cells[1].outputs[1].text, { "OUT_B\n" })
+
+        notebook.from_plaintext(nb, { "# %% [1]", "a = 1", "", "# %% [2]", "b = 2" })
+        h.assert_eq(#nb.cells, 2)
+        h.assert_eq(nb.cells[1].id, "c1")
+        h.assert_eq(nb.cells[1].execution_count, 1)
+        h.assert_tbl_eq(nb.cells[1].outputs[1].text, { "OUT_A\n" })
+        h.assert_eq(nb.cells[2].id, "c2")
+        h.assert_eq(nb.cells[2].execution_count, 2)
+        h.assert_tbl_eq(nb.cells[2].outputs[1].text, { "OUT_B\n" })
+      end
+
+      -- Insert new cell above stale [1]/[2] headers and sync twice without swapping/dropping
+      local stale_lines = { "# %%", "x = 0", "", "# %% [1]", "a = 1", "", "# %% [2]", "b = 2" }
+      for _ = 1, 2 do
+        notebook.from_plaintext(nb, stale_lines)
+        h.assert_eq(#nb.cells, 3)
+        h.assert_eq(nb.cells[1].source, "x = 0")
+        h.assert_eq(#nb.cells[1].outputs, 0)
+        h.assert_eq(nb.cells[1].execution_count, nil)
+        h.assert_eq(nb.cells[2].id, "c1")
+        h.assert_eq(nb.cells[2].execution_count, 1)
+        h.assert_tbl_eq(nb.cells[2].outputs[1].text, { "OUT_A\n" })
+        h.assert_eq(nb.cells[3].id, "c2")
+        h.assert_eq(nb.cells[3].execution_count, 2)
+        h.assert_tbl_eq(nb.cells[3].outputs[1].text, { "OUT_B\n" })
+      end
+
+      -- Deleting an empty cell and adding a new empty # %% cell must not resurrect outputs/ID from graveyard
+      local nb_empty = assert(notebook.parse_ipynb([[{
+ "cells": [
+  {"cell_type": "code", "execution_count": 5, "id": "empty-old", "metadata": {},
+   "outputs": [{"name": "stdout", "output_type": "stream", "text": ["stale\n"]}], "source": []},
+  {"cell_type": "code", "execution_count": 6, "id": "keep-c", "metadata": {},
+   "outputs": [], "source": ["k = 1\n"]}
+ ],
+ "metadata": {},
+ "nbformat": 4,
+ "nbformat_minor": 5
+}]]))
+      notebook.from_plaintext(nb_empty, { "# %% [2]", "k = 1" })
+      h.assert_eq(#nb_empty.cells, 1)
+      notebook.from_plaintext(nb_empty, { "# %% [1]", "k = 1", "", "# %%", "" })
+      h.assert_eq(#nb_empty.cells, 2)
+      h.assert_true(nb_empty.cells[2].id ~= "empty-old")
+      h.assert_eq(#nb_empty.cells[2].outputs, 0)
+      h.assert_eq(nb_empty.cells[2].execution_count, nil)
+
+      h.assert_false(notebook.serialize_ipynb(nb):find("_deleted_cells", 1, true) ~= nil)
+    end)
+
+    it("handles UTF-8 BOM, dual-quote markdown with %%, parser 4-quote/continuation, edited shifted cells, and >64 graveyard", function()
+      local bom_nb = assert(notebook.parse_ipynb("\239\187\191" .. '{"cells":[{"cell_type":"code","id":"b1","metadata":{},"outputs":[],"source":"x=1"}],"metadata":{},"nbformat":4,"nbformat_minor":5}'))
+      h.assert_eq(#bom_nb.cells, 1)
+      h.assert_eq(bom_nb.cells[1].source, "x=1")
+
+      -- Markdown containing standalone """ and ''' plus %% line roundtrips as 1 markdown cell
+      local md_dual = notebook.new()
+      md_dual.cells = {
+        { cell_type = "markdown", id = "md-dual", metadata = vim.empty_dict(), source = '"""\n\'\'\'\n%% [1]\n    """\nkept' },
+      }
+      local pt_dual = notebook.to_plaintext(md_dual)
+      notebook.from_plaintext(md_dual, pt_dual)
+      h.assert_eq(#md_dual.cells, 1)
+      h.assert_eq(md_dual.cells[1].cell_type, "markdown")
+      h.assert_contains(md_dual.cells[1].source, "%% [1]")
+
+      -- Indented """ in markdown fenced code block does not close triple; unquoted ## Sub + blank fallback lines preserved
+      local md_fence = notebook.new()
+      notebook.from_plaintext(md_fence, {
+        "# %% [markdown]", '"""', "```python", '    """', "```", "# %% [9]", '"""',
+        "", "# %% [markdown]", "## Subheading",
+        "", "# %% [markdown]", "# line1", "", "# line2",
+      })
+      h.assert_eq(#md_fence.cells, 3)
+      h.assert_contains(md_fence.cells[1].source, "# %% [9]")
+      h.assert_eq(md_fence.cells[2].source, "## Subheading")
+      h.assert_eq(md_fence.cells[3].source, "line1\n\nline2")
+
+      -- scan_python_triple: 4-quote string + backslash short-string continuation
+      local sc = notebook.new_line_scanner()
+      local t1 = sc.step_py('s = """a"""" + """b"""')
+      h.assert_eq(t1, nil)
+      sc.reset("code")
+      sc.step_py('s = "hello \\')
+      h.assert_eq(sc.header_or_triple("# %% [2]"), nil)
+      sc.step_py('"""')
+      h.assert_eq(sc.py_triple, nil)
+
+      -- Inserting cell above # %% [1] then editing # %% [1] preserves c1's outputs/ID
+      local shift_nb = assert(notebook.parse_ipynb([[{
+ "cells": [
+  {"cell_type": "code", "execution_count": 4, "id": "orig-1", "metadata": {"tag": "v"},
+   "outputs": [{"name": "stdout", "output_type": "stream", "text": ["KEEP\n"]}], "source": ["a = 1\n"]}
+ ],
+ "metadata": {},
+ "nbformat": 4,
+ "nbformat_minor": 5
+}]]))
+      notebook.to_plaintext(shift_nb)
+      notebook.from_plaintext(shift_nb, { "# %%", "x = 0", "", "# %% [1]", "a = 1" })
+      notebook.from_plaintext(shift_nb, { "# %%", "x = 0", "", "# %% [1]", "a = 99" })
+      h.assert_eq(#shift_nb.cells, 2)
+      h.assert_eq(#shift_nb.cells[1].outputs, 0)
+      h.assert_eq(shift_nb.cells[2].id, "orig-1")
+      h.assert_eq(shift_nb.cells[2].execution_count, 4)
+      h.assert_tbl_eq(shift_nb.cells[2].outputs[1].text, { "KEEP\n" })
+
+      -- >64-cell unclosed docstring transient edit recovers all cells when closed
+      local big_cells = {}
+      local big_pt_open = { "# %% [1]", '"""', "oops" }
+      local big_pt_closed = {}
+      for i = 1, 70 do
+        table.insert(big_cells, {
+          cell_type = "code",
+          code_num = i,
+          id = "big-" .. i,
+          metadata = vim.empty_dict(),
+          execution_count = i,
+          outputs = { { output_type = "stream", name = "stdout", text = { "o" .. i } } },
+          source = "v" .. i .. " = " .. i,
+        })
+        if i > 1 then
+          vim.list_extend(big_pt_open, { "", "# %% [" .. i .. "]", "v" .. i .. " = " .. i })
+        end
+        vim.list_extend(big_pt_closed, { "# %% [" .. i .. "]", "v" .. i .. " = " .. i, "" })
+      end
+      local big_nb = { nbformat = 4, nbformat_minor = 5, metadata = vim.empty_dict(), cells = big_cells }
+      notebook.from_plaintext(big_nb, big_pt_open)
+      h.assert_eq(#big_nb.cells, 1)
+      notebook.from_plaintext(big_nb, big_pt_closed)
+      h.assert_eq(#big_nb.cells, 70)
+      h.assert_eq(big_nb.cells[2].id, "big-2")
+      h.assert_eq(big_nb.cells[70].id, "big-70")
+      h.assert_eq(big_nb.cells[2].execution_count, 2)
+    end)
   end)
 end

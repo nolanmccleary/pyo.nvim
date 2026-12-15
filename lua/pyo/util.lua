@@ -41,16 +41,36 @@ function M.atomic_write(path, data, mode)
       return false, tostring(mk_err)
     end
   end
+  local existing = uv.fs_stat(path)
+  local target_mode = mode or (existing and existing.mode and (existing.mode % 512)) or nil
   local tmp_path = string.format("%s.tmp.%d.%d", path, uv.os_getpid(), uv.hrtime())
-  local fd, open_err = uv.fs_open(tmp_path, "w", mode or 438)
+  local fd, open_err = uv.fs_open(tmp_path, "w", target_mode or 438)
   if not fd then
     return false, open_err
   end
-  local ok_w, write_err = uv.fs_write(fd, data, 0)
+  local total = #data
+  local offset = 0
+  local write_err = nil
+  while offset < total do
+    local chunk = offset == 0 and data or data:sub(offset + 1)
+    local n, err = uv.fs_write(fd, chunk, offset)
+    if not n or n <= 0 then
+      write_err = err or "short write"
+      break
+    end
+    offset = offset + n
+  end
+  local sync_ok, sync_err = true, nil
+  if not write_err then
+    sync_ok, sync_err = pcall(uv.fs_fsync, fd)
+  end
   local ok_c, close_err = uv.fs_close(fd)
-  if not ok_w or not ok_c then
+  if write_err or not sync_ok or not ok_c then
     pcall(uv.fs_unlink, tmp_path)
-    return false, write_err or close_err
+    return false, write_err or (not sync_ok and tostring(sync_err)) or close_err
+  end
+  if target_mode ~= nil then
+    pcall(uv.fs_chmod, tmp_path, target_mode)
   end
   local ok_r, ren_err = uv.fs_rename(tmp_path, path)
   if not ok_r then

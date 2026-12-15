@@ -121,13 +121,13 @@ def _lazy_mathtext() -> tuple[t.Any, t.Any, t.Any, t.Any] | None:
     return _MATHTEXT_MODS
 
 
-def _render_mathtext_atom(
+def _render_mathtext_atom_metrics(
     expr_s: str,
     dpi: float,
     fontsize: float,
     fg_rgb: tuple[int, int, int],
-) -> t.Any:
-    """Rasterize a single TeX expression directly to a tight RGBA Image without Figure overhead."""
+) -> tuple[t.Any, float] | None:
+    """Rasterize a single TeX expression to a tight RGBA Image and return (img, depth_px)."""
     mt_mods = _lazy_mathtext()
     if mt_mods is None:
         return None
@@ -157,7 +157,21 @@ def _render_mathtext_atom(
     rgba[..., 1] = fg_rgb[1]
     rgba[..., 2] = fg_rgb[2]
     rgba[..., 3] = alpha
-    return Image.fromarray(rgba, mode="RGBA")
+    raw_depth = float(getattr(parsed, "depth", 0.0) or 0.0)
+    bottom_trim = (arr.shape[0] - 1) - r1
+    depth_px = max(0.0, min(float(alpha.shape[0]), raw_depth - bottom_trim))
+    return Image.fromarray(rgba, mode="RGBA"), depth_px
+
+
+def _render_mathtext_atom(
+    expr_s: str,
+    dpi: float,
+    fontsize: float,
+    fg_rgb: tuple[int, int, int],
+) -> t.Any:
+    """Rasterize a single TeX expression directly to a tight RGBA Image without Figure overhead."""
+    res = _render_mathtext_atom_metrics(expr_s, dpi, fontsize, fg_rgb)
+    return res[0] if res is not None else None
 
 
 def _has_matplotlib() -> bool:
@@ -1574,9 +1588,7 @@ def _render_inline_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -
         return err
     assert ctx is not None
     key = ctx["key"]
-    cleaned_tex, _ = _extract_internal_size(str(block.get("tex", "") or ""))
-    lb_norm = _INLINE_LINEBREAK_RE.sub(lambda m: m.group(0) if m.group(1) else r"\;\;", _normalize_tex(cleaned_tex))
-    norm_tex = _AMP_ESC_RE.sub(r"\1&", lb_norm).strip()
+    norm_tex, _ = _prose_norm_inline_tex(str(block.get("tex", "") or ""))
     if not norm_tex:
         return _err_block(key, "empty inline math expression")
 
@@ -1599,6 +1611,265 @@ def _render_inline_math(block: dict[str, t.Any], cell_w: float, cell_h: float) -
     cols = min(max_cols, max(1, int(math.ceil((content.width + 2.0 * scale) / scw))))
     canvas = _center_on_canvas(content, max(1, int(round(cols * scw))), max(1, int(round(sch))))
     return _ok_block(key, canvas, cols, 1)
+
+
+_PROSE_CHUNK_RE = re.compile(r"\s+|\S+")
+
+
+def _prose_norm_inline_tex(tex: str) -> tuple[str, float]:
+    cleaned_tex, mult = _extract_internal_size(tex)
+    lb_norm = _INLINE_LINEBREAK_RE.sub(lambda m: m.group(0) if m.group(1) else r"\;\;", _normalize_tex(cleaned_tex))
+    return _AMP_ESC_RE.sub(r"\1&", lb_norm).strip(), mult
+
+
+def _wrap_prose_tokens(tokens: list[dict[str, t.Any]], max_px_w: float) -> list[list[dict[str, t.Any]]]:
+    """Group adjacent non-whitespace tokens into clusters and wrap cleanly to max_px_w."""
+    clusters: list[list[dict[str, t.Any]]] = []
+    cur_cluster: list[dict[str, t.Any]] = []
+    for tok in tokens:
+        if tok["ws"]:
+            if cur_cluster:
+                clusters.append(cur_cluster)
+                cur_cluster = []
+            clusters.append([tok])
+        else:
+            cur_cluster.append(tok)
+    if cur_cluster:
+        clusters.append(cur_cluster)
+
+    lines: list[list[dict[str, t.Any]]] = []
+    cur_line: list[dict[str, t.Any]] = []
+    cur_w = 0.0
+
+    def flush() -> None:
+        nonlocal cur_line, cur_w
+        while cur_line and cur_line[-1]["ws"]:
+            cur_line.pop()
+        if cur_line:
+            lines.append(cur_line)
+        cur_line, cur_w = [], 0.0
+
+    for cl in clusters:
+        is_ws = cl[0]["ws"]
+        cw = sum(tok["w"] for tok in cl)
+        if is_ws:
+            if cur_line:
+                cur_line.extend(cl)
+                cur_w += cw
+            continue
+        if cur_line and cur_w + cw > max_px_w:
+            flush()
+        if cw > max_px_w and len(cl) == 1 and cl[0]["t"] == "text":
+            # Break an over-wide single word by characters so it stays within max_px_w
+            t0 = cl[0]
+            buf: list[str] = []
+            bw = 0.0
+            for ch in t0["s"]:
+                chw = _measure_text_px(ch, t0["font"], t0["fb"])
+                if buf and bw + chw > max_px_w:
+                    cur_line.append({**t0, "s": "".join(buf), "w": bw})
+                    flush()
+                    buf, bw = [ch], chw
+                else:
+                    buf.append(ch)
+                    bw += chw
+            if buf:
+                cur_line.append({**t0, "s": "".join(buf), "w": bw})
+                cur_w += bw
+        else:
+            cur_line.extend(cl)
+            cur_w += cw
+
+    flush()
+    return lines
+
+
+def _safe_alpha_composite(dst: t.Any, src: t.Any, dx: int, dy: int) -> None:
+    """Alpha-composite src onto dst safely even if partially outside bounds."""
+    if dx >= dst.width or dy >= dst.height or dx + src.width <= 0 or dy + src.height <= 0:
+        return
+    sx0 = max(0, -dx)
+    sy0 = max(0, -dy)
+    sx1 = min(src.width, dst.width - dx)
+    sy1 = min(src.height, dst.height - dy)
+    if sx1 <= sx0 or sy1 <= sy0:
+        return
+    patch = src if (sx0 == 0 and sy0 == 0 and sx1 == src.width and sy1 == src.height) else src.crop((sx0, sy0, sx1, sy1))
+    dst.alpha_composite(patch, (max(0, dx), max(0, dy)))
+
+
+def _render_math_prose(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[str, t.Any]:
+    """Composite prose with inline $...$ LaTeX onto a baseline-aligned multi-row Kitty PNG."""
+    ctx, err = _prepare_math_ctx(block, cell_w, cell_h, is_inline=True)
+    if err is not None:
+        return err
+    assert ctx is not None
+    key = ctx["key"]
+    raw_runs = block.get("runs")
+    if not isinstance(raw_runs, list) or len(raw_runs) == 0:
+        return _err_block(key, "empty math_prose runs")
+
+    scale, scw, sch = ctx["scale"], ctx["scw"], ctx["sch"]
+    max_cols = max(8, min(512, int(block.get("max_cols") or 80)))
+    max_px_w = max(scw * 4.0, max_cols * scw - 4.0 * scale)
+
+    fg_rgb = ctx["fg_rgb"]
+    accent_rgb = _parse_hex_rgb(block.get("accent"), fg_rgb)
+    code_rgb = _parse_hex_rgb(block.get("code_fg"), fg_rgb)
+
+    prose_px = max(int(round(12 * scale)), int(round(sch * 0.98)))
+    reg_font, reg_fb = _load_font(
+        prose_px,
+        bold=False,
+        override_bold=block.get("font_bold"),
+        override_regular=block.get("font_regular"),
+        font_family=block.get("font_family"),
+    )
+    bold_font, bold_fb = _load_font(
+        prose_px,
+        bold=True,
+        override_bold=block.get("font_bold"),
+        override_regular=block.get("font_regular"),
+        font_family=block.get("font_family"),
+    )
+    mono_font = reg_font
+    mpl_ttf = _find_mpl_ttf_dir()
+    if mpl_ttf:
+        mf = _try_truetype(os.path.join(mpl_ttf, "DejaVuSansMono.ttf"), max(8, int(round(prose_px * 0.92))))
+        if mf is not None:
+            mono_font = mf
+
+    try:
+        prose_ascent, prose_descent = reg_font.getmetrics()
+    except (AttributeError, OSError, TypeError, ValueError):
+        prose_ascent, prose_descent = int(round(prose_px * 0.8)), int(round(prose_px * 0.25))
+
+    def style_props(style: str) -> tuple[t.Any, t.Any, tuple[int, int, int], bool, bool, bool]:
+        if style in ("bold", "bold_italic"):
+            return bold_font, bold_fb, fg_rgb, False, False, False
+        if style == "link_bold":
+            return bold_font, bold_fb, accent_rgb, True, False, False
+        if style == "link":
+            return reg_font, reg_fb, accent_rgb, True, False, False
+        if style == "code":
+            return mono_font, reg_fb, code_rgb, False, False, True
+        if style == "strike":
+            return reg_font, reg_fb, fg_rgb, False, True, False
+        return reg_font, reg_fb, fg_rgb, False, False, False
+
+    tokens: list[dict[str, t.Any]] = []
+
+    def append_text_chunks(raw_s: str, style: str = "") -> None:
+        fnt, fb, rgb, ul, strike, code_bg = style_props(style)
+        for chunk in _PROSE_CHUNK_RE.findall(raw_s):
+            tokens.append({
+                "t": "text", "s": chunk, "ws": chunk.isspace(),
+                "font": fnt, "fb": fb, "rgb": rgb,
+                "underline": ul, "strike": strike, "code_bg": code_bg,
+                "w": _measure_text_px(chunk, fnt, fb),
+                "ascent": float(prose_ascent), "descent": float(prose_descent),
+            })
+
+    for run in raw_runs:
+        if not isinstance(run, dict):
+            continue
+        rtype = run.get("t")
+        txt = str(run.get("s") or "")
+        if not txt:
+            continue
+        if rtype == "math":
+            norm_tex, mult = _prose_norm_inline_tex(txt)
+            atom_res = None
+            if norm_tex:
+                try:
+                    with _MPL_LOCK:
+                        with ctx["matplotlib"].rc_context({"mathtext.fontset": ctx["fontset"]}):
+                            atom_res = _render_mathtext_atom_metrics(norm_tex, ctx["dpi"], ctx["fontsize"] * mult, fg_rgb)
+                except Exception:
+                    atom_res = None
+            if atom_res is not None:
+                m_img, depth_px = atom_res
+                if m_img.width > max_px_w and m_img.width > 0:
+                    old_h = float(m_img.height)
+                    m_img = _fit_image(m_img, max(8, int(round(max_px_w))), max(4, m_img.height))
+                    if old_h > 0:
+                        depth_px *= float(m_img.height) / old_h
+                ascent = max(1.0, float(m_img.height) - depth_px)
+                m_pad = max(1, int(round(1.5 * scale)))
+                tokens.append({
+                    "t": "math", "ws": False, "img": m_img, "pad": m_pad,
+                    "w": float(m_img.width + 2 * m_pad), "ascent": ascent, "descent": depth_px,
+                })
+                continue
+            append_text_chunks(txt, "")
+        elif rtype == "text":
+            append_text_chunks(txt, str(run.get("style") or ""))
+
+    if not tokens:
+        return _err_block(key, "empty math_prose tokens")
+
+    lines = _wrap_prose_tokens(tokens, max_px_w)
+    if not lines:
+        return _err_block(key, "empty math_prose lines")
+
+    line_gap = max(int(round(3 * scale)), int(round(sch * 0.16)))
+    pad_v = max(int(round(2 * scale)), int(round(sch * 0.08)))
+    line_metrics: list[tuple[float, float]] = []
+    total_h = float(pad_v * 2)
+    max_line_w = 0.0
+    for idx_l, ln in enumerate(lines):
+        la = max([float(prose_ascent)] + [t_["ascent"] for t_ in ln])
+        ld = max([float(prose_descent)] + [t_["descent"] for t_ in ln])
+        line_metrics.append((la, ld))
+        total_h += la + ld + (line_gap if idx_l > 0 else 0)
+        max_line_w = max(max_line_w, sum(t_["w"] for t_ in ln))
+
+    cols = min(512, min(max_cols, max(1, int(math.ceil((max_line_w + 4.0 * scale) / scw)))))
+    rows = min(120, max(1, int(math.ceil(total_h / sch))))
+    px_w = max(1, min(8192, int(round(cols * scw))))
+    px_h = max(1, min(8192, int(round(rows * sch))))
+    canvas = Image.new("RGBA", (px_w, px_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+
+    cur_y = float(pad_v)
+    for ln, (la, ld) in zip(lines, line_metrics):
+        y_base = cur_y + la
+        cur_x = 1.0 * scale
+        for tok in ln:
+            if tok["t"] == "math":
+                _safe_alpha_composite(
+                    canvas, tok["img"],
+                    int(round(cur_x + tok.get("pad", 0))),
+                    int(round(y_base - tok["ascent"])),
+                )
+            else:
+                ty = int(round(y_base - prose_ascent))
+                by = int(round(y_base))
+                if tok["code_bg"] and not tok["ws"]:
+                    pad_c = max(1, int(round(1.5 * scale)))
+                    draw.rectangle(
+                        [(max(0, int(round(cur_x)) - pad_c), max(0, ty)),
+                         (min(px_w - 1, int(round(cur_x + tok["w"])) + pad_c), min(px_h - 1, int(round(y_base + prose_descent))))],
+                        fill=(*code_rgb, 36),
+                    )
+                fill_rgba = (*tok["rgb"], 255)
+                sx = cur_x
+                for seg, seg_font in _split_font_runs(tok["s"], tok["font"], tok["fb"]):
+                    try:
+                        draw.text((int(round(sx)), by), seg, font=seg_font, fill=fill_rgba, anchor="ls")
+                    except (ValueError, KeyError):
+                        draw.text((int(round(sx)), ty), seg, font=seg_font, fill=fill_rgba)
+                    sx += _measure_segment(seg, seg_font)
+                if tok["underline"] and not tok["ws"]:
+                    uy = min(px_h - 1, int(round(y_base + max(1.0, 2.0 * scale))))
+                    draw.line([(int(round(cur_x)), uy), (int(round(cur_x + tok["w"])), uy)], fill=fill_rgba, width=max(1, int(round(scale))))
+                if tok["strike"] and not tok["ws"]:
+                    sy = max(0, int(round(y_base - prose_ascent * 0.35)))
+                    draw.line([(int(round(cur_x)), sy), (int(round(cur_x + tok["w"])), sy)], fill=fill_rgba, width=max(1, int(round(scale))))
+            cur_x += tok["w"]
+        cur_y += la + ld + line_gap
+
+    return _ok_block(key, canvas, cols, rows)
 
 
 def _render_image(block: dict[str, t.Any], cell_w: float, cell_h: float) -> dict[str, t.Any]:
@@ -1640,6 +1911,7 @@ _RENDERERS = {
     "heading": _render_heading,
     "math": _render_math,
     "inline_math": _render_inline_math,
+    "math_prose": _render_math_prose,
     "image": _render_image,
 }
 

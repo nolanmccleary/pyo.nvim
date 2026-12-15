@@ -78,6 +78,14 @@ return function(T)
       h.assert_eq(ok_r, false)
       h.assert_true(type(err_r) == "string")
       h.assert_eq(#vim.fn.glob(aw_dir .. "/.tmp.*", false, true), 0)
+
+      -- Preserves existing file permissions (0600 -> 384)
+      local priv = aw_dir .. "/private.ipynb"
+      h.assert_true(util.atomic_write(priv, "v1", tonumber("600", 8)))
+      h.assert_eq(vim.uv.fs_stat(priv).mode % 512, tonumber("600", 8))
+      h.assert_true(util.atomic_write(priv, "v2"))
+      h.assert_eq(vim.uv.fs_stat(priv).mode % 512, tonumber("600", 8))
+      h.assert_eq(h.read_file(priv), "v2")
     end)
   end)
 end

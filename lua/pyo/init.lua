@@ -114,6 +114,7 @@ function M.setup(opts)
 
   file_au({ "BufReadCmd", "BufNewFile" }, "*.ipynb", buffer.on_buf_read)
   file_au("BufWriteCmd", "*.ipynb", buffer.on_buf_write)
+  file_au({ "FileWriteCmd", "FileAppendCmd" }, "*.ipynb", buffer.on_partial_write)
   file_au({ "BufReadPost", "BufNewFile" }, { "*.md", "*.markdown" }, buffer.attach_markdown)
   file_au("BufFilePost", "*", buffer.on_buf_rename)
 

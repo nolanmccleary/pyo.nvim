@@ -285,6 +285,18 @@ DRIVER_RENDERER_PROBES = {
     "inline_math": lambda fn: H.assert_png_ok(
         unittest.TestCase(), fn({"kind": "inline_math", "key": "im-probe", "tex": "a+b"}, 10.0, 20.0)
     ),
+    "math_prose": lambda fn: H.assert_png_ok(
+        unittest.TestCase(),
+        fn(
+            {
+                "kind": "math_prose",
+                "key": "mp-probe",
+                "runs": [{"t": "text", "s": "Let "}, {"t": "math", "s": r"\alpha + \beta"}, {"t": "text", "s": " hold."}],
+            },
+            10.0,
+            20.0,
+        ),
+    ),
     "image": _probe_render_image,
 }
 

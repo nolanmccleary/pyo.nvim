@@ -159,5 +159,60 @@ return function(T)
         h.assert_true(ln ~= nil and op.col >= 0 and op.end_col <= #ln)
       end
     end)
+
+    it("queues math_prose runs for inline $...$, renders cached rows with links/anchors, and skips currency/plain prose", function()
+      local driver = require("pyo.driver")
+      local mp_pending = {}
+      markdown.render({
+        "Plain paragraph with $5 and $10 currency only.",
+        "",
+        "See **$x$** in [Docs](#sec-id) and `code` <a id=\"anchor-x\"></a>.",
+        "",
+        "- Item $\\alpha_k$",
+        "> Quote $\\beta$",
+      }, h.md_ctx({
+        width = 80,
+        use_driver_inline_math = true,
+        latex_inline_scale = 1.5,
+        latex_inline_base_factor = 1.32,
+        math_fg = "#ece1d7",
+        link_fg = "#7f91b2",
+        code_fg = "#e49b5d",
+        quote_fg = "#85b695",
+        pending_driver_blocks = mp_pending,
+      }))
+
+      h.assert_eq(#mp_pending, 3)
+      h.assert_eq(mp_pending[1].kind, "math_prose")
+      h.assert_eq(mp_pending[1].scale, 1.5)
+      h.assert_eq(mp_pending[1].code_fg, "#e49b5d")
+      h.assert_eq(mp_pending[1].runs[1].s, "See ")
+      h.assert_eq(mp_pending[1].runs[2].t, "math")
+      h.assert_eq(mp_pending[1].runs[2].s, "x")
+      h.assert_eq(mp_pending[2].kind, "math_prose")
+      h.assert_eq(mp_pending[2].max_cols, 78) -- bullet prefix "• " deducts 2 cols
+      h.assert_eq(mp_pending[3].fg, "#85b695") -- blockquote uses quote_fg
+
+      h.with_kitty_transport(function()
+        h.patch(driver, "get_cached", function(_k)
+          return { ok = true, png_b64 = h.DUMMY_PNG_1X1_B64, cols = 20, rows = 2, px_w = 200, px_h = 44 }
+        end)
+        local cctx = h.md_ctx({
+          bufnr = vim.api.nvim_get_current_buf(),
+          width = 80,
+          cell_w = 10,
+          cell_h = 22,
+          use_driver_inline_math = true,
+          latex_inline_scale = 1.5,
+          pending_driver_blocks = {},
+        })
+        markdown.render({ '> Quoted $x$ with [Link](./a.md) <a id="q-anc"></a>' }, cctx)
+        h.assert_eq(#cctx.pending_driver_blocks, 0)
+        h.assert_eq(#cctx.lines, 2)
+        h.assert_eq(cctx.link_lines[1], "./a.md")
+        h.assert_eq(cctx.link_lines[2], "./a.md")
+        h.assert_eq(cctx.anchors["q-anc"], 1)
+      end)
+    end)
   end)
 end

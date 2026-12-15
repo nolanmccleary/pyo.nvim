@@ -418,34 +418,39 @@ local function find_backend_client(entry, method)
   return best_client
 end
 
+local function edits_touch_noncode(mask, edits)
+  if type(mask) ~= "table" or type(edits) ~= "table" then
+    return false
+  end
+  for _, te in ipairs(edits) do
+    if type(te) == "table" and type(te.range) == "table" then
+      local s = tonumber((te.range.start or {}).line) or 0
+      local e_tbl = te.range["end"] or {}
+      local e = tonumber(e_tbl.line) or s
+      local e_ch = tonumber(e_tbl.character) or 0
+      local last = (e > s and e_ch == 0) and (e - 1) or e
+      for ln = s, last do
+        if mask[ln + 1] ~= true then
+          return true
+        end
+      end
+      if e > s and e_ch == 0 and mask[e + 1] ~= true
+        and type(te.newText) == "string" and te.newText ~= "" and te.newText:sub(-1) ~= "\n" then
+        return true
+      end
+    end
+  end
+  return false
+end
+
 local function edit_touches_noncode(entry, edit)
   if type(edit) ~= "table" or not entry or not entry.code_mask then
     return false
   end
   local mask = entry.code_mask
-  local function bad_edits(edits)
-    if type(edits) ~= "table" then
-      return false
-    end
-    for _, te in ipairs(edits) do
-      if type(te) == "table" and type(te.range) == "table" then
-        local s = tonumber((te.range.start or {}).line) or 0
-        local e_tbl = te.range["end"] or {}
-        local e = tonumber(e_tbl.line) or s
-        local e_ch = tonumber(e_tbl.character) or 0
-        local last = (e > s and e_ch == 0) and (e - 1) or e
-        for ln = s, last do
-          if mask[ln + 1] ~= true then
-            return true
-          end
-        end
-      end
-    end
-    return false
-  end
   if type(edit.changes) == "table" then
     for uri, edits in pairs(edit.changes) do
-      if (uri == entry.src_uri or uri == entry.virt_uri) and bad_edits(edits) then
+      if (uri == entry.src_uri or uri == entry.virt_uri) and edits_touch_noncode(mask, edits) then
         return true
       end
     end
@@ -454,7 +459,7 @@ local function edit_touches_noncode(entry, edit)
     for _, dc in ipairs(edit.documentChanges) do
       if type(dc) == "table" and type(dc.textDocument) == "table" then
         local uri = dc.textDocument.uri
-        if (uri == entry.src_uri or uri == entry.virt_uri) and bad_edits(dc.edits) then
+        if (uri == entry.src_uri or uri == entry.virt_uri) and edits_touch_noncode(mask, dc.edits) then
           return true
         end
       end
@@ -463,9 +468,30 @@ local function edit_touches_noncode(entry, edit)
   return false
 end
 
+local function sanitize_completion_item(mask, item)
+  if type(item) ~= "table" then
+    return
+  end
+  if type(item.additionalTextEdits) == "table" and edits_touch_noncode(mask, item.additionalTextEdits) then
+    item.additionalTextEdits = nil
+  end
+  if type(item.textEdit) == "table" and edits_touch_noncode(mask, { item.textEdit }) then
+    item.textEdit = nil
+  end
+end
+
 local function filter_safe_result(entry, method, mapped)
   if mapped == nil or mapped == vim.NIL then
     return nil, mapped
+  end
+  if method == "textDocument/codeAction"
+    or method == "codeAction/resolve"
+    or method == "textDocument/rename"
+    or method == "textDocument/completion"
+    or method == "completionItem/resolve" then
+    if entry and entry.src_buf and vim.api.nvim_buf_is_valid(entry.src_buf) then
+      M.sync(entry.src_buf, false)
+    end
   end
   if (method == "textDocument/codeAction" or method == "codeAction/resolve") and type(mapped) == "table" then
     if mapped[1] ~= nil or vim.islist(mapped) then
@@ -483,6 +509,15 @@ local function filter_safe_result(entry, method, mapped)
     if edit_touches_noncode(entry, mapped) then
       return { code = -32602, message = "pyo: rename blocked across notebook cell header or markdown line" }, nil
     end
+  elseif method == "textDocument/completion" and type(mapped) == "table" and entry and entry.code_mask then
+    local items = type(mapped.items) == "table" and mapped.items or (vim.islist(mapped) and mapped or nil)
+    if items then
+      for _, item in ipairs(items) do
+        sanitize_completion_item(entry.code_mask, item)
+      end
+    end
+  elseif method == "completionItem/resolve" and type(mapped) == "table" and entry and entry.code_mask then
+    sanitize_completion_item(entry.code_mask, mapped)
   end
   return nil, mapped
 end

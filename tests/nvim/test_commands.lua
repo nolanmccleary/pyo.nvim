@@ -23,16 +23,31 @@ return function(T)
       h.assert_eq(buffer.get_latex_scale(), 1.5)
       h.assert_false(cmd.set_latex_scale("1 2 3"))
 
-      -- Per-block :Jsl <index> <size> on a buffer with math
+      -- Per-block :Jsl <index> <size> followed by indexless :Jsl <size> resets overrides
       local tmp = h.mk_tmp_dir("jsl")
       local nb_p = h.write_nb(tmp .. "/math.ipynb", {
-        { cell_type = "markdown", id = "m1", metadata = {}, source = { "$$a = b$$\n" } },
+        { cell_type = "markdown", id = "m1", metadata = {}, source = { "$$a = b$$\n", "\n", "$$c = d$$\n" } },
       })
       vim.cmd("edit " .. vim.fn.fnameescape(nb_p))
+      local cur_st = buffer.get_state(vim.api.nvim_get_current_buf())
       h.assert_true(cmd.set_latex_scale("1 2.0"))
-      h.assert_eq(buffer.get_state(vim.api.nvim_get_current_buf()).latex_sizes[1], 2.0)
+      h.assert_eq(cur_st.latex_sizes[1], 2.0)
       h.assert_false(cmd.set_latex_scale("abc 2.0"))
       h.assert_false(cmd.set_latex_scale("99 2.0"))
+
+      h.assert_true(cmd.set_latex_scale("1.2"))
+      h.assert_eq(buffer.get_latex_scale(), 1.2)
+      h.assert_eq(cur_st.latex_sizes[1], nil)
+      local d_pending = {}
+      markdown.render({ "$$a = b$$", "", "$$c = d$$" }, h.md_ctx({
+        use_driver_math = true,
+        latex_default_scale = buffer.get_latex_scale(),
+        latex_overrides = cur_st.latex_sizes,
+        pending_driver_blocks = d_pending,
+      }))
+      h.assert_eq(#d_pending, 2)
+      h.assert_eq(d_pending[1].scale, 1.2)
+      h.assert_eq(d_pending[2].scale, 1.2)
 
       -- :Jsi validation + markdown spec plumbing
       h.assert_eq(pyo.config.latex.inline_default_scale, 1.0)

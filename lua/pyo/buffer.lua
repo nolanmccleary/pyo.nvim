@@ -393,9 +393,36 @@ local function open_link(state, raw_url)
   vim.cmd.edit(vim.fn.fnameescape(abs_path))
 end
 
+local function apply_pending_header_rewrite(bufnr, state)
+  if not state or not state.needs_header_rewrite or states[bufnr] ~= state then
+    return false
+  end
+  state.needs_header_rewrite = nil
+  if not (state.kind == "ipynb" and state.nb and vim.api.nvim_buf_is_valid(bufnr) and vim.api.nvim_buf_is_loaded(bufnr)) then
+    return false
+  end
+  local pt, pt_ranges = notebook.to_plaintext(state.nb)
+  if vim.bo[bufnr].modifiable then
+    local cur = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+    if not vim.deep_equal(cur, pt) then
+      local was_mod = vim.bo[bufnr].modified
+      vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, pt)
+      vim.bo[bufnr].modified = was_mod
+    end
+  end
+  state.plaintext_ranges = pt_ranges
+  lsp_bridge.sync(bufnr, false)
+  render.render_plaintext_stubs(bufnr, state)
+  return true
+end
+
 function M.sync_from_plaintext(src_buf)
   local state = states[src_buf]
-  if state and state.kind == "ipynb" and vim.api.nvim_buf_is_valid(src_buf) then
+  if state and state.needs_header_rewrite then
+    apply_pending_header_rewrite(src_buf, state)
+    return
+  end
+  if state and state.kind == "ipynb" and vim.api.nvim_buf_is_valid(src_buf) and vim.api.nvim_buf_is_loaded(src_buf) then
     state.plaintext_ranges = notebook.from_plaintext(state.nb, vim.api.nvim_buf_get_lines(src_buf, 0, -1, false))
   end
 end
@@ -844,6 +871,56 @@ local function ensure_preview_buf(src_buf, state)
   return pbuf
 end
 
+local function undofile_path_for(filepath)
+  if type(filepath) ~= "string" or filepath == "" then
+    return ""
+  end
+  local ok, uf = pcall(vim.fn.undofile, vim.fn.fnamemodify(filepath, ":p"))
+  return (ok and type(uf) == "string") and uf or ""
+end
+
+local function read_undofile(bufnr, filepath)
+  if not vim.bo[bufnr].undofile then
+    return
+  end
+  local uf = undofile_path_for(filepath)
+  if uf == "" or vim.fn.filereadable(uf) ~= 1 then
+    return
+  end
+  vim.api.nvim_buf_call(bufnr, function()
+    pcall(vim.cmd, "silent! rundo " .. vim.fn.fnameescape(uf))
+  end)
+end
+
+local function write_undofile(bufnr, filepath)
+  if not vim.bo[bufnr].undofile then
+    return
+  end
+  local uf = undofile_path_for(filepath)
+  if uf == "" then
+    return
+  end
+  vim.api.nvim_buf_call(bufnr, function()
+    local ut = vim.fn.undotree()
+    if not ut or (ut.seq_last or 0) == 0 then
+      return
+    end
+    local dir = vim.fn.fnamemodify(uf, ":h")
+    if dir ~= "" and vim.fn.isdirectory(dir) == 0 then
+      pcall(vim.fn.mkdir, dir, "p")
+    end
+    pcall(vim.cmd, "silent! wundo! " .. vim.fn.fnameescape(uf))
+  end)
+end
+
+local function flush_pending_undofile(bufnr, state)
+  if state and state.kind == "ipynb" and state.undofile_pending_sync
+    and vim.api.nvim_buf_is_valid(bufnr) and not vim.bo[bufnr].modified then
+    state.undofile_pending_sync = false
+    write_undofile(bufnr, state.filepath)
+  end
+end
+
 local function attach_sync_autocmds(src_buf, state)
   local aug = vim.api.nvim_create_augroup("PyoSync_" .. src_buf, { clear = true })
 
@@ -888,6 +965,16 @@ local function attach_sync_autocmds(src_buf, state)
       if states[src_buf] == state then
         stop_timer_field(state, "sync_timer")
         flush_sync()
+      end
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("BufUnload", {
+    group = aug,
+    buffer = src_buf,
+    callback = function()
+      if states[src_buf] == state then
+        flush_pending_undofile(src_buf, state)
       end
     end,
   })
@@ -955,6 +1042,22 @@ local function lock_failed_read_buf(bufnr)
   vim.bo[bufnr].modified = false
 end
 
+local function stat_disk_sig(path)
+  local st = type(path) == "string" and path ~= "" and vim.uv.fs_stat(path) or nil
+  if not st or not st.mtime then
+    return nil
+  end
+  return { sec = st.mtime.sec, nsec = st.mtime.nsec, size = st.size }
+end
+
+local function is_file_readonly(path)
+  if vim.fn.has("win32") == 1 or type(path) ~= "string" or path == "" then
+    return false
+  end
+  local ok, writable = pcall(vim.uv.fs_access, path, "W")
+  return ok and writable == false
+end
+
 local function convert_markdown_lines_to_nb(lines)
   local nb = notebook.new()
   local has_headers = false
@@ -970,27 +1073,46 @@ local function convert_markdown_lines_to_nb(lines)
   local md_src = table.concat(lines or {}, "\n")
   if md_src ~= "" then
     nb.cells = {{ cell_type = "markdown", metadata = vim.empty_dict(), source = md_src, outputs = {}, status = "idle", extra = {} }}
+    return nb, notebook.from_plaintext(nb, notebook.to_plaintext(nb))
   end
   local ranges = { { start_line = 1, end_line = math.max(1, #(lines or {})), cell_idx = 1, code_num = nil } }
   return nb, ranges
 end
 
+function M.on_partial_write(_bufnr, filepath)
+  vim.notify(
+    "pyo: refusing partial/append write to .ipynb (use :w for full notebook save): " .. tostring(filepath or ""),
+    vim.log.levels.ERROR
+  )
+end
+
 function M.on_buf_read(bufnr, filepath)
-  local prev_ro = vim.bo[bufnr].readonly and (vim.b[bufnr].pyo_read_failed ~= true)
-  vim.b[bufnr].pyo_read_failed = nil
+  local prev = states[bufnr]
   local raw = ""
+  local norm_path = canonical_path(filepath)
   local fstat = vim.uv.fs_stat(filepath)
   local exists = (fstat ~= nil) or (vim.fn.filereadable(filepath) == 1)
+  local prev_ro = (vim.bo[bufnr].readonly and (vim.b[bufnr].pyo_read_failed ~= true))
+    or (exists and is_file_readonly(norm_path))
+  vim.b[bufnr].pyo_read_failed = nil
+
+  local function fail_read(msg)
+    if prev == nil then
+      lock_failed_read_buf(bufnr)
+    else
+      vim.b[bufnr].pyo_read_failed = true
+    end
+    vim.notify(msg, vim.log.levels.ERROR)
+  end
+
   if fstat and fstat.type == "directory" then
-    lock_failed_read_buf(bufnr)
-    vim.notify("pyo: cannot open directory as notebook: " .. filepath, vim.log.levels.ERROR)
+    fail_read("pyo: cannot open directory as notebook: " .. filepath)
     return
   end
   if exists then
     local f, err = io.open(filepath, "rb")
     if not f then
-      lock_failed_read_buf(bufnr)
-      vim.notify("pyo: failed to read " .. filepath .. ": " .. tostring(err), vim.log.levels.ERROR)
+      fail_read("pyo: failed to read " .. filepath .. ": " .. tostring(err))
       return
     end
     raw = f:read("*a") or ""
@@ -999,37 +1121,83 @@ function M.on_buf_read(bufnr, filepath)
 
   local nb, perr = notebook.parse_ipynb(raw)
   if not nb then
-    lock_failed_read_buf(bufnr)
-    vim.notify("pyo: " .. tostring(perr), vim.log.levels.ERROR)
+    fail_read("pyo: " .. tostring(perr))
     return
   end
 
-  local prev = states[bufnr]
+  local prev_entries = vim.api.nvim_buf_call(bufnr, function()
+    return #((vim.fn.undotree() or {}).entries or {})
+  end)
+  local is_initial_load = (prev == nil) or (prev_entries == 0)
   if prev then
     stop_timer_field(prev, "sync_timer")
+  end
+  if not is_initial_load and prev and prev.nb then
+    local archived = {}
+    for _, c in ipairs(prev.nb._deleted_cells or {}) do
+      table.insert(archived, c)
+    end
+    for _, c in ipairs(prev.nb.cells or {}) do
+      table.insert(archived, c)
+    end
+    local cap = math.max(256, #(prev.nb.cells or {}) + 64)
+    while #archived > cap do
+      table.remove(archived, 1)
+    end
+    nb._deleted_cells = archived
   end
 
   local state = prev or new_state("ipynb", bufnr, filepath, {
     widget_lines = {},
     pending_clear = {},
+    active_cell_ids = {},
     saved_wrap_by_win = {},
   })
   state.kind, state.bufnr, state.filepath = "ipynb", bufnr, filepath
-  state.norm_path, state.nb, state.preview_ranges, state.pending_clear = canonical_path(filepath), nb, {}, {}
+  state.norm_path, state.nb, state.preview_ranges, state.pending_clear = norm_path, nb, {}, {}
+  state.active_cell_ids = state.active_cell_ids or {}
+  state.disk_sig = exists and stat_disk_sig(norm_path) or nil
   states[bufnr] = state
   last_editing_buf = bufnr
 
   local lines, ranges = notebook.to_plaintext(nb)
   state.plaintext_ranges = ranges
 
-  local ul = vim.bo[bufnr].undolevels
-  vim.bo[bufnr].undolevels = -1
-  vim.bo[bufnr].modifiable = true
-  vim.bo[bufnr].readonly = false
-  vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
-  vim.bo[bufnr].undolevels = ul
-  vim.bo[bufnr].readonly = prev_ro
-  vim.bo[bufnr].modified = false
+  if is_initial_load then
+    local ul = vim.bo[bufnr].undolevels
+    vim.bo[bufnr].undolevels = -1
+    vim.bo[bufnr].modifiable = true
+    vim.bo[bufnr].readonly = false
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
+    vim.bo[bufnr].undolevels = ul
+    vim.bo[bufnr].modified = false
+    if exists then
+      read_undofile(bufnr, filepath)
+    end
+    vim.bo[bufnr].readonly = prev_ro
+    vim.bo[bufnr].modified = false
+  else
+    local saved_marks = {}
+    for code = 97, 122 do
+      local ch = string.char(code)
+      local pos = vim.api.nvim_buf_get_mark(bufnr, ch)
+      if type(pos) == "table" and (pos[1] or 0) > 0 then
+        saved_marks[ch] = pos
+      end
+    end
+    local cur_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+    vim.bo[bufnr].modifiable = true
+    vim.bo[bufnr].readonly = false
+    if not vim.deep_equal(cur_lines, lines) then
+      vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
+    end
+    for ch, pos in pairs(saved_marks) do
+      local row = math.max(1, math.min(pos[1], #lines))
+      pcall(vim.api.nvim_buf_set_mark, bufnr, ch, row, pos[2] or 0, {})
+    end
+    vim.bo[bufnr].readonly = prev_ro
+    vim.bo[bufnr].modified = false
+  end
   lsp_bridge.attach(bufnr, filepath, lines)
   vim.bo[bufnr].filetype = "python"
 
@@ -1064,12 +1232,20 @@ function M.on_buf_rename(bufnr, new_path)
     if state.kind ~= "ipynb" then
       local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
       local nb, ranges = convert_markdown_lines_to_nb(lines)
+      local pt = notebook.to_plaintext(nb)
       state.kind = "ipynb"
       state.nb = nb
       state.plaintext_ranges = ranges
       state.pending_clear = state.pending_clear or {}
+      state.active_cell_ids = state.active_cell_ids or {}
       lsp_bridge.attach(bufnr, new_path, lines)
       vim.bo[bufnr].filetype = "python"
+      if not vim.deep_equal(lines, pt) then
+        state.needs_header_rewrite = true
+        vim.schedule(function()
+          apply_pending_header_rewrite(bufnr, state)
+        end)
+      end
     else
       lsp_bridge.rename(bufnr, new_path)
     end
@@ -1102,17 +1278,23 @@ function M.on_buf_rename(bufnr, new_path)
 end
 
 function M.on_buf_write(bufnr, filepath)
-  if vim.b[bufnr].pyo_read_failed then
-    vim.notify("pyo: refusing to overwrite file after failed .ipynb read/parse", vim.log.levels.ERROR)
-    return
-  end
   local state = states[bufnr]
   local buf_name = vim.api.nvim_buf_get_name(bufnr)
   local buf_norm = (buf_name ~= "") and canonical_path(buf_name) or ""
   local write_norm = canonical_path(filepath)
   local is_copy_write = (buf_norm ~= "" and write_norm ~= buf_norm)
+  local force = (vim.v.cmdbang == 1)
+
+  if vim.b[bufnr].pyo_read_failed and not is_copy_write then
+    vim.notify("pyo: refusing to overwrite file after failed .ipynb read/parse", vim.log.levels.ERROR)
+    return
+  end
 
   if is_copy_write then
+    if not force and write_norm ~= "" and vim.uv.fs_stat(write_norm) ~= nil and is_file_readonly(write_norm) then
+      vim.notify("pyo: target file is readonly (add ! to override): " .. filepath, vim.log.levels.ERROR)
+      return
+    end
     local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
     local snap_nb
     if state and state.kind == "ipynb" and state.nb then
@@ -1125,7 +1307,7 @@ function M.on_buf_write(bufnr, filepath)
       notebook.from_plaintext(snap_nb, lines)
     end
     local json_text = notebook.serialize_ipynb(snap_nb)
-    local wok, werr = util.atomic_write(canonical_path(filepath), json_text)
+    local wok, werr = util.atomic_write(write_norm, json_text)
     if not wok then
       vim.notify("pyo: failed writing " .. filepath .. ": " .. tostring(werr), vim.log.levels.ERROR)
       return
@@ -1134,8 +1316,33 @@ function M.on_buf_write(bufnr, filepath)
     return
   end
 
+  if not force and (vim.bo[bufnr].readonly or (write_norm ~= "" and vim.uv.fs_stat(write_norm) ~= nil and is_file_readonly(write_norm))) then
+    vim.notify("pyo: 'readonly' option is set (add ! to override): " .. filepath, vim.log.levels.ERROR)
+    return
+  end
+
+  if not force and state and state.disk_sig and write_norm == state.norm_path then
+    local cur_sig = stat_disk_sig(write_norm)
+    if cur_sig and (cur_sig.sec ~= state.disk_sig.sec or cur_sig.nsec ~= state.disk_sig.nsec or cur_sig.size ~= state.disk_sig.size) then
+      vim.notify(
+        "pyo: file changed on disk since reading (use :w! to overwrite or :e! to reload): " .. filepath,
+        vim.log.levels.ERROR
+      )
+      return
+    end
+  end
+
   if not state then
-    local nb = notebook.new()
+    local nb = nil
+    if write_norm ~= "" and vim.uv.fs_stat(write_norm) ~= nil then
+      local f = io.open(write_norm, "rb")
+      if f then
+        local disk_raw = f:read("*a") or ""
+        f:close()
+        nb = notebook.parse_ipynb(disk_raw)
+      end
+    end
+    nb = nb or notebook.new()
     local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
     local ranges = notebook.from_plaintext(nb, lines)
     state = new_state("ipynb", bufnr, filepath, {
@@ -1145,6 +1352,8 @@ function M.on_buf_write(bufnr, filepath)
       preview_ranges = {},
       widget_lines = {},
       pending_clear = {},
+      active_cell_ids = {},
+      disk_sig = stat_disk_sig(write_norm),
       saved_wrap_by_win = {},
     })
     states[bufnr] = state
@@ -1161,20 +1370,52 @@ function M.on_buf_write(bufnr, filepath)
     if not state or state.kind ~= "ipynb" then
       return
     end
+    if state.needs_header_rewrite then
+      apply_pending_header_rewrite(bufnr, state)
+    end
   else
     if write_norm ~= "" and write_norm ~= state.norm_path then
       M.on_buf_rename(bufnr, filepath)
     end
-    M.sync_from_plaintext(bufnr)
+    if state.needs_header_rewrite then
+      apply_pending_header_rewrite(bufnr, state)
+    else
+      M.sync_from_plaintext(bufnr)
+    end
+  end
+
+  if state.kind == "ipynb" and vim.bo[bufnr].modifiable and state.nb then
+    local canon_lines, canon_ranges = notebook.to_plaintext(state.nb)
+    vim.api.nvim_buf_call(bufnr, function()
+      local ut = vim.fn.undotree()
+      local cur_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+      if ut and (ut.seq_last or 0) > 0 and ut.seq_cur == ut.seq_last and not vim.deep_equal(cur_lines, canon_lines) then
+        local view = (vim.api.nvim_get_current_buf() == bufnr) and vim.fn.winsaveview() or nil
+        pcall(vim.cmd, "undojoin")
+        vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, canon_lines)
+        state.plaintext_ranges = canon_ranges
+        if view then
+          pcall(vim.fn.winrestview, view)
+        end
+      end
+    end)
   end
 
   local json_text = notebook.serialize_ipynb(state.nb)
-  local wok, werr = util.atomic_write(canonical_path(filepath), json_text)
+  local wok, werr = util.atomic_write(write_norm, json_text)
   if not wok then
     vim.notify("pyo: failed writing " .. filepath .. ": " .. tostring(werr), vim.log.levels.ERROR)
     return
   end
+  state.disk_sig = stat_disk_sig(write_norm)
   vim.bo[bufnr].modified = false
+  write_undofile(bufnr, filepath)
+  state.undofile_pending_sync = true
+  vim.schedule(function()
+    if states[bufnr] == state then
+      flush_pending_undofile(bufnr, state)
+    end
+  end)
   vim.api.nvim_exec_autocmds("BufWritePost", { buffer = bufnr, modeline = false })
   vim.notify("pyo: wrote " .. vim.fn.fnamemodify(filepath, ":~:."), vim.log.levels.INFO)
 end
@@ -1389,6 +1630,9 @@ function M.set_latex_scale(size)
     return
   end
   latex_default_scale = clamped
+  for _, st in pairs(states) do
+    st.latex_sizes = {}
+  end
   rerender_visible_previews()
 end
 
@@ -1440,6 +1684,7 @@ function M.on_buf_unload(bufnr)
   if not state then
     return
   end
+  flush_pending_undofile(bufnr, state)
   stop_timer_field(state, "sync_timer")
   stop_timer_field(state, "preview_timer")
   stop_widget_timers(state)
@@ -1475,6 +1720,18 @@ local function find_buffers_for_notebook(notebook_path)
   return out
 end
 
+local function find_cell_by_id(nb, cell_id)
+  if not nb or not cell_id then
+    return nil
+  end
+  for _, c in ipairs(nb.cells or {}) do
+    if c.id == cell_id then
+      return c
+    end
+  end
+  return nil
+end
+
 local function reset_running_cells(notebook_path, force_refresh)
   local list
   if notebook_path then
@@ -1492,6 +1749,7 @@ local function reset_running_cells(notebook_path, force_refresh)
     local changed = (force_refresh == true)
     if force_refresh then
       st.pending_clear = {}
+      st.active_cell_ids = {}
     end
     for _, cell in ipairs((st.nb and st.nb.cells) or {}) do
       if cell.status == "running" then
@@ -1500,6 +1758,7 @@ local function reset_running_cells(notebook_path, force_refresh)
       end
     end
     if changed then
+      st.active_cell_ids = {}
       render.render_plaintext_stubs(entry.bufnr, st)
       if preview_visible(st) then
         render_preview(entry.bufnr, st, nil)
@@ -1511,7 +1770,18 @@ end
 local function handle_cell_event(ev, kind)
   for _, entry in ipairs(find_buffers_for_notebook(ev.notebook)) do
     local st, src_buf = entry.state, entry.bufnr
-    local cell = ev.cell_num and notebook.get_code_cell(st.nb, ev.cell_num) or nil
+    st.active_cell_ids = st.active_cell_ids or {}
+    local cell = nil
+    if kind == "cell_status" and ev.status == "running" then
+      cell = ev.cell_num and notebook.get_code_cell(st.nb, ev.cell_num) or nil
+      if cell and cell.id and ev.cell_num then
+        st.active_cell_ids[ev.cell_num] = cell.id
+      end
+    else
+      local cid = ev.cell_num and st.active_cell_ids[ev.cell_num] or nil
+      cell = (cid and find_cell_by_id(st.nb, cid))
+        or (ev.cell_num and notebook.get_code_cell(st.nb, ev.cell_num) or nil)
+    end
     if cell then
       local updated, dirtied = false, false
       if kind == "cell_status" then
@@ -1520,6 +1790,7 @@ local function handle_cell_event(ev, kind)
           cell.elapsed_ms = nil
           st.pending_clear[ev.cell_num] = true
         else
+          st.active_cell_ids[ev.cell_num] = nil
           if st.pending_clear[ev.cell_num] then
             cell.outputs, st.pending_clear[ev.cell_num] = {}, nil
           end

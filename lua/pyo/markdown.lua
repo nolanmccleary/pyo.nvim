@@ -664,7 +664,40 @@ local function match_inline_dollar(text, start_i)
   return inner, close_i
 end
 
-local function inline_append_str(st, s, hl, prio)
+local HL_TO_STYLE = {
+  PyoMdBold = "bold",
+  PyoMdItalic = "italic",
+  PyoMdBoldItalic = "bold_italic",
+  PyoMdCode = "code",
+  PyoMdLink = "link",
+  PyoMdLinkBold = "link_bold",
+  PyoMdStrike = "strike",
+}
+
+local function push_text_run(runs, s, style)
+  if not runs or s == "" then
+    return
+  end
+  local last = runs[#runs]
+  if last and last.t == "text" and last.style == style then
+    last.s = last.s .. s
+  else
+    table.insert(runs, { t = "text", s = s, style = style })
+  end
+end
+
+local function merge_nested_hl(base_hl, child_hl)
+  if base_hl == "PyoMdLink" and child_hl == "PyoMdBold" then
+    return "PyoMdLinkBold", 212
+  elseif base_hl == "PyoMdBold" and child_hl == "PyoMdItalic" then
+    return "PyoMdBoldItalic", 212
+  elseif base_hl == "PyoMdBoldItalic" and child_hl == "PyoMdLink" then
+    return "PyoMdLinkBold", 212
+  end
+  return child_hl, nil
+end
+
+local function inline_append_str(st, s, hl, prio, skip_run)
   if s == "" then
     return
   end
@@ -674,12 +707,16 @@ local function inline_append_str(st, s, hl, prio)
   if hl then
     table.insert(st.spans, { col = start_b, end_col = st.out_len, hl = hl, priority = prio or 210 })
   end
+  if st.collect_runs and not skip_run then
+    push_text_run(st.runs, s, hl and HL_TO_STYLE[hl] or nil)
+  end
 end
 
 local function inline_append_nested(st, raw_inner, base_hl, base_prio, child_ctx)
   local start_b = st.out_len
+  local eff_ctx = st.collect_runs and vim.tbl_extend("force", child_ctx or {}, { collect_runs = true }) or child_ctx
   local child = (st.depth < 2)
-    and M.parse_inline(raw_inner, st.ref_defs, st.depth + 1, child_ctx)
+    and M.parse_inline(raw_inner, st.ref_defs, st.depth + 1, eff_ctx)
     or { text = raw_inner, spans = {}, links = {}, inline_anchors = {}, atomic_spans = {} }
   local ctxt = child.text or ""
   if ctxt == "" then
@@ -691,15 +728,31 @@ local function inline_append_nested(st, raw_inner, base_hl, base_prio, child_ctx
     table.insert(st.spans, { col = start_b, end_col = st.out_len, hl = base_hl, priority = base_prio or 210 })
   end
   for _, sp in ipairs(child.spans or {}) do
-    local hl, prio = sp.hl, sp.priority or 212
-    if base_hl == "PyoMdLink" and hl == "PyoMdBold" then
-      hl, prio = "PyoMdLinkBold", 212
-    elseif base_hl == "PyoMdBold" and hl == "PyoMdItalic" then
-      hl, prio = "PyoMdBoldItalic", 212
-    elseif base_hl == "PyoMdBoldItalic" and hl == "PyoMdLink" then
-      hl, prio = "PyoMdLinkBold", 212
+    local hl, prio = merge_nested_hl(base_hl, sp.hl)
+    table.insert(st.spans, { col = start_b + sp.col, end_col = start_b + sp.end_col, hl = hl, priority = prio or sp.priority or 212 })
+  end
+  if st.collect_runs then
+    if child.has_inline_math then
+      st.has_inline_math = true
     end
-    table.insert(st.spans, { col = start_b + sp.col, end_col = start_b + sp.end_col, hl = hl, priority = prio })
+    local base_style = base_hl and HL_TO_STYLE[base_hl] or nil
+    for _, r in ipairs(child.runs or { { t = "text", s = ctxt } }) do
+      if r.t == "math" then
+        table.insert(st.runs, r)
+      else
+        local r_style = r.style
+        if base_hl and r.style then
+          local c_hl = nil
+          for k, v in pairs(HL_TO_STYLE) do
+            if v == r.style then c_hl = k; break end
+          end
+          if c_hl then
+            r_style = HL_TO_STYLE[merge_nested_hl(base_hl, c_hl)] or r.style
+          end
+        end
+        push_text_run(st.runs, r.s, r_style or base_style)
+      end
+    end
   end
   for _, lk in ipairs(child.links or {}) do
     table.insert(st.links, { label = lk.label, url = lk.url, col = start_b + lk.col, end_col = start_b + lk.end_col })
@@ -728,6 +781,13 @@ local function parse_inline_math(st, text, i)
   end
   local norm_tex, placed_img = vim.trim(inner), false
   local inline_ctx = st.inline_ctx
+  if st.collect_runs and norm_tex ~= "" then
+    st.has_inline_math = true
+    table.insert(st.runs, { t = "math", s = norm_tex })
+    local uni = M.tex_to_unicode(norm_tex)
+    inline_append_str(st, uni ~= "" and uni or norm_tex, "PyoMdMath", 212, true)
+    return close_i + 1
+  end
   if inline_ctx and inline_ctx.use_driver_inline_math and norm_tex ~= "" then
     local spec = {
       kind = "inline_math",
@@ -891,6 +951,7 @@ end
 ---@param inline_ctx? table
 ---@return table { text = string, spans = table[], links = table[], inline_anchors = string[], atomic_spans = table[] }
 function M.parse_inline(text, ref_defs, depth, inline_ctx)
+  local collect_runs = (type(inline_ctx) == "table" and inline_ctx.collect_runs == true)
   local st = {
     out = {},
     out_len = 0,
@@ -898,6 +959,9 @@ function M.parse_inline(text, ref_defs, depth, inline_ctx)
     links = {},
     inline_anchors = {},
     atomic_spans = {},
+    runs = collect_runs and {} or nil,
+    collect_runs = collect_runs,
+    has_inline_math = false,
     ref_defs = ref_defs,
     depth = depth or 0,
     inline_ctx = inline_ctx,
@@ -946,6 +1010,8 @@ function M.parse_inline(text, ref_defs, depth, inline_ctx)
     links = st.links,
     inline_anchors = st.inline_anchors,
     atomic_spans = st.atomic_spans,
+    runs = st.runs,
+    has_inline_math = st.has_inline_math,
   }
 end
 
@@ -1951,6 +2017,54 @@ local function split_inline_dd(line)
   return nil
 end
 
+local function emit_prose_segment(seg_text, width, first_prefix, cont_prefix, prefix_hl, base_hl, ctx)
+  local parsed = M.parse_inline(seg_text, ctx.ref_defs, 0, ctx.use_driver_inline_math and { collect_runs = true } or ctx)
+  if ctx.use_driver_inline_math and parsed.has_inline_math and parsed.runs and #parsed.runs > 0 then
+    local start_line = #ctx.lines + 1
+    local spec = {
+      kind = "math_prose",
+      runs = parsed.runs,
+      max_cols = math.max(8, width - strw(first_prefix)),
+      scale = ctx.latex_inline_scale or 1.0,
+      base_factor = ctx.latex_inline_base_factor or 1.32,
+      mathtext_fontset = ctx.mathtext_fontset,
+      fg = (base_hl == "PyoMdQuote" and ctx.quote_fg) or ctx.math_fg,
+      accent = ctx.link_fg,
+      code_fg = ctx.code_fg,
+      font_family = ctx.font_family,
+      font_bold = ctx.font_bold,
+      font_regular = ctx.font_regular,
+    }
+    if try_driver_block(spec, ctx, function(img)
+      local cont_hl = (base_hl == "PyoMdQuote") and prefix_hl or (prefix_hl and "PyoBoxBorder" or nil)
+      for r_idx, pl in ipairs(graphics.placeholder_lines(img)) do
+        local lidx = #ctx.lines + 1
+        local pref = (r_idx == 1) and first_prefix or cont_prefix
+        local phl = (r_idx == 1) and prefix_hl or cont_hl
+        local fl = pref .. pl
+        table.insert(ctx.lines, fl)
+        if phl and #pref > 0 then
+          table.insert(ctx.hl_ops, { line = lidx - 1, col = 0, end_col = #pref, hl = phl, priority = 200 })
+        end
+        table.insert(ctx.hl_ops, { line = lidx - 1, col = #pref, end_col = #fl, hl = img.hl, priority = 200 })
+      end
+      if ctx.anchors then
+        for _, aid in ipairs(parsed.inline_anchors or {}) do
+          register_anchor(ctx, aid, start_line, true)
+        end
+      end
+      if ctx.link_lines and parsed.links and parsed.links[1] then
+        for ln = start_line, #ctx.lines do
+          ctx.link_lines[ln] = ctx.link_lines[ln] or parsed.links[1].url
+        end
+      end
+    end) then
+      return
+    end
+  end
+  wrap_styled(parsed, width, first_prefix, cont_prefix, prefix_hl, base_hl, ctx)
+end
+
 local function emit_prose_with_inline_dd(raw_text, width, first_prefix, cont_prefix, prefix_hl, base_hl, ctx)
   local cur, is_first = raw_text, true
   while cur ~= "" do
@@ -1958,11 +2072,11 @@ local function emit_prose_with_inline_dd(raw_text, width, first_prefix, cont_pre
     local pref = is_first and first_prefix or cont_prefix
     local phl = is_first and prefix_hl or (prefix_hl and "PyoBoxBorder" or nil)
     if not pre then
-      wrap_styled(M.parse_inline(cur, ctx.ref_defs, 0, ctx), width, pref, cont_prefix, phl, base_hl, ctx)
+      emit_prose_segment(cur, width, pref, cont_prefix, phl, base_hl, ctx)
       break
     end
     if pre ~= "" then
-      wrap_styled(M.parse_inline(pre, ctx.ref_defs, 0, ctx), width, pref, cont_prefix, phl, base_hl, ctx)
+      emit_prose_segment(pre, width, pref, cont_prefix, phl, base_hl, ctx)
     end
     render_math_block(inner, width, ctx)
     is_first, cur = false, post

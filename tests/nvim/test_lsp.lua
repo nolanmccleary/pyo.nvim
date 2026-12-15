@@ -89,14 +89,26 @@ return function(T)
                 elseif method == "textDocument/hover" then
                   cb(nil, { contents = { kind = "markdown", value = "fake hover" } })
                 elseif method == "textDocument/completion" then
-                  cb(nil, { isIncomplete = false, items = { { label = "fake_sym", kind = 6 } } })
+                  cb(nil, {
+                    isIncomplete = false,
+                    items = {
+                      {
+                        label = "fake_sym",
+                        kind = 6,
+                        additionalTextEdits = {
+                          { range = { start = { line = 0, character = 0 }, ["end"] = { line = 0, character = 0 } }, newText = "import os\n" },
+                        },
+                      },
+                    },
+                  })
                 elseif method == "textDocument/rename" then
                   -- Simulate an unsafe edit touching markdown line 0!
                   cb(nil, { changes = { [params.textDocument.uri] = { { range = { start = { line = 0, character = 0 }, ["end"] = { line = 0, character = 3 } }, newText = "X" } } } })
                 elseif method == "textDocument/codeAction" then
-                  -- One unsafe edit on line 0 + one safe edit on real Python code line 6
+                  -- Unsafe edit on line 0, unsafe newline-join into noncode line 8, plus SafeAction on code line 6
                   cb(nil, {
                     { title = "UnsafeAction", edit = { changes = { [params.textDocument.uri] = { { range = { start = { line = 0, character = 0 }, ["end"] = { line = 0, character = 1 } }, newText = "!" } } } } },
+                    { title = "UnsafeJoinAction", edit = { changes = { [params.textDocument.uri] = { { range = { start = { line = 7, character = 0 }, ["end"] = { line = 8, character = 0 } }, newText = "foo" } } } } },
                     { title = "SafeAction", edit = { changes = { [params.textDocument.uri] = { { range = { start = { line = 6, character = 0 }, ["end"] = { line = 6, character = 5 } }, newText = "gamma" } } } } },
                   })
                 else
@@ -163,7 +175,8 @@ return function(T)
       h.assert_eq(def_res[1].uri, vim.uri_from_bufnr(src))
       h.assert_eq(hov_res.contents.value, "fake hover")
       h.assert_eq(cmp_res.items[1].label, "fake_sym")
-      -- filter_safe_result must block unsafe rename and drop UnsafeAction while keeping SafeAction!
+      h.assert_eq(cmp_res.items[1].additionalTextEdits, nil)
+      -- filter_safe_result must block unsafe rename and drop UnsafeAction/UnsafeJoinAction while keeping SafeAction!
       h.assert_true(type(ren_err) == "table" and ren_err.message:find("blocked", 1, true) ~= nil)
       h.assert_eq(#ca_res, 1)
       h.assert_eq(ca_res[1].title, "SafeAction")
