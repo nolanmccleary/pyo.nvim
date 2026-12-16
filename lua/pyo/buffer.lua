@@ -633,11 +633,10 @@ local function compute_win_text_vcol(winid, pos)
   return rel_wincol - (info and info.textoff or 0) + leftcol
 end
 
-local function tc(k)
-  return vim.api.nvim_replace_termcodes(k, true, false, true)
-end
-
 local function open_cursor_link(preview_buf, exact_only)
+  if vim.fn.pumvisible() == 1 then
+    return false
+  end
   local src_buf = preview_to_source[preview_buf]
   local state = src_buf and states[src_buf]
   if not state then
@@ -656,20 +655,21 @@ end
 
 local function attach_link_keymaps(preview_buf)
   for _, lhs in ipairs({ "gx", "gf" }) do
-    local fb = tc(lhs)
     vim.keymap.set("n", lhs, function()
-      return open_cursor_link(preview_buf, false) and "" or fb
+      return open_cursor_link(preview_buf, false) and "" or lhs
     end, { buffer = preview_buf, expr = true, silent = true, desc = "Pyo follow link (" .. lhs .. ")" })
   end
 end
 
 local function attach_mouse_keymaps(preview_buf, kind)
-  local mouse_fb, drag_fb, release_fb = tc("<LeftMouse>"), tc("<LeftDrag>"), tc("<LeftRelease>")
   vim.keymap.set("n", "<LeftMouse>", function()
     local src_buf = preview_to_source[preview_buf]
     local state = src_buf and states[src_buf]
     if state then
       state.active_drag = nil
+    end
+    if vim.fn.pumvisible() == 1 then
+      return "<LeftMouse>"
     end
     local pos = vim.fn.getmousepos()
     if state and pos.winid == vim.api.nvim_get_current_win() and pos.line >= 1 then
@@ -677,7 +677,7 @@ local function attach_mouse_keymaps(preview_buf, kind)
       if winfo then
         local text_vcol = compute_win_text_vcol(pos.winid, pos)
         if winfo.kind == "slider" and (text_vcol < winfo.track_start_vcol - 1 or text_vcol > winfo.track_end_vcol + 1) then
-          return mouse_fb
+          return "<LeftMouse>"
         end
         if winfo.kind == "slider" then
           state.active_drag = { winid = pos.winid, line = pos.line, comm_id = winfo.comm_id }
@@ -699,37 +699,45 @@ local function attach_mouse_keymaps(preview_buf, kind)
         end
       end
     end
-    return mouse_fb
+    return "<LeftMouse>"
   end, { buffer = preview_buf, expr = true, silent = true, desc = "Pyo widget/link mouse click" })
 
   if kind == "ipynb" then
     vim.keymap.set({ "n", "v", "x" }, "<LeftDrag>", function()
       local src_buf = preview_to_source[preview_buf]
       local state = src_buf and states[src_buf]
+      if vim.fn.pumvisible() == 1 then
+        if state then state.active_drag = nil end
+        return "<LeftDrag>"
+      end
       local drag = state and state.active_drag
       if drag and vim.api.nvim_win_is_valid(drag.winid) then
         local winfo = (state.widget_lines or {})[drag.line]
         if not winfo or winfo.comm_id ~= drag.comm_id then
           state.active_drag = nil
-          return drag_fb
+          return "<LeftDrag>"
         end
         local text_vcol = compute_win_text_vcol(drag.winid, vim.fn.getmousepos())
         vim.schedule(function() trigger_widget_action(preview_buf, "drag", text_vcol, drag.line) end)
         return ""
       end
-      return drag_fb
+      return "<LeftDrag>"
     end, { buffer = preview_buf, expr = true, silent = true, desc = "Pyo slider drag" })
 
     vim.keymap.set({ "n", "v", "x" }, "<LeftRelease>", function()
       local src_buf = preview_to_source[preview_buf]
       local state = src_buf and states[src_buf]
+      if vim.fn.pumvisible() == 1 then
+        if state then state.active_drag = nil end
+        return "<LeftRelease>"
+      end
       local drag = state and state.active_drag
       if drag then
         state.active_drag = nil
         vim.schedule(function() flush_widget_timer(src_buf, state, drag.comm_id) end)
         return ""
       end
-      return release_fb
+      return "<LeftRelease>"
     end, { buffer = preview_buf, expr = true, silent = true, desc = "Pyo slider drag release" })
   else
     pcall(vim.keymap.del, { "n", "v", "x" }, "<LeftDrag>", { buffer = preview_buf })
@@ -737,21 +745,24 @@ local function attach_mouse_keymaps(preview_buf, kind)
   end
 end
 
-local function attach_widget_keymaps(preview_buf, cr_fallback)
+local function attach_widget_keymaps(preview_buf)
   for lhs, spec in pairs({
     h = { "dec", "h" },
     l = { "inc", "l" },
-    ["<Left>"] = { "dec", tc("<Left>") },
-    ["<Right>"] = { "inc", tc("<Right>") },
+    ["<Left>"] = { "dec", "<Left>" },
+    ["<Right>"] = { "inc", "<Right>" },
     ["-"] = { "dec", "-" },
     ["+"] = { "inc", "+" },
     H = { "dec_big", "H" },
     L = { "inc_big", "L" },
-    ["<CR>"] = { "toggle", cr_fallback },
+    ["<CR>"] = { "toggle", "<CR>" },
     ["<Space>"] = { "toggle", " " },
   }) do
     local action, fallback = spec[1], spec[2]
     vim.keymap.set("n", lhs, function()
+      if vim.fn.pumvisible() == 1 then
+        return fallback
+      end
       local src_buf = preview_to_source[preview_buf]
       local state = src_buf and states[src_buf]
       if not state then
@@ -776,7 +787,6 @@ local function attach_widget_keymaps(preview_buf, cr_fallback)
 end
 
 local function attach_rendered_keymaps(preview_buf, kind)
-  local cr_fallback = tc("<CR>")
   attach_link_keymaps(preview_buf)
   attach_mouse_keymaps(preview_buf, kind)
   if kind == "markdown" then
@@ -784,11 +794,11 @@ local function attach_rendered_keymaps(preview_buf, kind)
       pcall(vim.keymap.del, "n", lhs, { buffer = preview_buf })
     end
     vim.keymap.set("n", "<CR>", function()
-      return open_cursor_link(preview_buf, false) and "" or cr_fallback
+      return open_cursor_link(preview_buf, false) and "" or "<CR>"
     end, { buffer = preview_buf, expr = true, silent = true, desc = "Pyo open link" })
     return
   end
-  attach_widget_keymaps(preview_buf, cr_fallback)
+  attach_widget_keymaps(preview_buf)
 end
 
 install_toggle_keymap = function(bufnr)

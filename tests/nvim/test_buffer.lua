@@ -516,5 +516,88 @@ return function(T)
       h.assert_eq(rst.nb.cells[2].status, "ok")
       vim.cmd("bwipeout!")
     end)
+
+    it("returns unescaped fallback keycodes from expr keymaps and passes through while popup menu is visible", function()
+      local tmp = h.mk_tmp_dir("expr_pum")
+      local nb_p = h.write_nb(tmp .. "/expr.ipynb", {
+        { cell_type = "markdown", id = "ep1", metadata = {}, source = { "alpha beta gamma" } },
+      })
+      vim.cmd("edit " .. vim.fn.fnameescape(nb_p))
+      local sbuf = vim.api.nvim_get_current_buf()
+      buffer.toggle_view(sbuf)
+      local pbuf = vim.api.nvim_get_current_buf()
+      local st = assert(buffer.get_state(sbuf))
+
+      local row
+      for idx, line in ipairs(vim.api.nvim_buf_get_lines(pbuf, 0, -1, false)) do
+        if line:find("alpha beta gamma", 1, true) then
+          row = idx
+          break
+        end
+      end
+      h.assert_true(row ~= nil)
+
+      local maps = {}
+      for _, km in ipairs(vim.api.nvim_buf_get_keymap(pbuf, "n")) do
+        maps[km.lhs] = km
+      end
+
+      h.patch(vim.fn, "getmousepos", function()
+        return { winid = vim.api.nvim_get_current_win(), line = row, column = 1, wincol = 1 }
+      end)
+      vim.api.nvim_win_set_cursor(0, { row, 0 })
+      for _, lhs in ipairs({ "<LeftMouse>", "<LeftDrag>", "<LeftRelease>", "<Left>", "<Right>", "<CR>" }) do
+        local km = assert(maps[lhs], "Missing preview keymap: " .. lhs)
+        local ret = km.callback()
+        h.assert_eq(ret, lhs, "expr fallback must stay unescaped for " .. lhs)
+        h.assert_neq(ret:sub(1, 1), "\128", "must not double-escape K_SPECIAL for " .. lhs)
+      end
+
+      -- Real <Right>/<Left> cursor movement on a non-widget line
+      local text_col = vim.api.nvim_buf_get_lines(pbuf, row - 1, row, false)[1]:find("alpha", 1, true) - 1
+      vim.api.nvim_win_set_cursor(0, { row, text_col })
+      vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Right><Right>", true, false, true), "tx", false)
+      h.assert_eq(vim.api.nvim_win_get_cursor(0)[2], text_col + 2, "<Right> must advance cursor in preview buffer")
+      vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Left>", true, false, true), "tx", false)
+      h.assert_eq(vim.api.nvim_win_get_cursor(0)[2], text_col + 1, "<Left> must move cursor left in preview buffer")
+
+      -- Popup menu pass-through over a widget line
+      st.widget_lines[row] = { kind = "slider", comm_id = "w_pum", track_start_vcol = 1, track_end_vcol = 20 }
+      h.patch(vim.fn, "pumvisible", function() return 1 end)
+      h.patch(vim.fn, "getmousepos", function()
+        return { winid = vim.api.nvim_get_current_win(), line = row, column = 5, wincol = 5 }
+      end)
+      vim.api.nvim_win_set_cursor(0, { row, text_col })
+      h.assert_eq(maps["<LeftMouse>"].callback(), "<LeftMouse>")
+      h.assert_eq(st.active_drag, nil)
+      h.assert_eq(maps["<Right>"].callback(), "<Right>")
+      h.assert_eq(maps["<CR>"].callback(), "<CR>")
+
+      vim.cmd("bwipeout! " .. pbuf)
+      vim.cmd("bwipeout! " .. sbuf)
+
+      -- Markdown preview keymaps also return unescaped keycodes and pass through on pumvisible()
+      local md_p = h.write_file(tmp .. "/doc.md", "plain markdown text\n")
+      vim.cmd("edit " .. vim.fn.fnameescape(md_p))
+      local md_sbuf = vim.api.nvim_get_current_buf()
+      buffer.attach_markdown(md_sbuf, md_p)
+      buffer.toggle_view(md_sbuf)
+      local md_pbuf = vim.api.nvim_get_current_buf()
+      local md_maps = {}
+      for _, km in ipairs(vim.api.nvim_buf_get_keymap(md_pbuf, "n")) do
+        md_maps[km.lhs] = km
+      end
+      h.patch(vim.fn, "pumvisible", function() return 0 end)
+      h.patch(vim.fn, "getmousepos", function()
+        return { winid = vim.api.nvim_get_current_win(), line = 1, column = 1, wincol = 1 }
+      end)
+      h.assert_eq(md_maps["<LeftMouse>"].callback(), "<LeftMouse>")
+      h.assert_eq(md_maps["<CR>"].callback(), "<CR>")
+      h.patch(vim.fn, "pumvisible", function() return 1 end)
+      h.assert_eq(md_maps["<LeftMouse>"].callback(), "<LeftMouse>")
+      h.assert_eq(md_maps["<CR>"].callback(), "<CR>")
+      vim.cmd("bwipeout! " .. md_pbuf)
+      vim.cmd("bwipeout! " .. md_sbuf)
+    end)
   end)
 end
