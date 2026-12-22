@@ -15,6 +15,9 @@ Here is an example:
 </p>
 
 
+See a video example [here](https://www.youtube.com/watch?v=jmZM9oOxMDk)
+
+
 ## Features
 
 - **Native `.ipynb` Editing & Ephemeral Session Execution**:
