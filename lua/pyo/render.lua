@@ -377,6 +377,8 @@ function M.render_plaintext_stubs(bufnr, state)
 
       if cell.status == "running" then
         table.insert(vlines, { { "  ▸ ⠋ running...", "PyoStatusRunning" } })
+      elseif cell.status == "queued" then
+        table.insert(vlines, { { "  ▸ ⋯ queued", "PyoStub" } })
       elseif cell.status == "error" and #(cell.outputs or {}) == 0 then
         table.insert(vlines, { { "  ▸ ✗ error", "PyoStatusError" } })
       end
@@ -782,11 +784,13 @@ local function make_md_ctx(dctx, bufnr, base_dir, width, max_image_rows, math_co
     link_lines = target.link_lines,
     link_spans = target.link_spans,
     anchors = target.anchors,
+    code_line_map = target.code_line_map,
+    line_spans = target.line_spans,
     math_counter = math_counter,
   })
 end
 
-local function merge_md_render(src, dst, line_offset)
+local function merge_md_render(src, dst, line_offset, src_line_offset)
   for _, ln in ipairs(src.lines) do
     table.insert(dst.lines, ln)
   end
@@ -808,6 +812,17 @@ local function merge_md_render(src, dst, line_offset)
   for anc, rel_ln in pairs(src.anchors) do
     dst.anchors[anc] = dst.anchors[anc] or (rel_ln + line_offset)
   end
+  if dst.line_spans then
+    local so = src_line_offset or 0
+    for _, sp in ipairs(src.line_spans or {}) do
+      table.insert(dst.line_spans, {
+        src_start = sp.src_start + so,
+        src_end = sp.src_end + so,
+        prev_start = sp.prev_start + line_offset,
+        prev_end = sp.prev_end + line_offset,
+      })
+    end
+  end
 end
 
 --- Render a standalone .md / .markdown preview buffer in view-only VS Code style.
@@ -817,7 +832,7 @@ end
 ---@param target_win? integer
 ---@param latex_default_scale? number
 ---@return table[]
-local function finalize_render(bufnr, state, lines, hl_ops, link_lines, link_spans, anchors, math_count, width, dctx, cell_ranges, widget_lines)
+local function finalize_render(bufnr, state, lines, hl_ops, link_lines, link_spans, anchors, math_count, width, dctx, cell_ranges, widget_lines, code_line_map, line_spans)
   apply_rendered_lines(bufnr, lines, hl_ops, state)
   graphics.end_render(bufnr)
   if cell_ranges ~= nil then
@@ -826,6 +841,10 @@ local function finalize_render(bufnr, state, lines, hl_ops, link_lines, link_spa
   if widget_lines ~= nil then
     state.widget_lines = widget_lines
   end
+  if code_line_map ~= nil then
+    state.code_line_map = code_line_map
+  end
+  state.line_spans = line_spans or {}
   state.link_lines = link_lines
   state.link_spans = link_spans
   state.anchors = anchors
@@ -844,25 +863,34 @@ function M.render_markdown_buffer(bufnr, state, opts, target_win, latex_default_
 
   local win = (target_win and vim.api.nvim_win_is_valid(target_win)) and target_win or vim.fn.bufwinid(bufnr)
   local width = markdown.compute_width(win, opts)
+  local max_image_rows = opts.max_image_rows or 22
   local dctx = build_driver_ctx(opts, state, latex_default_scale, latex_inline_scale)
   local math_counter = { count = 0 }
 
   graphics.begin_render(bufnr)
 
-  local lines, hl_ops, link_lines, link_spans, anchors = {}, {}, {}, {}, {}
+  local lines, hl_ops, link_lines, link_spans, anchors, code_line_map, line_spans = {}, {}, {}, {}, {}, {}, {}
   markdown.render(
     state.raw_lines or {},
     make_md_ctx(
       dctx, bufnr, vim.fn.fnamemodify(state.filepath or "", ":p:h"),
-      width, opts.max_image_rows or 22, math_counter,
-      { lines = lines, hl_ops = hl_ops, link_lines = link_lines, link_spans = link_spans, anchors = anchors }
+      width, max_image_rows, math_counter,
+      {
+        lines = lines,
+        hl_ops = hl_ops,
+        link_lines = link_lines,
+        link_spans = link_spans,
+        anchors = anchors,
+        code_line_map = code_line_map,
+        line_spans = line_spans,
+      }
     )
   )
 
   if #lines == 0 then
     lines = { "(empty markdown file)" }
   end
-  return finalize_render(bufnr, state, lines, hl_ops, link_lines, link_spans, anchors, math_counter.count, width, dctx)
+  return finalize_render(bufnr, state, lines, hl_ops, link_lines, link_spans, anchors, math_counter.count, width, dctx, nil, nil, code_line_map, line_spans)
 end
 
 local function emit_prefixed_text(ctx, text, hl)
@@ -1062,9 +1090,37 @@ end
 local CELL_STATUS_META = {
   error = { str = " ✗ error", hl = "PyoStatusError" },
   running = { str = " ⠋ running", hl = "PyoStatusRunning" },
+  queued = { str = " ⋯ queued", hl = "PyoStub" },
 }
 
-local function render_code_cell(cell, out_ctx)
+local function append_code_box_spans(line_spans, box_map, header_src, footer_src, box_start, box_end, tail_end)
+  local max_footer = math.max(header_src, footer_src)
+  table.insert(line_spans, { src_start = header_src, src_end = header_src, prev_start = box_start, prev_end = box_start })
+  local cur_s, first_p, last_p = nil, nil, nil
+  for pl0 = box_start, box_end - 2 do
+    local m = box_map and box_map[pl0]
+    if m then
+      local s = math.max(header_src, math.min(max_footer, m.src_line0 + 1))
+      if s == cur_s then
+        last_p = pl0 + 1
+      else
+        if cur_s then
+          table.insert(line_spans, { src_start = cur_s, src_end = cur_s, prev_start = first_p, prev_end = last_p })
+        end
+        cur_s, first_p, last_p = s, pl0 + 1, pl0 + 1
+      end
+    end
+  end
+  if cur_s then
+    table.insert(line_spans, { src_start = cur_s, src_end = cur_s, prev_start = first_p, prev_end = last_p })
+  end
+  local foot_end = tail_end or box_end
+  if foot_end > box_start and box_end > box_start then
+    table.insert(line_spans, { src_start = max_footer, src_end = max_footer, prev_start = box_end, prev_end = foot_end })
+  end
+end
+
+local function render_code_cell(cell, cell_idx, out_ctx)
   local exec_tag = (type(cell.execution_count) == "number")
     and string.format("In [%d]", cell.execution_count)
     or "In [ ]"
@@ -1077,17 +1133,33 @@ local function render_code_cell(cell, out_ctx)
     status_str, status_hl = " ✓" .. ms, "PyoStatusOk"
   end
 
+  local pt_range = out_ctx.pt_ranges and out_ctx.pt_ranges[cell_idx] or nil
+  local src_body_start_line0 = pt_range and ((pt_range.body_start_line or (pt_range.start_line + 1)) - 1) or nil
+  local box_start = #out_ctx.lines + 1
+
   markdown.render_code_box(
     cell.source or "", "python", string.format("[%d] python", cell.code_num),
     exec_tag .. status_str, status_hl, out_ctx.box_width,
-    { lines = out_ctx.lines, hl_ops = out_ctx.hl_ops }
+    {
+      lines = out_ctx.lines,
+      hl_ops = out_ctx.hl_ops,
+      code_line_map = out_ctx.code_line_map,
+      src_body_start_line0 = src_body_start_line0,
+    }
   )
+  local box_end = #out_ctx.lines
   if #(cell.outputs or {}) > 0 then
     emit_cell_outputs(out_ctx, cell.outputs)
   end
+  if pt_range and out_ctx.line_spans then
+    append_code_box_spans(
+      out_ctx.line_spans, out_ctx.code_line_map,
+      pt_range.start_line, pt_range.end_line, box_start, box_end, #out_ctx.lines
+    )
+  end
 end
 
-local function render_markdown_cell(cell, bufnr, base_dir, box_width, max_img_rows, dctx, dctx_sig, math_counter, md_dst)
+local function render_markdown_cell(cell, bufnr, base_dir, box_width, max_img_rows, dctx, dctx_sig, math_counter, md_dst, src_line_offset)
   local src = (cell.source or ""):gsub("\n$", "")
   local md_key = dctx_sig .. "\0" .. tostring(math_counter.count) .. "\0" .. base_dir .. "\0" .. src
   local cached_cell = md_cell_cache.get(md_key)
@@ -1103,7 +1175,7 @@ local function render_markdown_cell(cell, bufnr, base_dir, box_width, max_img_ro
 
   local line_offset = #md_dst.lines
   if cache_valid then
-    merge_md_render(cached_cell, md_dst, line_offset)
+    merge_md_render(cached_cell, md_dst, line_offset, src_line_offset)
     for _, id in ipairs(cached_cell.img_ids or {}) do
       graphics.touch_id(bufnr, id)
     end
@@ -1112,7 +1184,7 @@ local function render_markdown_cell(cell, bufnr, base_dir, box_width, max_img_ro
   end
 
   local md_lines = (src == "") and {} or vim.split(src, "\n", { plain = true })
-  local cell_out = { lines = {}, hl_ops = {}, link_lines = {}, link_spans = {}, anchors = {} }
+  local cell_out = { lines = {}, hl_ops = {}, link_lines = {}, link_spans = {}, anchors = {}, line_spans = {} }
   local pending_before, math_before = #dctx.pending_driver_blocks, math_counter.count
   local used_ids = graphics.capture_ids(bufnr, function()
     markdown.render(
@@ -1121,7 +1193,7 @@ local function render_markdown_cell(cell, bufnr, base_dir, box_width, max_img_ro
     )
   end)
 
-  merge_md_render(cell_out, md_dst, line_offset)
+  merge_md_render(cell_out, md_dst, line_offset, src_line_offset)
   if #dctx.pending_driver_blocks == pending_before then
     md_cell_cache.put(md_key, {
       lines = cell_out.lines,
@@ -1129,6 +1201,7 @@ local function render_markdown_cell(cell, bufnr, base_dir, box_width, max_img_ro
       link_lines = cell_out.link_lines,
       link_spans = cell_out.link_spans,
       anchors = cell_out.anchors,
+      line_spans = cell_out.line_spans,
       img_ids = used_ids,
       math_delta = math_counter.count - math_before,
     })
@@ -1159,8 +1232,8 @@ function M.render_buffer(bufnr, state, opts, target_win, latex_default_scale, la
 
   graphics.begin_render(bufnr)
 
-  local lines, hl_ops, cell_ranges, widget_lines = {}, {}, {}, {}
-  local link_lines, link_spans, anchors = {}, {}, {}
+  local lines, hl_ops, cell_ranges, widget_lines, code_line_map = {}, {}, {}, {}, {}
+  local link_lines, link_spans, anchors, line_spans = {}, {}, {}, {}
   local out_ctx = {
     bufnr = bufnr,
     filepath = state.filepath,
@@ -1171,18 +1244,62 @@ function M.render_buffer(bufnr, state, opts, target_win, latex_default_scale, la
     lines = lines,
     hl_ops = hl_ops,
     widget_lines = widget_lines,
+    code_line_map = code_line_map,
+    line_spans = line_spans,
+    pt_ranges = state.plaintext_ranges or {},
   }
-  local md_dst = { lines = lines, hl_ops = hl_ops, link_lines = link_lines, link_spans = link_spans, anchors = anchors }
+  local md_dst = {
+    lines = lines,
+    hl_ops = hl_ops,
+    link_lines = link_lines,
+    link_spans = link_spans,
+    anchors = anchors,
+    line_spans = line_spans,
+  }
 
   local nb = state.nb
   for idx, cell in ipairs(nb.cells) do
     local start_line = #lines + 1
+    local pt_range = out_ctx.pt_ranges[idx]
     if cell.cell_type == "code" then
-      render_code_cell(cell, out_ctx)
+      render_code_cell(cell, idx, out_ctx)
     elseif cell.cell_type == "markdown" then
-      render_markdown_cell(cell, bufnr, base_dir, box_width, max_img_rows, dctx, dctx_sig, math_counter, md_dst)
+      local content_start = (pt_range and (pt_range.content_start_line or pt_range.body_start_line)) or 1
+      local spans_before = #line_spans
+      render_markdown_cell(
+        cell, bufnr, base_dir, box_width, max_img_rows,
+        dctx, dctx_sig, math_counter, md_dst, content_start - 1
+      )
+      if pt_range and #lines >= start_line then
+        if content_start > pt_range.start_line then
+          table.insert(line_spans, spans_before + 1, {
+            src_start = pt_range.start_line,
+            src_end = content_start - 1,
+            prev_start = start_line,
+            prev_end = start_line,
+          })
+        end
+        if #line_spans > spans_before and line_spans[#line_spans].src_end < pt_range.end_line then
+          table.insert(line_spans, {
+            src_start = line_spans[#line_spans].src_end + 1,
+            src_end = pt_range.end_line,
+            prev_start = #lines,
+            prev_end = #lines,
+          })
+        end
+      end
     else
-      markdown.render_code_box(cell.source or "", "text", "raw", nil, nil, box_width, { lines = lines, hl_ops = hl_ops })
+      local content_start = (pt_range and (pt_range.content_start_line or pt_range.body_start_line)) or 1
+      local raw_map = {}
+      markdown.render_code_box(cell.source or "", "text", "raw", nil, nil, box_width, {
+        lines = lines,
+        hl_ops = hl_ops,
+        code_line_map = raw_map,
+        src_body_start_line0 = content_start - 1,
+      })
+      if pt_range then
+        append_code_box_spans(line_spans, raw_map, pt_range.start_line, pt_range.end_line, start_line, #lines)
+      end
     end
 
     cell_ranges[idx] = {
@@ -1201,7 +1318,7 @@ function M.render_buffer(bufnr, state, opts, target_win, latex_default_scale, la
   end
   return finalize_render(
     bufnr, state, lines, hl_ops, link_lines, link_spans, anchors,
-    math_counter.count, box_width, dctx, cell_ranges, widget_lines
+    math_counter.count, box_width, dctx, cell_ranges, widget_lines, code_line_map, line_spans
   )
 end
 

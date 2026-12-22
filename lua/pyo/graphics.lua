@@ -380,14 +380,17 @@ function M.compute_grid(width, height, max_cols, max_rows)
   local cell_h = cs.cell_h
   local cell_aspect = cell_w / cell_h
 
-  local desired_cols = math.min(max_cols, math.max(12, math.floor(width / cell_w + 0.5)))
-  local desired_rows = math.max(2, math.floor(desired_cols * (height / width) * cell_aspect + 0.5))
+  -- Size images in text-grid units via a fixed reference cell width so font zoom
+  -- and screen DPI changes scale images proportionally with terminal text.
+  local REF_CELL_W = 16.0
+  local desired_cols = math.max(1, math.min(max_cols, math.max(4, math.floor(width / REF_CELL_W + 0.5))))
+  local desired_rows = math.max(1, math.floor(desired_cols * (height / width) * cell_aspect + 0.5))
 
   if desired_rows > max_rows then
     desired_rows = max_rows
-    desired_cols = math.min(
-      max_cols,
-      math.max(4, math.floor(desired_rows * (width / height) / cell_aspect + 0.5))
+    desired_cols = math.max(
+      1,
+      math.min(max_cols, math.max(4, math.floor(desired_rows * (width / height) / cell_aspect + 0.5)))
     )
   end
 

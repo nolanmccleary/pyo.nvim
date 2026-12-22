@@ -251,5 +251,163 @@ return function(T)
       h.assert_eq(lsp_bridge.get_virtual_buf(s3), nil)
       lsp_bridge.setup({ lsp = { enabled = true } })
     end)
+
+    it("configures backend pythonPath/extraPaths via refresh_python_env and bridges preview goto-def", function()
+      local buffer = require("pyo.buffer")
+      local pyo = require("pyo")
+      local tmp_dir = h.mk_tmp_dir("lsp_preview")
+      vim.fn.mkdir(tmp_dir .. "/.git", "p")
+      local long_pad = string.rep("x", 72)
+      local nb_path = h.write_nb(tmp_dir .. "/pv.ipynb", {
+        { cell_type = "code", execution_count = 1, id = "c1", metadata = {}, outputs = {}, source = {
+          "alpha = 1\n",
+          "res_" .. long_pad .. " = alpha + 2\n",
+        } },
+      })
+
+      local fake_py = tmp_dir .. "/venv/bin/python"
+      h.write_file(fake_py, "#!/bin/sh\nexit 0\n")
+      vim.fn.setfperm(fake_py, "rwxr-xr-x")
+
+      local seen = { configs = {}, defs = {}, renames = 0 }
+      h.register_fake_lsp("prev_py_lsp", {
+        filetypes = { "python" },
+        root_dir = function(bufnr, on_dir)
+          if vim.api.nvim_buf_get_name(bufnr):find(tmp_dir, 1, true) then
+            on_dir(tmp_dir)
+          end
+        end,
+        cmd = function(dispatchers)
+          local closed, nid = false, 0
+          return {
+            request = function(method, params, cb, notify_reply)
+              nid = nid + 1
+              local mid = nid
+              vim.schedule(function()
+                if method == "initialize" then
+                  cb(nil, {
+                    capabilities = {
+                      textDocumentSync = 1,
+                      hoverProvider = true,
+                      definitionProvider = true,
+                      renameProvider = true,
+                    },
+                    serverInfo = { name = "prev_py_lsp" },
+                  })
+                elseif method == "textDocument/definition" then
+                  table.insert(seen.defs, params)
+                  local lnum = params.position.line
+                  if lnum == 2 and params.position.character > 5 then
+                    -- In-notebook symbol -> alpha definition on code line 1 (`alpha = 1`, zero-indexed)
+                    cb(nil, { { uri = params.textDocument.uri, range = { start = { line = 1, character = 0 }, ["end"] = { line = 1, character = 5 } } } })
+                  else
+                    -- External package URI must pass through unchanged
+                    cb(nil, { { uri = "file:///ext/site-packages/mod.py", range = { start = { line = 9, character = 2 }, ["end"] = { line = 9, character = 6 } } } })
+                  end
+                elseif method == "textDocument/hover" then
+                  cb(nil, { contents = { kind = "markdown", value = "preview hover" } })
+                elseif method == "textDocument/rename" then
+                  seen.renames = seen.renames + 1
+                  cb(nil, {})
+                else
+                  cb(nil, vim.NIL)
+                end
+                if notify_reply then notify_reply(mid) end
+              end)
+              return true, mid
+            end,
+            notify = function(method, params)
+              if method == "workspace/didChangeConfiguration" then
+                table.insert(seen.configs, params.settings)
+              elseif method == "exit" and not closed then
+                closed = true
+                dispatchers.on_exit(0, 0)
+              end
+              return true
+            end,
+            is_closing = function() return closed end,
+            terminate = function()
+              if not closed then closed = true; dispatchers.on_exit(0, 0) end
+            end,
+          }
+        end,
+      })
+      h.enable_fake_lsp("prev_py_lsp")
+
+      pyo.setup({ graphics = "off", max_width = 50 })
+      vim.cmd("edit " .. vim.fn.fnameescape(nb_path))
+      local src = vim.api.nvim_get_current_buf()
+      local vbuf = lsp_bridge.get_virtual_buf(src)
+
+      h.wait_for(2000, function()
+        return h.has_client(vbuf, "prev_py_lsp") and h.has_client(src, "pyo_lsp")
+      end, "Expected prev_py_lsp and pyo_lsp on src", 20)
+
+      local updated = lsp_bridge.refresh_python_env(nb_path, fake_py, true)
+      h.assert_true(updated >= 1)
+      local bcli = assert(vim.lsp.get_clients({ bufnr = vbuf, name = "prev_py_lsp" })[1])
+      h.assert_eq(bcli.settings.python.pythonPath, fake_py)
+      h.assert_eq(bcli.config.settings.python.pythonPath, fake_py)
+      h.assert_true(#seen.configs >= 1 and seen.configs[#seen.configs].python.pythonPath == fake_py)
+
+      -- Toggle into rendered preview -> pyo_lsp attaches and translates wrapped positions
+      buffer.toggle_view(src)
+      local pbuf = vim.api.nvim_get_current_buf()
+      h.assert_true(lsp_bridge.attach_preview(src, pbuf, buffer.get_state(src).code_line_map))
+      h.wait_for(1000, function() return h.has_client(pbuf, "pyo_lsp") end, "pyo_lsp did not attach to preview_buf", 20)
+
+      local pcli = assert(vim.lsp.get_clients({ bufnr = pbuf, name = "pyo_lsp" })[1])
+      local plines = vim.api.nvim_buf_get_lines(pbuf, 0, -1, false)
+      local def_l0, alpha_col, box_def_l0, wrapped_alpha_col
+      for i, line in ipairs(plines) do
+        if line:find("alpha = 1", 1, true) then
+          box_def_l0 = i - 1
+          alpha_col = vim.fn.strchars(line:sub(1, line:find("alpha", 1, true) - 1))
+        elseif line:find("= alpha", 1, true) then
+          def_l0 = i - 1
+          wrapped_alpha_col = vim.fn.strchars(line:sub(1, line:find("alpha", 1, true) - 1))
+        end
+      end
+      h.assert_true(box_def_l0 ~= nil and def_l0 ~= nil and def_l0 > box_def_l0 + 1, "Expected wrapped line in code box")
+
+      local p_def, p_ext, p_hov, p_ren
+      h.client_request(pcli, "textDocument/definition", {
+        textDocument = { uri = vim.uri_from_bufnr(pbuf) },
+        position = { line = def_l0, character = wrapped_alpha_col },
+      }, function(_, r) p_def = r or false end, pbuf)
+      h.client_request(pcli, "textDocument/definition", {
+        textDocument = { uri = vim.uri_from_bufnr(pbuf) },
+        position = { line = box_def_l0, character = alpha_col },
+      }, function(_, r) p_ext = r or false end, pbuf)
+      h.client_request(pcli, "textDocument/hover", {
+        textDocument = { uri = vim.uri_from_bufnr(pbuf) },
+        position = { line = def_l0, character = wrapped_alpha_col },
+      }, function(_, r) p_hov = r or false end, pbuf)
+      h.client_request(pcli, "textDocument/rename", {
+        textDocument = { uri = vim.uri_from_bufnr(pbuf) },
+        position = { line = def_l0, character = wrapped_alpha_col },
+        newName = "beta",
+      }, function(_, r) p_ren = (r == nil) and "nil_ok" or r end, pbuf)
+
+      h.wait_for(1500, function()
+        return p_def ~= nil and p_ext ~= nil and p_hov ~= nil and p_ren ~= nil
+      end, "Timed out waiting for preview LSP responses")
+
+      h.assert_eq(seen.defs[1].position.line, 2)
+      h.assert_true(seen.defs[1].position.character > 50, "Wrapped preview col must map back to real source col")
+      h.assert_eq(p_def[1].uri, vim.uri_from_bufnr(pbuf))
+      h.assert_eq(p_def[1].range.start.line, box_def_l0)
+      h.assert_eq(p_def[1].range.start.character, alpha_col)
+      h.assert_eq(p_ext[1].uri, "file:///ext/site-packages/mod.py")
+      h.assert_eq(p_hov.contents.value, "preview hover")
+      h.assert_eq(p_ren, "nil_ok")
+      h.assert_eq(seen.renames, 0)
+
+      lsp_bridge.detach_preview(src, pbuf)
+      h.assert_false(h.has_client(pbuf, "pyo_lsp"))
+      vim.cmd("bwipeout! " .. pbuf)
+      vim.cmd("bwipeout! " .. src)
+      pyo.setup({ graphics = "off" })
+    end)
   end)
 end

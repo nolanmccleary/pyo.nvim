@@ -395,6 +395,7 @@ function M.to_plaintext(nb)
     local start_line = #lines + 1
     local src = cell.source or ""
     local body = (src == "" and not cell.had_trailing_nl) and {} or vim.split(src, "\n", { plain = true })
+    local content_start_line = start_line + 1
 
     if cell.cell_type == "code" then
       cell._last_hint_num = cell.code_num
@@ -418,12 +419,14 @@ function M.to_plaintext(nb)
         end
       end
       if not has_dquote then
+        content_start_line = start_line + 2
         table.insert(lines, '"""')
         for _, l in ipairs(body) do
           table.insert(lines, l)
         end
         table.insert(lines, '"""')
       elseif not has_squote then
+        content_start_line = start_line + 2
         table.insert(lines, "'''")
         for _, l in ipairs(body) do
           table.insert(lines, l)
@@ -449,6 +452,8 @@ function M.to_plaintext(nb)
     local end_line = #lines
     ranges[idx] = {
       start_line = start_line,
+      body_start_line = start_line + 1,
+      content_start_line = content_start_line,
       end_line = end_line,
       cell_idx = idx,
       code_num = cell.code_num,
@@ -476,7 +481,7 @@ local function decode_noncode_body(raw_lines)
     e = e - 1
   end
   if s > e then
-    return ""
+    return "", 1
   end
 
   local trimmed = {}
@@ -491,19 +496,19 @@ local function decode_noncode_body(raw_lines)
       for i = 2, #trimmed - 1 do
         table.insert(inner, trimmed[i])
       end
-      return table.concat(inner, "\n")
+      return table.concat(inner, "\n"), s + 1
     elseif trimmed[1]:match("^'''%s*$") and trimmed[#trimmed]:match("^'''%s*$") then
       local inner = {}
       for i = 2, #trimmed - 1 do
         table.insert(inner, trimmed[i])
       end
-      return table.concat(inner, "\n")
+      return table.concat(inner, "\n"), s + 1
     end
   end
   if #trimmed == 1 then
     local single = trimmed[1]:match('^%s*"""(.*)"""%s*$') or trimmed[1]:match("^%s*'''(.*)'''%s*$")
     if single then
-      return single
+      return single, s
     end
   end
 
@@ -530,10 +535,10 @@ local function decode_noncode_body(raw_lines)
         table.insert(inner, (l:gsub("^%s*# ?", "", 1)))
       end
     end
-    return table.concat(inner, "\n")
+    return table.concat(inner, "\n"), s
   end
 
-  return table.concat(trimmed, "\n")
+  return table.concat(trimmed, "\n"), s
 end
 
 local function join_code_body(arr, strip_separator)
@@ -579,14 +584,20 @@ local function scan_plaintext_cells(lines)
         break
       end
     end
-    local src = (current.cell_type == "code")
-      and join_code_body(current.raw_lines, has_next)
-      or decode_noncode_body(current.raw_lines)
+    local src, content_off
+    if current.cell_type == "code" then
+      src = join_code_body(current.raw_lines, has_next)
+      content_off = 1
+    else
+      src, content_off = decode_noncode_body(current.raw_lines)
+    end
     table.insert(parsed, {
       cell_type = current.cell_type,
       hint_num = current.hint_num,
       source = src,
       start_line = current.start_line,
+      body_start_line = current.body_start_offset + 1,
+      content_start_line = current.body_start_offset + (content_off or 1),
       end_line = math.max(current.start_line, last_nonblank),
     })
   end
@@ -821,7 +832,14 @@ function M.from_plaintext(nb, lines)
     cell.code_num = is_code and code_seq or nil
     cell._last_hint_num = is_code and item.hint_num or nil
     table.insert(new_cells, cell)
-    ranges[i] = { start_line = item.start_line, end_line = item.end_line, cell_idx = i, code_num = cell.code_num }
+    ranges[i] = {
+      start_line = item.start_line,
+      body_start_line = item.body_start_line,
+      content_start_line = item.content_start_line,
+      end_line = item.end_line,
+      cell_idx = i,
+      code_num = cell.code_num,
+    }
   end
 
   nb.cells = new_cells

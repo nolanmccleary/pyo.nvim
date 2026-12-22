@@ -415,7 +415,7 @@ class FuzzTests(unittest.TestCase):
                 tex = rng.choice([r"\begin{bmatrix} 1 & 2", r"\color{", r"\textcolor{red}{", r"\xrightarrow[", r"\pmod{", r"\boxed{unclosed"])
             else:
                 tex = "x\x00 + " + _rand_tex(rng)
-            kind = ("math_prose", "inline_math", "math")[i % 3]
+            kind = ("inline_math", "math")[i % 2]
             blk = {
                 "key": f"adv-{i}",
                 "kind": kind,
@@ -426,12 +426,6 @@ class FuzzTests(unittest.TestCase):
                 "mathtext_fontset": rng.choice(["cm", "invalid_fontset"]),
                 "fg": rng.choice(["#e6e6e6", "badhex", None]),
             }
-            if kind == "math_prose":
-                blk["runs"] = [
-                    {"t": "text", "s": "Word ", "style": rng.choice([None, "bold", "code", "link", "strike"])},
-                    {"t": "math", "s": tex},
-                    {"t": "text", "s": " end."},
-                ]
             resp = pyo_driver._handle_render_blocks({"id": 9100 + i, "cell_w": 10.0, "cell_h": 20.0, "blocks": [blk]})
             _assert_json_strict(failures, resp, "driver.latex_adv", i)
 

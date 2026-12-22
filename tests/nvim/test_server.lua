@@ -229,6 +229,17 @@ return function(T)
       h.assert_eq(vim.fn.isdirectory(venv_dir), 0)
       local map_after = vim.json.decode(h.read_file(cdir .. "/venv_cache.json"))
       h.assert_eq(map_after[canon_proj], nil)
+
+      -- get_venv_for_path reads persisted venv_cache.json when cache = true
+      vim.fn.mkdir(venv_dir .. "/bin", "p")
+      h.write_file(py_bin, "#!/bin/sh\nexit 0\n")
+      vim.fn.setfperm(py_bin, "rwxr-xr-x")
+      h.write_file(cdir .. "/venv_cache.json", vim.json.encode({
+        [canon_proj] = { venv_dir = venv_dir, python = py_bin },
+      }))
+      local vinfo = server.get_venv_for_path(proj .. "/nb.ipynb", opts)
+      h.assert_true(vinfo ~= nil and vinfo.python == py_bin and vinfo.repo_root == canon_proj)
+      h.assert_eq(server.get_venv_for_path(proj .. "/nb.ipynb", { cache = false }), nil)
     end)
   end)
 end

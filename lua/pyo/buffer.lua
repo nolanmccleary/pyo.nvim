@@ -443,11 +443,117 @@ end
 
 local schedule_preview_render
 
+local function interp_span(q, a_s, a_e, b_s, b_e)
+  if a_e <= a_s or b_e <= b_s then
+    return b_s
+  end
+  local t = math.max(0, math.min(1, (q - a_s) / (a_e - a_s)))
+  return math.floor(b_s + t * (b_e - b_s) + 0.5)
+end
+
+local function lookup_line_span(spans, q, to_preview)
+  if not spans or #spans == 0 then
+    return nil
+  end
+  local a_s = to_preview and "src_start" or "prev_start"
+  local a_e = to_preview and "src_end" or "prev_end"
+  local b_s = to_preview and "prev_start" or "src_start"
+  local b_e = to_preview and "prev_end" or "src_end"
+  for i = 1, #spans do
+    local sp = spans[i]
+    local as, ae, bs, be = sp[a_s], sp[a_e], sp[b_s], sp[b_e]
+    if q < as then
+      if i == 1 then
+        return bs
+      end
+      local prev_sp = spans[i - 1]
+      local prev_ae, prev_be = prev_sp[a_e], prev_sp[b_e]
+      if bs - prev_be > 1 then
+        return interp_span(q, prev_ae + 1, as - 1, prev_be + 1, bs - 1)
+      end
+      return ((q - prev_ae) <= (as - q)) and prev_be or bs
+    elseif q <= ae then
+      return interp_span(q, as, ae, bs, be)
+    end
+  end
+  return spans[#spans][b_e]
+end
+
+local function clamp_line(l, max_line)
+  return math.max(1, math.min(max_line, l))
+end
+
+local function map_src_to_preview(state, src_line, src_col0, max_line, fallback_cell_idx, fallback_ratio)
+  local target_s0 = src_line - 1
+  local best, first, last = nil, nil, nil
+  for pl0, m in pairs(state.code_line_map or {}) do
+    if m.src_line0 == target_s0 then
+      if not first or pl0 < first.pl0 then
+        first = { pl0 = pl0, m = m }
+      end
+      if not last or pl0 > last.pl0 then
+        last = { pl0 = pl0, m = m }
+      end
+      if src_col0 >= m.src_col_start and src_col0 < m.src_col_end then
+        if not best or pl0 < best.pl0 then
+          best = { pl0 = pl0, m = m }
+        end
+      end
+    end
+  end
+  local picked = best or (first and ((src_col0 < first.m.src_col_start) and first or last))
+  if picked then
+    local pl = clamp_line(picked.pl0 + 1, max_line)
+    local col = picked.m.prefix_bytes + math.max(0, math.min(src_col0, picked.m.src_col_end) - picked.m.src_col_start)
+    return pl, col
+  end
+  local mapped = lookup_line_span(state.line_spans, src_line, true)
+  if mapped then
+    return clamp_line(mapped, max_line), 0
+  end
+  if state.kind == "ipynb" and fallback_cell_idx and state.preview_ranges and state.preview_ranges[fallback_cell_idx] then
+    return math.min(state.preview_ranges[fallback_cell_idx].start_line, max_line), 0
+  end
+  return clamp_line(math.floor(fallback_ratio * (max_line - 1) + 0.5) + 1, max_line), 0
+end
+
+local function map_preview_to_src(state, prev_line, prev_col0, max_line, fallback_cell_idx, fallback_ratio)
+  local m = state.code_line_map and state.code_line_map[prev_line - 1]
+  if m then
+    local sl = clamp_line(m.src_line0 + 1, max_line)
+    local col = math.min(m.src_col_end, m.src_col_start + math.max(0, prev_col0 - m.prefix_bytes))
+    return sl, col
+  end
+  local mapped = lookup_line_span(state.line_spans, prev_line, false)
+  if mapped then
+    return clamp_line(mapped, max_line), 0
+  end
+  if state.kind == "ipynb" and fallback_cell_idx and state.plaintext_ranges and state.plaintext_ranges[fallback_cell_idx] then
+    return math.min(state.plaintext_ranges[fallback_cell_idx].start_line, max_line), 0
+  end
+  return clamp_line(math.floor(fallback_ratio * (max_line - 1) + 0.5) + 1, max_line), 0
+end
+
+local function apply_switch_cursor(win, buf, target_line, target_col0, screen_off)
+  if not vim.api.nvim_win_is_valid(win) or not vim.api.nvim_buf_is_valid(buf) then
+    return
+  end
+  local max_line = math.max(1, vim.api.nvim_buf_line_count(buf))
+  local lnum = clamp_line(target_line or 1, max_line)
+  local line_text = vim.api.nvim_buf_get_lines(buf, lnum - 1, lnum, false)[1] or ""
+  local col = math.max(0, math.min(math.max(0, #line_text - 1), target_col0 or 0))
+  local topline = math.max(1, lnum - math.max(0, screen_off or 0))
+  vim.api.nvim_win_call(win, function()
+    pcall(vim.fn.winrestview, { lnum = lnum, col = col, topline = topline, leftcol = 0 })
+  end)
+end
+
 local function restore_preview_view(pwin, pbuf, state, view, dispatched)
   if pwin == -1 or not vim.api.nvim_win_is_valid(pwin) then
     if not dispatched then
       state.pending_anchor = nil
       state.pending_anchor_view = nil
+      state.pending_cursor = nil
     end
     return
   end
@@ -464,6 +570,24 @@ local function restore_preview_view(pwin, pbuf, state, view, dispatched)
       else
         state.pending_anchor = nil
         state.pending_anchor_view = nil
+      end
+      return
+    end
+  end
+  if state.pending_cursor then
+    local pc = state.pending_cursor
+    local pv = pc.view
+    local user_moved = pv and view and (view.lnum ~= pv.lnum or view.topline ~= pv.topline)
+    if user_moved then
+      state.pending_cursor = nil
+    else
+      local max_line = math.max(1, vim.api.nvim_buf_line_count(pbuf))
+      local tline, tcol = map_src_to_preview(state, pc.src_line, pc.src_col0, max_line, nil, 0)
+      apply_switch_cursor(pwin, pbuf, tline, tcol, pc.screen_off)
+      if dispatched then
+        pc.view = vim.api.nvim_win_call(pwin, vim.fn.winsaveview)
+      else
+        state.pending_cursor = nil
       end
       return
     end
@@ -519,6 +643,7 @@ local function render_preview(src_buf, state, target_win, opts)
     pending_blocks = render.render_markdown_buffer(pbuf, state, M.opts, pwin, latex_default_scale, latex_inline_scale)
   else
     pending_blocks = render.render_buffer(pbuf, state, M.opts, pwin, latex_default_scale, latex_inline_scale)
+    lsp_bridge.attach_preview(src_buf, pbuf, state.code_line_map)
   end
   vim.bo[pbuf].modified = false
 
@@ -536,6 +661,7 @@ local function render_preview(src_buf, state, target_win, opts)
   end
 
   restore_preview_view(pwin, pbuf, state, view, dispatched)
+  return dispatched
 end
 
 schedule_preview_render = function(src_buf, state, opts)
@@ -817,6 +943,8 @@ install_toggle_keymap = function(bufnr)
 end
 
 local function clear_preview_resources(pbuf)
+  local src_buf = preview_to_source[pbuf]
+  lsp_bridge.detach_preview(src_buf, pbuf)
   pcall(vim.api.nvim_del_augroup_by_name, "PyoPreview_" .. pbuf)
   graphics.clear_buffer(pbuf)
   render.clear_all(pbuf)
@@ -840,6 +968,9 @@ local function ensure_preview_buf(src_buf, state)
   state.preview_buf = pbuf
   install_toggle_keymap(pbuf)
   attach_rendered_keymaps(pbuf, state.kind)
+  if state.kind == "ipynb" then
+    lsp_bridge.attach_preview(src_buf, pbuf, state.code_line_map)
+  end
 
   local paug = vim.api.nvim_create_augroup("PyoPreview_" .. pbuf, { clear = true })
   vim.api.nvim_create_autocmd("BufHidden", {
@@ -1248,6 +1379,9 @@ function M.on_buf_rename(bufnr, new_path)
       state.plaintext_ranges = ranges
       state.pending_clear = state.pending_clear or {}
       state.active_cell_ids = state.active_cell_ids or {}
+      state.pending_cursor = nil
+      state.line_spans = nil
+      state.code_line_map = nil
       lsp_bridge.attach(bufnr, new_path, lines)
       vim.bo[bufnr].filetype = "python"
       if not vim.deep_equal(lines, pt) then
@@ -1269,6 +1403,9 @@ function M.on_buf_rename(bufnr, new_path)
       state.plaintext_ranges = nil
       state.preview_ranges = {}
       state.widget_lines = {}
+      state.line_spans = nil
+      state.code_line_map = nil
+      state.pending_cursor = nil
       state.prev_lines = nil
       state.prev_hl_by_line = nil
       state.active_drag = nil
@@ -1444,19 +1581,8 @@ local function switch_win_to_preview(src_buf, state, win, on_error)
     return nil
   end
   vim.wo[win].wrap = false
-  render_preview(src_buf, state, win)
-  return pbuf
-end
-
-local function restore_cursor_for_switch(win, buf, state, target_cell_idx, target_ranges, ratio)
-  local max_line = math.max(1, vim.api.nvim_buf_line_count(buf))
-  local line
-  if state.kind == "ipynb" and target_cell_idx and target_ranges and target_ranges[target_cell_idx] then
-    line = math.min(target_ranges[target_cell_idx].start_line, max_line)
-  else
-    line = math.max(1, math.min(max_line, math.floor(ratio * (max_line - 1) + 0.5) + 1))
-  end
-  vim.api.nvim_win_set_cursor(win, { line, 0 })
+  local dispatched = render_preview(src_buf, state, win)
+  return pbuf, dispatched
 end
 
 --- Open src_buf directly in its view-only rendered preview buffer inside win (with optional #frag jump).
@@ -1469,6 +1595,7 @@ function M.open_preview_in_win(src_buf, win, frag)
     return false
   end
   win = (win and vim.api.nvim_win_is_valid(win)) and win or vim.api.nvim_get_current_win()
+  state.pending_cursor = nil
   state.pending_anchor = (frag and frag ~= "") and frag or nil
   if not switch_win_to_preview(src_buf, state, win) then
     return false
@@ -1510,13 +1637,24 @@ function M.toggle_view(bufnr)
     return
   end
 
+  if not is_preview and state.kind == "ipynb" then
+    M.sync_from_plaintext(src_buf)
+  end
+
   local old_total = math.max(1, vim.api.nvim_buf_line_count(cur))
-  local cur_line = vim.api.nvim_win_get_cursor(win)[1]
+  local cur_pos = vim.api.nvim_win_get_cursor(win)
+  local cur_line, cur_col0 = cur_pos[1], cur_pos[2]
+  local screen_off = vim.api.nvim_win_call(win, function()
+    return math.max(0, vim.fn.winline() - 1)
+  end)
   local ratio = (cur_line - 1) / math.max(1, old_total - 1)
   local from_ranges = is_preview and state.preview_ranges or state.plaintext_ranges
   local target_cell_idx = (state.kind == "ipynb") and find_cell_at_line(from_ranges, cur_line) or nil
 
   if is_preview then
+    local max_src = math.max(1, vim.api.nvim_buf_line_count(src_buf))
+    local target_line, target_col0 = map_preview_to_src(state, cur_line, cur_col0, max_src, target_cell_idx, ratio)
+    state.pending_cursor = nil
     local ok, serr = safe_win_set_buf(win, src_buf)
     if not ok then
       vim.notify(serr, vim.log.levels.ERROR)
@@ -1532,14 +1670,27 @@ function M.toggle_view(bufnr)
       state.stubs_dirty = false
       render.render_plaintext_stubs(src_buf, state)
     end
-    restore_cursor_for_switch(win, src_buf, state, target_cell_idx, state.plaintext_ranges, ratio)
+    apply_switch_cursor(win, src_buf, target_line, target_col0, screen_off)
   else
-    local pbuf = switch_win_to_preview(src_buf, state, win, function()
+    state.pending_anchor = nil
+    state.pending_anchor_view = nil
+    state.pending_cursor = nil
+    local pbuf, dispatched = switch_win_to_preview(src_buf, state, win, function()
       restore_win_wrap(state, win)
       state.active_drag = nil
     end)
     if pbuf then
-      restore_cursor_for_switch(win, pbuf, state, target_cell_idx, state.preview_ranges, ratio)
+      local max_prev = math.max(1, vim.api.nvim_buf_line_count(pbuf))
+      local target_line, target_col0 = map_src_to_preview(state, cur_line, cur_col0, max_prev, target_cell_idx, ratio)
+      apply_switch_cursor(win, pbuf, target_line, target_col0, screen_off)
+      if dispatched then
+        state.pending_cursor = {
+          src_line = cur_line,
+          src_col0 = cur_col0,
+          screen_off = screen_off,
+          view = vim.api.nvim_win_call(win, vim.fn.winsaveview),
+        }
+      end
     end
   end
 end
@@ -1555,8 +1706,11 @@ function M.reflow_visible()
       if state then
         local w = markdown.compute_width(win, M.opts)
         local cur = targets[src_buf]
-        if not cur or w < cur.width then
+        if not cur then
           targets[src_buf] = { win = win, width = w, state = state }
+        elseif w < cur.width then
+          cur.width = w
+          cur.win = win
         end
       end
     end
@@ -1742,6 +1896,31 @@ local function find_cell_by_id(nb, cell_id)
   return nil
 end
 
+--- Mark queued code cells pending batch execution and refresh stubs/preview.
+---@param src_buf integer
+---@param cell_nums integer[]
+function M.mark_cells_queued(src_buf, cell_nums)
+  local st = states[src_buf]
+  if not st or st.kind ~= "ipynb" or not st.nb or type(cell_nums) ~= "table" or #cell_nums == 0 then
+    return
+  end
+  local changed = false
+  for _, cn in ipairs(cell_nums) do
+    local cell = notebook.get_code_cell(st.nb, cn)
+    if cell and cell.status ~= "running" and cell.status ~= "queued" then
+      cell.status = "queued"
+      changed = true
+    end
+  end
+  st.batch_stats = (#cell_nums > 1) and { total = #cell_nums, ok = 0, err = 0 } or nil
+  if changed then
+    sync_or_mark_stubs(src_buf, st)
+    if preview_visible(st) then
+      schedule_preview_render(src_buf, st, { sync_plaintext = false })
+    end
+  end
+end
+
 local function reset_running_cells(notebook_path, force_refresh)
   local list
   if notebook_path then
@@ -1757,12 +1936,13 @@ local function reset_running_cells(notebook_path, force_refresh)
   for _, entry in ipairs(list) do
     local st = entry.state
     local changed = (force_refresh == true)
+    st.batch_stats = nil
     if force_refresh then
       st.pending_clear = {}
       st.active_cell_ids = {}
     end
     for _, cell in ipairs((st.nb and st.nb.cells) or {}) do
-      if cell.status == "running" then
+      if cell.status == "running" or cell.status == "queued" then
         cell.status = "idle"
         changed = true
       end
@@ -1808,6 +1988,13 @@ local function handle_cell_event(ev, kind)
             cell.execution_count = ev.execution_count
           end
           cell.elapsed_ms = type(ev.elapsed_ms) == "number" and ev.elapsed_ms or nil
+          if st.batch_stats then
+            if ev.status == "ok" then
+              st.batch_stats.ok = st.batch_stats.ok + 1
+            else
+              st.batch_stats.err = st.batch_stats.err + 1
+            end
+          end
           dirtied = true
         end
         updated = true
@@ -1911,12 +2098,43 @@ function M.on_server_event(ev)
     vim.notify(restarted and "pyo: kernel restarted" or "pyo: kernel interrupted", vim.log.levels.INFO)
     return
   elseif kind == "ephemeral_venv_ready" and ev.notebook then
+    lsp_bridge.refresh_python_env(ev.repo_root or ev.notebook, ev.python, true)
     vim.notify("pyo: ephemeral venv ready (" .. vim.fn.fnamemodify(ev.repo_root or "", ":t") .. ")", vim.log.levels.INFO)
+    return
+  elseif kind == "install_done" and ev.ok == true then
+    lsp_bridge.refresh_python_env(ev.notebook or ev.repo_root, nil, true)
+    return
+  elseif kind == "batch_done" and ev.notebook then
+    for _, entry in ipairs(find_buffers_for_notebook(ev.notebook)) do
+      local st = entry.state
+      local cleared = false
+      for _, cell in ipairs((st.nb and st.nb.cells) or {}) do
+        if cell.status == "queued" then
+          cell.status = "idle"
+          cleared = true
+        end
+      end
+      if cleared then
+        sync_or_mark_stubs(entry.bufnr, st)
+        if preview_visible(st) then
+          schedule_preview_render(entry.bufnr, st, { sync_plaintext = false })
+        end
+      end
+      local bs = st.batch_stats
+      st.batch_stats = nil
+      if bs and bs.total > 1 then
+        if bs.err > 0 then
+          vim.notify(string.format("pyo: finished %d cells (%d ok, %d error)", bs.total, bs.ok, bs.err), vim.log.levels.WARN)
+        else
+          vim.notify(string.format("pyo: finished %d cells (%d ok)", bs.total, bs.ok), vim.log.levels.INFO)
+        end
+      end
+    end
     return
   elseif kind == "deps_resolved" and ev.notebook then
     vim.notify(string.format("pyo: auto-running deps [%s] before [%s]", table.concat(ev.deps or {}, ", "), table.concat(ev.targets or {}, ", ")), vim.log.levels.INFO)
     return
-  elseif kind == "batch_done" or kind == "status_info" or kind == "server_warn" or kind == "install_done" or kind == "root_prepared" or not ev.notebook then
+  elseif kind == "status_info" or kind == "server_warn" or kind == "install_done" or kind == "root_prepared" or not ev.notebook then
     return
   elseif kind == "comm_open" then
     widgets.handle_comm_open(ev.notebook, ev.comm_id, ev.target_name, ev.state)

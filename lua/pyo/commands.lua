@@ -166,7 +166,14 @@ local function run_batch(arg, want_range, stop_on_error, opts)
     stop_on_error = stop_on_error,
     auto_install = auto_install,
   })
-  return ok and true or fail(err), err
+  if not ok then
+    return fail(err), err
+  end
+  buffer.mark_cells_queued(bufnr, cell_nums)
+  if #cell_nums > 1 then
+    vim.notify(string.format("pyo: running %d cells...", #cell_nums), vim.log.levels.INFO)
+  end
+  return true, nil
 end
 
 --- Run a single code cell or range (e.g. "1", "1-3", "3-1") on target .ipynb.

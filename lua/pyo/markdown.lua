@@ -562,6 +562,8 @@ function M.tex_to_unicode(tex)
   end
 
   s = s:gsub("[%z\r\n]+", " ")
+    :gsub("\\nolimits([^A-Za-z])", "%1"):gsub("\\nolimits$", "")
+    :gsub("\\limits([^A-Za-z])", "%1"):gsub("\\limits$", "")
     :gsub("\\[lL]eft([^A-Za-z])", "%1"):gsub("\\[lL]eft$", "")
     :gsub("\\[rR]ight([^A-Za-z])", "%1"):gsub("\\[rR]ight$", "")
     :gsub("\\[bB]igg?[lr]?([^A-Za-z])", "%1"):gsub("\\[bB]igg?[lr]?$", "")
@@ -664,28 +666,6 @@ local function match_inline_dollar(text, start_i)
   return inner, close_i
 end
 
-local HL_TO_STYLE = {
-  PyoMdBold = "bold",
-  PyoMdItalic = "italic",
-  PyoMdBoldItalic = "bold_italic",
-  PyoMdCode = "code",
-  PyoMdLink = "link",
-  PyoMdLinkBold = "link_bold",
-  PyoMdStrike = "strike",
-}
-
-local function push_text_run(runs, s, style)
-  if not runs or s == "" then
-    return
-  end
-  local last = runs[#runs]
-  if last and last.t == "text" and last.style == style then
-    last.s = last.s .. s
-  else
-    table.insert(runs, { t = "text", s = s, style = style })
-  end
-end
-
 local function merge_nested_hl(base_hl, child_hl)
   if base_hl == "PyoMdLink" and child_hl == "PyoMdBold" then
     return "PyoMdLinkBold", 212
@@ -697,7 +677,7 @@ local function merge_nested_hl(base_hl, child_hl)
   return child_hl, nil
 end
 
-local function inline_append_str(st, s, hl, prio, skip_run)
+local function inline_append_str(st, s, hl, prio)
   if s == "" then
     return
   end
@@ -707,16 +687,12 @@ local function inline_append_str(st, s, hl, prio, skip_run)
   if hl then
     table.insert(st.spans, { col = start_b, end_col = st.out_len, hl = hl, priority = prio or 210 })
   end
-  if st.collect_runs and not skip_run then
-    push_text_run(st.runs, s, hl and HL_TO_STYLE[hl] or nil)
-  end
 end
 
 local function inline_append_nested(st, raw_inner, base_hl, base_prio, child_ctx)
   local start_b = st.out_len
-  local eff_ctx = st.collect_runs and vim.tbl_extend("force", child_ctx or {}, { collect_runs = true }) or child_ctx
   local child = (st.depth < 2)
-    and M.parse_inline(raw_inner, st.ref_defs, st.depth + 1, eff_ctx)
+    and M.parse_inline(raw_inner, st.ref_defs, st.depth + 1, child_ctx)
     or { text = raw_inner, spans = {}, links = {}, inline_anchors = {}, atomic_spans = {} }
   local ctxt = child.text or ""
   if ctxt == "" then
@@ -730,29 +706,6 @@ local function inline_append_nested(st, raw_inner, base_hl, base_prio, child_ctx
   for _, sp in ipairs(child.spans or {}) do
     local hl, prio = merge_nested_hl(base_hl, sp.hl)
     table.insert(st.spans, { col = start_b + sp.col, end_col = start_b + sp.end_col, hl = hl, priority = prio or sp.priority or 212 })
-  end
-  if st.collect_runs then
-    if child.has_inline_math then
-      st.has_inline_math = true
-    end
-    local base_style = base_hl and HL_TO_STYLE[base_hl] or nil
-    for _, r in ipairs(child.runs or { { t = "text", s = ctxt } }) do
-      if r.t == "math" then
-        table.insert(st.runs, r)
-      else
-        local r_style = r.style
-        if base_hl and r.style then
-          local c_hl = nil
-          for k, v in pairs(HL_TO_STYLE) do
-            if v == r.style then c_hl = k; break end
-          end
-          if c_hl then
-            r_style = HL_TO_STYLE[merge_nested_hl(base_hl, c_hl)] or r.style
-          end
-        end
-        push_text_run(st.runs, r.s, r_style or base_style)
-      end
-    end
   end
   for _, lk in ipairs(child.links or {}) do
     table.insert(st.links, { label = lk.label, url = lk.url, col = start_b + lk.col, end_col = start_b + lk.end_col })
@@ -781,13 +734,6 @@ local function parse_inline_math(st, text, i)
   end
   local norm_tex, placed_img = vim.trim(inner), false
   local inline_ctx = st.inline_ctx
-  if st.collect_runs and norm_tex ~= "" then
-    st.has_inline_math = true
-    table.insert(st.runs, { t = "math", s = norm_tex })
-    local uni = M.tex_to_unicode(norm_tex)
-    inline_append_str(st, uni ~= "" and uni or norm_tex, "PyoMdMath", 212, true)
-    return close_i + 1
-  end
   if inline_ctx and inline_ctx.use_driver_inline_math and norm_tex ~= "" then
     local spec = {
       kind = "inline_math",
@@ -796,7 +742,7 @@ local function parse_inline_math(st, text, i)
       scale = inline_ctx.latex_inline_scale or 1.0,
       base_factor = inline_ctx.latex_inline_base_factor or 1.32,
       mathtext_fontset = inline_ctx.mathtext_fontset,
-      fg = inline_ctx.math_fg,
+      fg = inline_ctx.inline_fg or inline_ctx.math_fg,
     }
     placed_img = try_driver_block(spec, inline_ctx, function(img, cached)
       local pl = graphics.placeholder_lines(img)[1] or ""
@@ -951,7 +897,6 @@ end
 ---@param inline_ctx? table
 ---@return table { text = string, spans = table[], links = table[], inline_anchors = string[], atomic_spans = table[] }
 function M.parse_inline(text, ref_defs, depth, inline_ctx)
-  local collect_runs = (type(inline_ctx) == "table" and inline_ctx.collect_runs == true)
   local st = {
     out = {},
     out_len = 0,
@@ -959,9 +904,6 @@ function M.parse_inline(text, ref_defs, depth, inline_ctx)
     links = {},
     inline_anchors = {},
     atomic_spans = {},
-    runs = collect_runs and {} or nil,
-    collect_runs = collect_runs,
-    has_inline_math = false,
     ref_defs = ref_defs,
     depth = depth or 0,
     inline_ctx = inline_ctx,
@@ -1010,8 +952,6 @@ function M.parse_inline(text, ref_defs, depth, inline_ctx)
     links = st.links,
     inline_anchors = st.inline_anchors,
     atomic_spans = st.atomic_spans,
-    runs = st.runs,
-    has_inline_math = st.has_inline_math,
   }
 end
 
@@ -1309,7 +1249,7 @@ local function collect_ts_highlights(src, ts_lang, code_lines)
 end
 
 local function wrap_code_body(code_lines, per_row_hls, width)
-  local body_lines, rel_hl_ops = {}, {}
+  local body_lines, rel_hl_ops, line_map = {}, {}, {}
   local first_pref, cont_pref = "│ ", "│ ↪ "
   local max_w1 = math.max(8, width - strw(first_pref))
   local max_w2 = math.max(8, width - strw(cont_pref))
@@ -1320,6 +1260,7 @@ local function wrap_code_body(code_lines, per_row_hls, width)
       local rel_l = #body_lines
       table.insert(body_lines, first_pref)
       table.insert(rel_hl_ops, { line = rel_l, col = 0, end_col = #first_pref, hl = "PyoBoxBorder", priority = 200 })
+      line_map[rel_l] = { src_row = row0, src_col_start = 0, src_col_end = 0, prefix_bytes = #first_pref }
     else
       local idx, first_seg = 1, true
       while idx <= #chars do
@@ -1352,6 +1293,7 @@ local function wrap_code_body(code_lines, per_row_hls, width)
           table.insert(rel_hl_ops, { line = rel_l, col = #"│ ", end_col = #pref, hl = "PyoWrapMarker", priority = 200 })
         end
         local pbytes = #pref
+        line_map[rel_l] = { src_row = row0, src_col_start = seg_bs, src_col_end = seg_be, prefix_bytes = pbytes }
         for _, cap in ipairs(per_row_hls[row0] or {}) do
           local ov_s, ov_e = math.max(seg_bs, cap.col), math.min(seg_be, cap.end_col)
           if ov_e > ov_s then
@@ -1368,7 +1310,7 @@ local function wrap_code_body(code_lines, per_row_hls, width)
       end
     end
   end
-  return { lines = body_lines, hl_ops = rel_hl_ops }
+  return { lines = body_lines, hl_ops = rel_hl_ops, line_map = line_map }
 end
 
 --- Render a responsive boxed code block with wrapped lines & Treesitter highlighting.
@@ -1393,6 +1335,16 @@ function M.render_code_box(code_src, lang, header_left, header_right, status_hl,
   local base_line0 = #ctx.lines
   for _, bl in ipairs(cached.lines) do
     table.insert(ctx.lines, bl)
+  end
+  if ctx.code_line_map and type(ctx.src_body_start_line0) == "number" then
+    for rel_l, m in pairs(cached.line_map or {}) do
+      ctx.code_line_map[base_line0 + rel_l] = {
+        src_line0 = ctx.src_body_start_line0 + m.src_row,
+        src_col_start = m.src_col_start,
+        src_col_end = m.src_col_end,
+        prefix_bytes = m.prefix_bytes,
+      }
+    end
   end
   for _, op in ipairs(cached.hl_ops) do
     table.insert(ctx.hl_ops, {
@@ -1908,12 +1860,83 @@ local function extract_ref_defs(raw_lines)
   return defs, ref_lines
 end
 
-local function match_single_dollar_math(line)
-  if not line or line:match("^%s*%$%$") then
-    return nil
+local function find_unescaped_dollar(s, from_idx)
+  local i, n = from_idx or 1, #s
+  while i <= n do
+    local p = s:find("$", i, true)
+    if not p then
+      return nil
+    end
+    local bs, k = 0, p - 1
+    while k >= 1 and s:sub(k, k) == "\\" do
+      bs = bs + 1
+      k = k - 1
+    end
+    if bs % 2 == 0 then
+      return p
+    end
+    i = p + 1
   end
-  local inner = vim.trim(line:match("^%s*%$([^%$]+)%$%s*$") or "")
-  return inner ~= "" and inner or nil
+  return nil
+end
+
+local function consume_single_dollar_math(lines, i)
+  local line, n = lines[i], #lines
+  if not line or line:match("^%s*%$%$") then
+    return nil, i
+  end
+  local _, open_e = line:find("^%s*%$")
+  if not open_e then
+    return nil, i
+  end
+  local close1 = find_unescaped_dollar(line, open_e + 1)
+  if close1 then
+    if line:sub(close1, close1 + 1) == "$$" then
+      return nil, i
+    end
+    local post = line:sub(close1 + 1)
+    if post:match("^[%.,;:%?!%s]*$") and not find_unescaped_dollar(post, 1) then
+      local inner = vim.trim(line:sub(open_e + 1, close1 - 1))
+      if inner ~= "" then
+        return inner, i + 1
+      end
+    end
+    return nil, i
+  end
+
+  local mlines = {}
+  local first_rest = line:sub(open_e + 1)
+  if vim.trim(first_rest) ~= "" then
+    table.insert(mlines, first_rest)
+  end
+  local j = i + 1
+  while j <= n do
+    local cur = lines[j]
+    if cur:match("^%s*$") or match_fence_open(cur) then
+      return nil, i
+    end
+    local ds = find_unescaped_dollar(cur, 1)
+    if ds then
+      if cur:sub(ds, ds + 1) == "$$" then
+        return nil, i
+      end
+      local cpost = cur:sub(ds + 1)
+      if cpost:match("^[%.,;:%?!%s]*$") and not find_unescaped_dollar(cpost, 1) then
+        local pre = cur:sub(1, ds - 1)
+        if vim.trim(pre) ~= "" then
+          table.insert(mlines, pre)
+        end
+        local joined = vim.trim(table.concat(mlines, "\n"))
+        if joined ~= "" then
+          return joined, j + 1
+        end
+      end
+      return nil, i
+    end
+    table.insert(mlines, cur)
+    j = j + 1
+  end
+  return nil, i
 end
 
 local function match_standalone_math_env(line)
@@ -1980,11 +2003,7 @@ local function consume_math_block(lines, i)
     return vim.trim(table.concat(mlines, "\n")), j
   end
 
-  local sd = match_single_dollar_math(line)
-  if sd then
-    return sd, i + 1
-  end
-  return nil, i
+  return consume_single_dollar_math(lines, i)
 end
 
 local function split_inline_dd(line)
@@ -2018,50 +2037,10 @@ local function split_inline_dd(line)
 end
 
 local function emit_prose_segment(seg_text, width, first_prefix, cont_prefix, prefix_hl, base_hl, ctx)
-  local parsed = M.parse_inline(seg_text, ctx.ref_defs, 0, ctx.use_driver_inline_math and { collect_runs = true } or ctx)
-  if ctx.use_driver_inline_math and parsed.has_inline_math and parsed.runs and #parsed.runs > 0 then
-    local start_line = #ctx.lines + 1
-    local spec = {
-      kind = "math_prose",
-      runs = parsed.runs,
-      max_cols = math.max(8, width - strw(first_prefix)),
-      scale = ctx.latex_inline_scale or 1.0,
-      base_factor = ctx.latex_inline_base_factor or 1.32,
-      mathtext_fontset = ctx.mathtext_fontset,
-      fg = (base_hl == "PyoMdQuote" and ctx.quote_fg) or ctx.math_fg,
-      accent = ctx.link_fg,
-      code_fg = ctx.code_fg,
-      font_family = ctx.font_family,
-      font_bold = ctx.font_bold,
-      font_regular = ctx.font_regular,
-    }
-    if try_driver_block(spec, ctx, function(img)
-      local cont_hl = (base_hl == "PyoMdQuote") and prefix_hl or (prefix_hl and "PyoBoxBorder" or nil)
-      for r_idx, pl in ipairs(graphics.placeholder_lines(img)) do
-        local lidx = #ctx.lines + 1
-        local pref = (r_idx == 1) and first_prefix or cont_prefix
-        local phl = (r_idx == 1) and prefix_hl or cont_hl
-        local fl = pref .. pl
-        table.insert(ctx.lines, fl)
-        if phl and #pref > 0 then
-          table.insert(ctx.hl_ops, { line = lidx - 1, col = 0, end_col = #pref, hl = phl, priority = 200 })
-        end
-        table.insert(ctx.hl_ops, { line = lidx - 1, col = #pref, end_col = #fl, hl = img.hl, priority = 200 })
-      end
-      if ctx.anchors then
-        for _, aid in ipairs(parsed.inline_anchors or {}) do
-          register_anchor(ctx, aid, start_line, true)
-        end
-      end
-      if ctx.link_lines and parsed.links and parsed.links[1] then
-        for ln = start_line, #ctx.lines do
-          ctx.link_lines[ln] = ctx.link_lines[ln] or parsed.links[1].url
-        end
-      end
-    end) then
-      return
-    end
-  end
+  local inline_ctx = (base_hl == "PyoMdQuote" and ctx and ctx.quote_fg)
+    and vim.tbl_extend("force", ctx, { inline_fg = ctx.quote_fg })
+    or ctx
+  local parsed = M.parse_inline(seg_text, ctx.ref_defs, 0, inline_ctx)
   wrap_styled(parsed, width, first_prefix, cont_prefix, prefix_hl, base_hl, ctx)
 end
 
@@ -2219,6 +2198,31 @@ local function consume_list_or_para(raw_lines, ref_lines, i, n, width, ctx)
   return i
 end
 
+local function append_code_box_spans(line_spans, box_map, header_src, footer_src, box_start, box_end)
+  table.insert(line_spans, { src_start = header_src, src_end = header_src, prev_start = box_start, prev_end = box_start })
+  local cur_s, first_p, last_p = nil, nil, nil
+  for pl0 = box_start, box_end - 2 do
+    local m = box_map and box_map[pl0]
+    if m then
+      local s = m.src_line0 + 1
+      if s == cur_s then
+        last_p = pl0 + 1
+      else
+        if cur_s then
+          table.insert(line_spans, { src_start = cur_s, src_end = cur_s, prev_start = first_p, prev_end = last_p })
+        end
+        cur_s, first_p, last_p = s, pl0 + 1, pl0 + 1
+      end
+    end
+  end
+  if cur_s then
+    table.insert(line_spans, { src_start = cur_s, src_end = cur_s, prev_start = first_p, prev_end = last_p })
+  end
+  if box_end > box_start then
+    table.insert(line_spans, { src_start = footer_src, src_end = footer_src, prev_start = box_end, prev_end = box_end })
+  end
+end
+
 ---@param ctx table
 function M.render(raw_lines, ctx)
   local clean_lines = {}
@@ -2232,6 +2236,8 @@ function M.render(raw_lines, ctx)
   local i, n = 1, #raw_lines
 
   while i <= n do
+    local src_start = i
+    local prev_start = #ctx.lines + 1
     local line = raw_lines[i]
     local fence = (not ref_lines[i]) and match_fence_open(line) or nil
     local mtex, next_m_i
@@ -2260,7 +2266,15 @@ function M.render(raw_lines, ctx)
       local lang = info_str:match("^(%S+)") or "text"
       local block = {}
       i = consume_fence(raw_lines, i, fence, block)
-      M.render_code_box(table.concat(block, "\n"), lang, (info_str ~= "") and info_str or lang, nil, nil, width, ctx)
+      local box_ctx = ctx
+      local box_map = ctx.code_line_map or (ctx.line_spans and {} or nil)
+      if box_map then
+        box_ctx = vim.tbl_extend("force", ctx, { code_line_map = box_map, src_body_start_line0 = src_start })
+      end
+      M.render_code_box(table.concat(block, "\n"), lang, (info_str ~= "") and info_str or lang, nil, nil, width, box_ctx)
+      if ctx.line_spans and #ctx.lines >= prev_start then
+        append_code_box_spans(ctx.line_spans, box_map, src_start, math.max(src_start, i - 1), prev_start, #ctx.lines)
+      end
     elseif mtex ~= nil then
       if mtex ~= "" then
         render_math_block(mtex, width, ctx)
@@ -2304,6 +2318,14 @@ function M.render(raw_lines, ctx)
       i = i + 1
     else
       i = consume_list_or_para(raw_lines, ref_lines, i, n, width, ctx)
+    end
+    if ctx.line_spans and not fence and #ctx.lines >= prev_start then
+      table.insert(ctx.line_spans, {
+        src_start = src_start,
+        src_end = math.max(src_start, i - 1),
+        prev_start = prev_start,
+        prev_end = #ctx.lines,
+      })
     end
   end
 end

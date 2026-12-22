@@ -23,6 +23,13 @@ local function client_request(c, method, params, handler, bufnr)
   return c.request(method, params, handler, bufnr)
 end
 
+local function client_notify(c, method, params)
+  if HAS_NVIM_011 then
+    return c.notify(c, method, params)
+  end
+  return c.notify(method, params)
+end
+
 local function client_cancel_request(c, id)
   if HAS_NVIM_011 then
     return pcall(c.cancel_request, c, id)
@@ -45,6 +52,7 @@ local function client_stop(c, force)
 end
 
 local enabled = true
+local server_opts = {}
 local entries = {} -- src_buf -> entry
 local vbuf_to_src = {} -- vbuf -> src_buf
 local global_augroup_ready = false
@@ -291,23 +299,212 @@ local function get_proxy_encoding(entry)
   return "utf-16"
 end
 
-local function byte_col_to_lsp(vbuf_lines, lnum, byte_col, enc)
-  local line = vbuf_lines[lnum + 1] or ""
-  local col = math.max(0, math.min(tonumber(byte_col) or 0, #line))
+local function str_byte_to_lsp(line, byte_col, enc)
+  local s = line or ""
+  local col = math.max(0, math.min(tonumber(byte_col) or 0, #s))
   if enc == "utf-8" then
     return col
   end
   if HAS_NVIM_011 then
-    local ok11, idx = pcall(vim.str_utfindex, line, enc, col)
+    local ok11, idx = pcall(vim.str_utfindex, s, enc or "utf-16", col)
     if ok11 and type(idx) == "number" then
       return idx
     end
   end
-  local ok10, u32, u16 = pcall(vim.str_utfindex, line, col)
+  local ok10, u32, u16 = pcall(vim.str_utfindex, s, col)
   if ok10 then
     return (enc == "utf-32") and u32 or u16
   end
   return col
+end
+
+local function byte_col_to_lsp(vbuf_lines, lnum, byte_col, enc)
+  return str_byte_to_lsp(vbuf_lines[lnum + 1], byte_col, enc)
+end
+
+local function lsp_char_to_byte(line, char_idx, enc)
+  local s = tostring(line or "")
+  local idx = math.max(0, tonumber(char_idx) or 0)
+  if enc == "utf-8" then
+    return math.min(idx, #s)
+  end
+  if HAS_NVIM_011 then
+    local ok11, b = pcall(vim.str_byteindex, s, enc or "utf-16", idx, false)
+    if ok11 and type(b) == "number" then
+      return math.max(0, math.min(b, #s))
+    end
+  end
+  local ok10, b = pcall(vim.str_byteindex, s, idx, (enc or "utf-16") == "utf-16")
+  if ok10 and type(b) == "number" then
+    return math.max(0, math.min(b, #s))
+  end
+  return math.min(idx, #s)
+end
+
+local function build_rev_preview_map(code_line_map)
+  local rev = {}
+  for pl0, m in pairs(code_line_map or {}) do
+    if type(m) == "table" and type(m.src_line0) == "number" then
+      local list = rev[m.src_line0]
+      if not list then
+        list = {}
+        rev[m.src_line0] = list
+      end
+      table.insert(list, {
+        preview_line0 = pl0,
+        src_col_start = m.src_col_start or 0,
+        src_col_end = m.src_col_end or 0,
+        prefix_bytes = m.prefix_bytes or 0,
+      })
+    end
+  end
+  for _, list in pairs(rev) do
+    table.sort(list, function(a, b)
+      if a.src_col_start ~= b.src_col_start then
+        return a.src_col_start < b.src_col_start
+      end
+      return a.preview_line0 < b.preview_line0
+    end)
+  end
+  return rev
+end
+
+local function preview_pos_to_vbuf(entry, pos, enc)
+  if type(pos) ~= "table" or type(pos.line) ~= "number" or not entry.preview_line_map then
+    return nil
+  end
+  local m = entry.preview_line_map[pos.line]
+  if not m or not entry.preview_buf or not vim.api.nvim_buf_is_valid(entry.preview_buf)
+    or not vim.api.nvim_buf_is_valid(entry.vbuf) then
+    return nil
+  end
+  local p_line = vim.api.nvim_buf_get_lines(entry.preview_buf, pos.line, pos.line + 1, false)[1] or ""
+  local p_byte = lsp_char_to_byte(p_line, pos.character, enc)
+  if p_byte < (m.prefix_bytes or 0) then
+    return nil
+  end
+  local src_byte = math.min((m.src_col_start or 0) + (p_byte - (m.prefix_bytes or 0)), m.src_col_end or 0)
+  local v_line = vim.api.nvim_buf_get_lines(entry.vbuf, m.src_line0, m.src_line0 + 1, false)[1] or ""
+  return {
+    line = m.src_line0,
+    character = str_byte_to_lsp(v_line, src_byte, enc),
+  }
+end
+
+local function vbuf_pos_to_preview(entry, pos, enc, v_lines, p_lines, is_end)
+  if type(pos) ~= "table" or type(pos.line) ~= "number" or not entry.rev_preview_map then
+    return pos
+  end
+  local segs = entry.rev_preview_map[pos.line]
+  if not segs or #segs == 0 then
+    return pos
+  end
+  local v_line = v_lines[pos.line + 1] or ""
+  local src_byte = lsp_char_to_byte(v_line, pos.character, enc)
+  local chosen = nil
+  for _, seg in ipairs(segs) do
+    local s, e = seg.src_col_start, seg.src_col_end
+    if is_end then
+      if src_byte >= s and src_byte <= e then
+        chosen = seg
+        break
+      end
+    else
+      if src_byte >= s and (src_byte < e or s == e) then
+        chosen = seg
+        break
+      end
+    end
+  end
+  if not chosen then
+    chosen = (src_byte < segs[1].src_col_start) and segs[1] or segs[#segs]
+  end
+  local clamped_src = math.max(chosen.src_col_start, math.min(src_byte, chosen.src_col_end))
+  local p_byte = chosen.prefix_bytes + (clamped_src - chosen.src_col_start)
+  local p_line = p_lines[chosen.preview_line0 + 1] or ""
+  return {
+    line = chosen.preview_line0,
+    character = str_byte_to_lsp(p_line, p_byte, enc),
+  }
+end
+
+local function map_preview_range(entry, range, enc, v_lines, p_lines)
+  if type(range) ~= "table" then
+    return range
+  end
+  return {
+    start = vbuf_pos_to_preview(entry, range.start, enc, v_lines, p_lines, false),
+    ["end"] = vbuf_pos_to_preview(entry, range["end"], enc, v_lines, p_lines, true),
+  }
+end
+
+local function uri_matches_virt(uri, virt_uri, norm_virt)
+  return type(uri) == "string"
+    and (uri == virt_uri or (norm_virt ~= nil and uri:sub(1, 7) == "file://" and norm_file_uri(uri) == norm_virt))
+end
+
+local function rewrite_preview_response(entry, method, res, enc)
+  if res == nil or res == vim.NIL or not entry.preview_buf or not vim.api.nvim_buf_is_valid(entry.preview_buf)
+    or not vim.api.nvim_buf_is_valid(entry.vbuf) then
+    return res
+  end
+  local v_lines = vim.api.nvim_buf_get_lines(entry.vbuf, 0, -1, false)
+  local p_lines = vim.api.nvim_buf_get_lines(entry.preview_buf, 0, -1, false)
+  local virt_uri, preview_uri = entry.virt_uri, entry.preview_uri
+  local norm_virt = norm_file_uri(virt_uri)
+
+  local function map_item(item)
+    if type(item) ~= "table" then
+      return item
+    end
+    if item.uri and item.range then
+      if uri_matches_virt(item.uri, virt_uri, norm_virt) then
+        local out = vim.deepcopy(item)
+        out.uri = preview_uri
+        out.range = map_preview_range(entry, item.range, enc, v_lines, p_lines)
+        return out
+      end
+      return item
+    end
+    if item.targetUri then
+      local out = vim.deepcopy(item)
+      if item.originSelectionRange then
+        out.originSelectionRange = map_preview_range(entry, item.originSelectionRange, enc, v_lines, p_lines)
+      end
+      if uri_matches_virt(item.targetUri, virt_uri, norm_virt) then
+        out.targetUri = preview_uri
+        out.targetRange = map_preview_range(entry, item.targetRange, enc, v_lines, p_lines)
+        out.targetSelectionRange = map_preview_range(entry, item.targetSelectionRange, enc, v_lines, p_lines)
+      end
+      return out
+    end
+    if method == "textDocument/documentHighlight" and item.range then
+      local out = vim.deepcopy(item)
+      out.range = map_preview_range(entry, item.range, enc, v_lines, p_lines)
+      return out
+    end
+    return item
+  end
+
+  if type(res) ~= "table" then
+    return res
+  end
+  if method == "textDocument/hover" then
+    if type(res.range) == "table" then
+      local out = vim.deepcopy(res)
+      out.range = map_preview_range(entry, res.range, enc, v_lines, p_lines)
+      return out
+    end
+    return res
+  end
+  if res[1] ~= nil or vim.islist(res) then
+    local out = {}
+    for _, item in ipairs(res) do
+      table.insert(out, map_item(item))
+    end
+    return out
+  end
+  return map_item(res)
 end
 
 local function publish_diagnostics(entry)
@@ -522,6 +719,17 @@ local function filter_safe_result(entry, method, mapped)
   return nil, mapped
 end
 
+local PREVIEW_READONLY_METHODS = {
+  ["textDocument/definition"] = true,
+  ["textDocument/declaration"] = true,
+  ["textDocument/typeDefinition"] = true,
+  ["textDocument/implementation"] = true,
+  ["textDocument/references"] = true,
+  ["textDocument/hover"] = true,
+  ["textDocument/signatureHelp"] = true,
+  ["textDocument/documentHighlight"] = true,
+}
+
 local function make_proxy_cmd(entry)
   return function(dispatchers, _config)
     entry.proxy_dispatchers = dispatchers
@@ -556,6 +764,15 @@ local function make_proxy_cmd(entry)
           return reply_async(msg_id, callback, notify_reply_callback, function() return vim.NIL end)
         end
 
+        local is_preview = entry.preview_uri ~= nil
+          and type(params) == "table"
+          and type(params.textDocument) == "table"
+          and params.textDocument.uri == entry.preview_uri
+
+        if is_preview and not PREVIEW_READONLY_METHODS[method] then
+          return reply_async(msg_id, callback, notify_reply_callback)
+        end
+
         local ok_sync, sync_err = pcall(M.sync, entry.src_buf, false)
         if not ok_sync then
           util.notify_err("LSP sync", sync_err)
@@ -564,19 +781,36 @@ local function make_proxy_cmd(entry)
         if not backend then
           return reply_async(msg_id, callback, notify_reply_callback)
         end
-        if method == "textDocument/completion" then
+        if method == "textDocument/completion" and not is_preview then
           entry.last_completion_client_id = backend.id
         end
 
-        local fwd_params = M._rewrite_uris(params, entry.src_uri, entry.virt_uri)
+        local backend_enc = backend.offset_encoding or get_proxy_encoding(entry)
+        local fwd_params
+        if is_preview then
+          local src_pos = preview_pos_to_vbuf(entry, params.position, backend_enc)
+          if not src_pos then
+            return reply_async(msg_id, callback, notify_reply_callback)
+          end
+          fwd_params = M._rewrite_uris(params, entry.preview_uri, entry.virt_uri)
+          fwd_params.position = src_pos
+        else
+          fwd_params = M._rewrite_uris(params, entry.src_uri, entry.virt_uri)
+        end
+
         local ok, breq_id = client_request(backend, method, fwd_params, function(err, res)
           pending_cancels[msg_id] = nil
           if closing then
             return
           end
-          local mapped = (res ~= nil) and M._rewrite_uris(res, entry.virt_uri, entry.src_uri) or res
-          local guard_err, safe_mapped = filter_safe_result(entry, method, mapped)
-          callback((guard_err and not err) and guard_err or err, safe_mapped)
+          if is_preview then
+            local mapped_res = (res ~= nil) and rewrite_preview_response(entry, method, res, backend_enc) or res
+            callback(err, mapped_res)
+          else
+            local mapped = (res ~= nil) and M._rewrite_uris(res, entry.virt_uri, entry.src_uri) or res
+            local guard_err, safe_mapped = filter_safe_result(entry, method, mapped)
+            callback((guard_err and not err) and guard_err or err, safe_mapped)
+          end
           if notify_reply_callback then
             notify_reply_callback(msg_id)
           end
@@ -609,6 +843,92 @@ local function make_proxy_cmd(entry)
   end
 end
 
+local function configure_backend_client(entry, client, python_override, force)
+  if not entry or not client or not is_python_lsp_client(client) then
+    return
+  end
+  local server = require("pyo.server")
+  local repo_root = server.find_repo_root(entry.filepath)
+  local nb_dir = vim.fn.fnamemodify(entry.filepath, ":p:h")
+
+  local py = (type(python_override) == "string" and python_override ~= "") and python_override or nil
+  if not py then
+    local venv = server.get_venv_for_path(entry.filepath, server_opts)
+    py = venv and venv.python or nil
+  end
+  py = (type(py) == "string" and py ~= "" and vim.fn.executable(py) == 1) and py or nil
+
+  local cur_settings = (type(client.settings) == "table" and next(client.settings) ~= nil)
+    and client.settings
+    or (client.config and client.config.settings)
+    or {}
+
+  local extra_paths, seen_paths = {}, {}
+  local function add_path(p, check_dir)
+    if type(p) ~= "string" or p == "" then
+      return
+    end
+    local norm = vim.fs.normalize(p)
+    if not seen_paths[norm] and (not check_dir or vim.fn.isdirectory(norm) == 1) then
+      seen_paths[norm] = true
+      table.insert(extra_paths, norm)
+    end
+  end
+
+  local existing_extra = (client.name == "pylsp")
+    and (((((cur_settings.pylsp or {}).plugins or {}).jedi or {}).extra_paths))
+    or (((cur_settings.python or {}).analysis or {}).extraPaths)
+  if type(existing_extra) == "table" then
+    for _, p in ipairs(existing_extra) do
+      add_path(p, false)
+    end
+  end
+  add_path(repo_root, true)
+  add_path(repo_root .. "/src", true)
+  add_path(nb_dir, true)
+
+  entry.configured_clients = entry.configured_clients or {}
+  local sig = tostring(py or "") .. "\31" .. table.concat(extra_paths, "\31")
+  if not force and entry.configured_clients[client.id] == sig then
+    return
+  end
+
+  local next_settings = vim.deepcopy(cur_settings)
+  if client.name == "pylsp" then
+    next_settings.pylsp = next_settings.pylsp or {}
+    next_settings.pylsp.plugins = next_settings.pylsp.plugins or {}
+    next_settings.pylsp.plugins.jedi = next_settings.pylsp.plugins.jedi or {}
+    next_settings.pylsp.plugins.jedi.extra_paths = extra_paths
+    if py then
+      next_settings.pylsp.plugins.jedi.environment = py
+    end
+  else
+    next_settings.python = next_settings.python or {}
+    next_settings.python.analysis = next_settings.python.analysis or {}
+    next_settings.python.analysis.extraPaths = extra_paths
+    if py then
+      next_settings.python.pythonPath = py
+    end
+  end
+
+  client.settings = next_settings
+  if type(client.config) == "table" then
+    client.config.settings = vim.deepcopy(next_settings)
+  end
+  pcall(client_notify, client, "workspace/didChangeConfiguration", { settings = next_settings })
+  entry.configured_clients[client.id] = sig
+end
+
+local function attach_preview_client(entry, pbuf)
+  if not entry or not pbuf or not vim.api.nvim_buf_is_valid(pbuf) or not entry.proxy_client_id then
+    return
+  end
+  local proxy = vim.lsp.get_client_by_id(entry.proxy_client_id)
+  if proxy and not client_is_stopped(proxy) and not vim.lsp.buf_is_attached(pbuf, entry.proxy_client_id) then
+    pcall(vim.lsp.buf_attach_client, pbuf, entry.proxy_client_id)
+  end
+end
+
 local function refresh_proxy(entry, merge)
   if not entry or not entry.proxy_client_id or not vim.api.nvim_buf_is_valid(entry.vbuf) then
     return false
@@ -631,6 +951,9 @@ local function ensure_proxy_client(src_buf, backend_client_id)
   end
   local backend = backend_client_id and vim.lsp.get_client_by_id(backend_client_id) or nil
   if (backend and backend.name == "pyo_lsp") or refresh_proxy(entry, true) then
+    if entry.preview_buf then
+      attach_preview_client(entry, entry.preview_buf)
+    end
     return
   end
   entry.proxy_client_id = vim.lsp.start({
@@ -639,6 +962,9 @@ local function ensure_proxy_client(src_buf, backend_client_id)
     root_dir = (backend and backend.root_dir) or vim.fn.fnamemodify(entry.filepath, ":p:h"),
     capabilities = backend and backend.capabilities or nil,
   }, { bufnr = src_buf, reuse_client = function() return false end })
+  if entry.preview_buf then
+    attach_preview_client(entry, entry.preview_buf)
+  end
 end
 
 local function ensure_global_autocmds()
@@ -662,7 +988,11 @@ local function ensure_global_autocmds()
       local client = cid and vim.lsp.get_client_by_id(cid) or nil
       if vbuf_to_src[bufnr] then
         if is_python_lsp_client(client) then
-          ensure_proxy_client(vbuf_to_src[bufnr], cid)
+          local src_buf = vbuf_to_src[bufnr]
+          if entries[src_buf] then
+            configure_backend_client(entries[src_buf], client, nil, false)
+          end
+          ensure_proxy_client(src_buf, cid)
         elseif client and client.name ~= "pyo_lsp" then
           schedule_detach(bufnr, cid)
         end
@@ -697,6 +1027,7 @@ end
 ---@param opts? table { lsp?: { enabled?: boolean, clients?: string[], ignore_clients?: string[] } }
 function M.setup(opts)
   opts = opts or {}
+  server_opts = { cache = opts.cache, cache_dir = opts.cache_dir }
   explicit_clients, ignored_clients = {}, {}
   local function fill_set(src, dst)
     for _, name in ipairs(type(src) == "table" and src or {}) do
@@ -812,6 +1143,11 @@ function M.attach(src_buf, filepath, initial_lines)
     proxy_dispatchers = nil,
     last_completion_client_id = nil,
     sync_timer = nil,
+    configured_clients = {},
+    preview_buf = nil,
+    preview_uri = nil,
+    preview_line_map = nil,
+    rev_preview_map = nil,
   }
   vbuf_to_src[vbuf] = src_buf
 
@@ -846,6 +1182,71 @@ function M.schedule_sync(src_buf)
       M.sync(src_buf, false)
     end
   end))
+end
+
+--- Attach or update read-only LSP bridging (goto-def, hover, references) for a preview buffer.
+---@param src_buf integer
+---@param pbuf integer
+---@param code_line_map? table
+function M.attach_preview(src_buf, pbuf, code_line_map)
+  local entry = entries[src_buf]
+  if not entry or not enabled or not pbuf or not vim.api.nvim_buf_is_valid(pbuf) then
+    return false
+  end
+  entry.preview_buf = pbuf
+  entry.preview_uri = vim.uri_from_bufnr(pbuf)
+  if code_line_map ~= nil then
+    entry.preview_line_map = code_line_map
+    entry.rev_preview_map = build_rev_preview_map(code_line_map)
+  elseif entry.preview_line_map == nil then
+    entry.preview_line_map = {}
+    entry.rev_preview_map = {}
+  end
+  attach_preview_client(entry, pbuf)
+  return true
+end
+
+--- Detach preview LSP bridging when a preview buffer is torn down.
+---@param src_buf integer|nil
+---@param pbuf integer|nil
+function M.detach_preview(src_buf, pbuf)
+  local entry = src_buf and entries[src_buf] or nil
+  if not entry then
+    return
+  end
+  local target = pbuf or entry.preview_buf
+  if target and entry.proxy_client_id and vim.api.nvim_buf_is_valid(target)
+    and vim.lsp.buf_is_attached(target, entry.proxy_client_id) then
+    pcall(vim.lsp.buf_detach_client, target, entry.proxy_client_id)
+  end
+  if not pbuf or entry.preview_buf == pbuf then
+    entry.preview_buf = nil
+    entry.preview_uri = nil
+    entry.preview_line_map = nil
+    entry.rev_preview_map = nil
+  end
+end
+
+--- Push active session venv pythonPath & workspace extraPaths to attached Python LSP backends.
+---@param target_path? string
+---@param python_path? string
+---@param force? boolean
+function M.refresh_python_env(target_path, python_path, force)
+  local server = require("pyo.server")
+  local target_root = target_path and target_path ~= "" and server.find_repo_root(target_path) or nil
+  local updated = 0
+  for _, entry in pairs(entries) do
+    if vim.api.nvim_buf_is_valid(entry.vbuf)
+      and (not target_root or server.find_repo_root(entry.filepath) == target_root) then
+      for _, client in ipairs(vim.lsp.get_clients({ bufnr = entry.vbuf })) do
+        if is_python_lsp_client(client) then
+          configure_backend_client(entry, client, python_path, force == true)
+          updated = updated + 1
+        end
+      end
+    end
+  end
+  return updated
 end
 
 --- Recreate the virtual .py buffer when a notebook file is renamed via :saveas.

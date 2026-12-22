@@ -471,16 +471,12 @@ do
     end
 
     for i = 1, 100 * SCALE do
-      local k_kind = choice({ "heading", "math", "inline_math", "math_prose", "image", "", nil })
+      local k_kind = choice({ "heading", "math", "inline_math", "image", "", nil })
       local blk = {
         kind = k_kind,
         level = choice({ 1, 2, 3, nil }),
         text = choice({ nil, "Title", rand_tok_str(1, 5) }),
         tex = choice({ nil, "x^2", rand_tok_str(1, 4) }),
-        runs = (k_kind == "math_prose") and {
-          { t = "text", s = rand_tok_str(1, 3), style = choice({ nil, "bold", "code", "link" }) },
-          { t = "math", s = choice({ "x^2", rand_tok_str(1, 3) }) },
-        } or nil,
         code_fg = choice({ nil, "#e49b5d" }),
         data_hash = choice({ nil, "abcd1234", "" }),
         path = choice({ nil, "/tmp/x.jpg" }),

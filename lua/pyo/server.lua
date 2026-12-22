@@ -12,6 +12,7 @@ M.python_path = nil
 local next_req_id = 0
 local batch_queues = {} -- norm_path -> list of batch payloads
 local batch_active = {} -- norm_path -> req_id
+local active_venvs = {} -- canon_root -> { python, venv_dir, repo_root }
 local event_handler = nil
 
 function M.plugin_root()
@@ -178,6 +179,18 @@ local function handle_line(line)
     end
   end
 
+  if ev.event == "ephemeral_venv_ready"
+    and type(ev.repo_root) == "string" and ev.repo_root ~= ""
+    and type(ev.python) == "string" and ev.python ~= "" then
+    local real_root = uv.fs_realpath(ev.repo_root) or ev.repo_root
+    local canon_root = vim.fs.normalize(real_root)
+    active_venvs[canon_root] = {
+      python = ev.python,
+      venv_dir = ev.venv_dir,
+      repo_root = canon_root,
+    }
+  end
+
   if event_handler then
     event_handler(ev)
   end
@@ -210,6 +223,45 @@ function M.find_repo_root(path)
     or start_dir
   local real = uv.fs_realpath(root) or root
   return vim.fs.normalize(real)
+end
+
+local function read_venv_cache_map(opts)
+  local f = io.open(M.cache_dir(opts) .. "/venv_cache.json", "rb")
+  if not f then
+    return nil
+  end
+  local raw = f:read("*a") or ""
+  f:close()
+  local ok_json, cache_map = pcall(vim.json.decode, raw)
+  return (ok_json and type(cache_map) == "table") and cache_map or nil
+end
+
+local function valid_cached_entry(entry)
+  return type(entry) == "table"
+    and type(entry.venv_dir) == "string" and entry.venv_dir ~= ""
+    and type(entry.python) == "string" and entry.python ~= ""
+    and vim.fn.isdirectory(entry.venv_dir) == 1
+    and vim.fn.executable(entry.python) == 1
+end
+
+--- Return active or persisted session venv metadata ({ python, venv_dir, repo_root }) for target_path.
+---@param target_path? string
+---@param opts? table { cache?: boolean, cache_dir?: string }
+---@return table|nil
+function M.get_venv_for_path(target_path, opts)
+  local canon_root = M.find_repo_root(target_path)
+  local act = active_venvs[canon_root]
+  if act and type(act.python) == "string" and act.python ~= "" and vim.fn.executable(act.python) == 1 then
+    return { python = act.python, venv_dir = act.venv_dir, repo_root = canon_root }
+  end
+  if opts and opts.cache == true then
+    local cache_map = read_venv_cache_map(opts)
+    local entry = cache_map and cache_map[canon_root] or nil
+    if valid_cached_entry(entry) then
+      return { python = entry.python, venv_dir = entry.venv_dir, repo_root = canon_root }
+    end
+  end
+  return nil
 end
 
 function M.start(opts)
@@ -269,6 +321,7 @@ function M.start(opts)
         M.job_id = nil
         batch_queues = {}
         batch_active = {}
+        active_venvs = {}
         if event_handler then
           event_handler({ event = "server_exited", code = code })
         end
@@ -322,24 +375,13 @@ function M.clear_cache(target_path, opts)
   local map_path = cdir .. "/venv_cache.json"
   local venvs_dir = vim.fs.normalize(cdir .. "/venvs")
 
-  local f = io.open(map_path, "rb")
-  if not f then
-    return false, "pyo: no valid cached environment for " .. canon_root
-  end
-  local raw = f:read("*a") or ""
-  f:close()
-
-  local ok_json, cache_map = pcall(vim.json.decode, raw)
-  if not ok_json or type(cache_map) ~= "table" then
+  local cache_map = read_venv_cache_map(opts)
+  if not cache_map then
     return false, "pyo: no valid cached environment for " .. canon_root
   end
 
   local entry = cache_map[canon_root]
-  if type(entry) ~= "table"
-    or type(entry.venv_dir) ~= "string" or entry.venv_dir == ""
-    or type(entry.python) ~= "string" or entry.python == ""
-    or vim.fn.isdirectory(entry.venv_dir) ~= 1
-    or vim.fn.executable(entry.python) ~= 1 then
+  if not valid_cached_entry(entry) then
     return false, "pyo: no valid cached environment for " .. canon_root
   end
 
@@ -396,6 +438,7 @@ function M.stop(opts)
     M.job_id = nil
     batch_queues = {}
     batch_active = {}
+    active_venvs = {}
   end
   if event_handler then
     event_handler({ event = "server_stopped" })

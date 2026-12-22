@@ -599,5 +599,236 @@ return function(T)
       vim.cmd("bwipeout! " .. md_pbuf)
       vim.cmd("bwipeout! " .. md_sbuf)
     end)
+
+    it("shows queued status on multi-cell batch, notifies batch_done summary, and reflows on max_image_rows change", function()
+      local tmp = h.mk_tmp_dir("queued_reflow")
+      local nb_p = h.write_nb(tmp .. "/q.ipynb", {
+        { cell_type = "code", execution_count = nil, id = "q1", metadata = {}, outputs = {}, source = { "x = 1" } },
+        { cell_type = "code", execution_count = nil, id = "q2", metadata = {}, outputs = {}, source = { "y = 2" } },
+      })
+      vim.cmd("edit " .. vim.fn.fnameescape(nb_p))
+      local sbuf = vim.api.nvim_get_current_buf()
+      local st = assert(buffer.get_state(sbuf))
+      buffer.toggle_view(sbuf)
+      local pbuf = vim.api.nvim_get_current_buf()
+
+      buffer.mark_cells_queued(sbuf, { 1, 2 })
+      h.assert_eq(st.nb.cells[1].status, "queued")
+      h.assert_eq(st.nb.cells[2].status, "queued")
+      h.wait_for(300, function()
+        return h.lines_join(vim.api.nvim_buf_get_lines(pbuf, 0, -1, false)):find("queued", 1, true) ~= nil
+      end, "Preview buffer did not render queued indicator")
+
+      local notes = {}
+      h.patch(vim, "notify", function(m, lvl) table.insert(notes, { m = tostring(m), l = lvl }) end)
+      buffer.on_server_event({ event = "cell_status", notebook = st.filepath, cell_num = 1, status = "ok", execution_count = 1, elapsed_ms = 5 })
+      buffer.on_server_event({ event = "cell_status", notebook = st.filepath, cell_num = 2, status = "error", execution_count = 2, elapsed_ms = 7 })
+      buffer.on_server_event({ event = "batch_done", notebook = st.filepath })
+      h.assert_true(vim.iter(notes):any(function(n) return n.m:find("finished 2 cells (1 ok, 1 error)", 1, true) ~= nil end))
+
+      vim.cmd("bwipeout! " .. pbuf)
+      vim.cmd("bwipeout! " .. sbuf)
+    end)
+
+    it("preserves exact cursor line and column across toggle_view for ipynb and markdown (including wrapped code and async driver pass-2)", function()
+      pyo.setup({ graphics = "off", max_width = 50 })
+      local tmp = h.mk_tmp_dir("toggle_cursor")
+      local driver = require("pyo.driver")
+
+      -- 1 & 2 & 3: .ipynb with markdown cell (heading + math + 2 paragraphs) and code cell (inner line, long wrapped line, output)
+      local long_line = "result = sum(value for value in range(1, 200))  # wrap_tail_marker"
+      local nb_p = h.write_nb(tmp .. "/cursor.ipynb", {
+        {
+          cell_type = "markdown",
+          id = "cm1",
+          metadata = {},
+          source = { "# Section One\n\n$$x^2 + y^2 = z^2$$\n\nFirst para line.\n\nSecond para target." },
+        },
+        {
+          cell_type = "code",
+          execution_count = 1,
+          id = "cc1",
+          metadata = {},
+          outputs = {
+            { output_type = "stream", name = "stdout", text = "out_line_1\nout_line_2\n" },
+          },
+          source = { "alpha = 1\nbeta = 2\n" .. long_line .. "\ngamma = 3" },
+        },
+      })
+
+      vim.cmd("edit " .. vim.fn.fnameescape(nb_p))
+      local sbuf = vim.api.nvim_get_current_buf()
+      local slines = vim.api.nvim_buf_get_lines(sbuf, 0, -1, false)
+      local function find_line(lines, pat)
+        for i, l in ipairs(lines) do
+          local c = l:find(pat, 1, true)
+          if c then return i, c - 1 end
+        end
+        error("Pattern not found: " .. pat)
+      end
+
+      -- Markdown cell second paragraph -> rendered second paragraph -> exact source line back
+      local md_src_l = find_line(slines, "Second para target.")
+      vim.api.nvim_win_set_cursor(0, { md_src_l, 0 })
+      buffer.toggle_view(sbuf)
+      local pbuf = vim.api.nvim_get_current_buf()
+      local plines = vim.api.nvim_buf_get_lines(pbuf, 0, -1, false)
+      local md_prev_l = find_line(plines, "Second para target.")
+      h.assert_eq(vim.api.nvim_win_get_cursor(0)[1], md_prev_l)
+      buffer.toggle_view(pbuf)
+      h.assert_eq(vim.api.nvim_get_current_buf(), sbuf)
+      h.assert_eq(vim.api.nvim_win_get_cursor(0)[1], md_src_l)
+
+      -- Code cell inner line & exact column round-trip
+      local beta_src_l, beta_src_c = find_line(slines, "beta = 2")
+      vim.api.nvim_win_set_cursor(0, { beta_src_l, beta_src_c + 3 })
+      buffer.toggle_view(sbuf)
+      plines = vim.api.nvim_buf_get_lines(pbuf, 0, -1, false)
+      local beta_prev_l = find_line(plines, "beta = 2")
+      local got_p = vim.api.nvim_win_get_cursor(0)
+      h.assert_eq(got_p[1], beta_prev_l)
+      h.assert_eq(plines[got_p[1]]:sub(got_p[2] + 1, got_p[2] + 1), "a")
+      buffer.toggle_view(pbuf)
+      h.assert_eq(vim.api.nvim_win_get_cursor(0)[1], beta_src_l)
+      h.assert_eq(vim.api.nvim_win_get_cursor(0)[2], beta_src_c + 3)
+
+      -- Long wrapped code line tail marker round-trip
+      local wrap_src_l, wrap_col = find_line(slines, "wrap_tail_marker")
+      vim.api.nvim_win_set_cursor(0, { wrap_src_l, wrap_col + 2 })
+      buffer.toggle_view(sbuf)
+      plines = vim.api.nvim_buf_get_lines(pbuf, 0, -1, false)
+      local wrap_prev_l = find_line(plines, "wrap_tail_marker")
+      got_p = vim.api.nvim_win_get_cursor(0)
+      h.assert_eq(got_p[1], wrap_prev_l)
+      h.assert_eq(plines[got_p[1]]:sub(got_p[2] + 1, got_p[2] + 1), "a")
+      buffer.toggle_view(pbuf)
+      h.assert_eq(vim.api.nvim_win_get_cursor(0)[1], wrap_src_l)
+      h.assert_eq(vim.api.nvim_win_get_cursor(0)[2], wrap_col + 2)
+
+      -- Cursor on cell output in rendered mode toggles back to cell's last code line
+      local gamma_src_l = find_line(slines, "gamma = 3")
+      buffer.toggle_view(sbuf)
+      local out_prev_l = find_line(plines, "out_line_2")
+      vim.api.nvim_win_set_cursor(0, { out_prev_l, 2 })
+      buffer.toggle_view(pbuf)
+      h.assert_eq(vim.api.nvim_win_get_cursor(0)[1], gamma_src_l)
+      vim.cmd("bwipeout! " .. pbuf)
+      vim.cmd("bwipeout! " .. sbuf)
+
+      -- 4: Standalone markdown with heading, fenced python block, display math, and trailing paragraph
+      local md_p = tmp .. "/note.md"
+      h.write_file(md_p, table.concat({
+        "# Heading",
+        "",
+        "```python",
+        "x_in_fence = 42",
+        "y_in_fence = 99",
+        "```",
+        "",
+        "$$a + b = c$$",
+        "",
+        "Trailing markdown paragraph.",
+      }, "\n") .. "\n")
+      vim.cmd("edit " .. vim.fn.fnameescape(md_p))
+      local msrc = vim.api.nvim_get_current_buf()
+      local mlines = vim.api.nvim_buf_get_lines(msrc, 0, -1, false)
+      local fence_src_l, fence_src_c = find_line(mlines, "y_in_fence")
+      vim.api.nvim_win_set_cursor(0, { fence_src_l, fence_src_c + 2 })
+      buffer.toggle_view(msrc)
+      local mpbuf = vim.api.nvim_get_current_buf()
+      local mplines = vim.api.nvim_buf_get_lines(mpbuf, 0, -1, false)
+      local fence_prev_l = find_line(mplines, "y_in_fence")
+      h.assert_eq(vim.api.nvim_win_get_cursor(0)[1], fence_prev_l)
+      h.assert_eq(mplines[fence_prev_l]:sub(vim.api.nvim_win_get_cursor(0)[2] + 1, vim.api.nvim_win_get_cursor(0)[2] + 1), "i")
+      buffer.toggle_view(mpbuf)
+      h.assert_eq(vim.api.nvim_win_get_cursor(0)[1], fence_src_l)
+      h.assert_eq(vim.api.nvim_win_get_cursor(0)[2], fence_src_c + 2)
+
+      local trail_src_l = find_line(mlines, "Trailing markdown paragraph.")
+      vim.api.nvim_win_set_cursor(0, { trail_src_l, 0 })
+      buffer.toggle_view(msrc)
+      mplines = vim.api.nvim_buf_get_lines(mpbuf, 0, -1, false)
+      local trail_prev_l = find_line(mplines, "Trailing markdown paragraph.")
+      h.assert_eq(vim.api.nvim_win_get_cursor(0)[1], trail_prev_l)
+      buffer.toggle_view(mpbuf)
+      h.assert_eq(vim.api.nvim_win_get_cursor(0)[1], trail_src_l)
+      vim.cmd("bwipeout! " .. mpbuf)
+      vim.cmd("bwipeout! " .. msrc)
+
+      -- 5: Async driver pass-2 keeps pending_cursor anchored when untouched and yields when user moves
+      h.with_kitty_transport(function()
+        local async_md = tmp .. "/async.md"
+        h.write_file(async_md, table.concat({
+          "# Async Title",
+          "",
+          "$$x^2 + y^2$$",
+          "",
+          "Final paragraph after math.",
+        }, "\n") .. "\n")
+        vim.cmd("edit " .. vim.fn.fnameescape(async_md))
+        local abuf = vim.api.nvim_get_current_buf()
+        local alines = vim.api.nvim_buf_get_lines(abuf, 0, -1, false)
+        local final_src_l = find_line(alines, "Final paragraph after math.")
+
+        local cached_map = {}
+        local pending_cbs = {}
+        local pending_keys = {}
+        h.patch(driver, "should_use_headings", function() return false end)
+        h.patch(driver, "should_use_math", function() return true end)
+        h.patch(driver, "get_cached", function(k) return cached_map[k] end)
+        h.patch(driver, "request_blocks", function(blocks, _, _, cb)
+          if not blocks or #blocks == 0 then return false end
+          for _, b in ipairs(blocks) do
+            table.insert(pending_keys, b.key)
+          end
+          table.insert(pending_cbs, cb)
+          return true
+        end)
+
+        -- Untouched cursor follows expanded pass-2 position
+        vim.api.nvim_win_set_cursor(0, { final_src_l, 0 })
+        buffer.toggle_view(abuf)
+        local apbuf = vim.api.nvim_get_current_buf()
+        h.assert_true(#pending_cbs == 1 and #pending_keys >= 1)
+        local before_l = find_line(vim.api.nvim_buf_get_lines(apbuf, 0, -1, false), "Final paragraph after math.")
+        h.assert_eq(vim.api.nvim_win_get_cursor(0)[1], before_l)
+
+        for _, k in ipairs(pending_keys) do
+          cached_map[k] = { ok = true, cols = 20, rows = 6, png_b64 = h.DUMMY_PNG_1X1_B64 }
+        end
+        local cb1 = pending_cbs[1]
+        pending_cbs = {}
+        cb1()
+        h.wait_for(400, function()
+          local ls = vim.api.nvim_buf_get_lines(apbuf, 0, -1, false)
+          return #ls > before_l and ls[before_l] ~= "Final paragraph after math."
+        end, "Async pass-2 did not expand rendered preview")
+        local after_l = find_line(vim.api.nvim_buf_get_lines(apbuf, 0, -1, false), "Final paragraph after math.")
+        h.assert_true(after_l > before_l)
+        h.assert_eq(vim.api.nvim_win_get_cursor(0)[1], after_l)
+
+        -- Manual cursor movement before pass-2 cancels pending_cursor snap
+        buffer.toggle_view(apbuf)
+        cached_map = {}
+        pending_keys = {}
+        pending_cbs = {}
+        vim.api.nvim_win_set_cursor(0, { final_src_l, 0 })
+        buffer.toggle_view(abuf)
+        h.assert_true(#pending_cbs == 1)
+        vim.api.nvim_win_set_cursor(0, { 1, 0 })
+        for _, k in ipairs(pending_keys) do
+          cached_map[k] = { ok = true, cols = 20, rows = 6, png_b64 = h.DUMMY_PNG_1X1_B64 }
+        end
+        local cb2 = pending_cbs[1]
+        cb2()
+        h.wait_for(400, function()
+          return find_line(vim.api.nvim_buf_get_lines(apbuf, 0, -1, false), "Final paragraph after math.") > before_l
+        end, "Async pass-2 second run did not expand preview")
+        h.assert_eq(vim.api.nvim_win_get_cursor(0)[1], 1)
+
+        vim.cmd("bwipeout! " .. apbuf)
+        vim.cmd("bwipeout! " .. abuf)
+      end)
+    end)
   end)
 end

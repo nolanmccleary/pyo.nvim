@@ -14,23 +14,23 @@ return function(T)
       h.assert_neq(k1, k3)
       h.assert_neq(k1, driver.make_key(s1, 11, 20))
 
-      local mp1 = {
-        kind = "math_prose",
-        runs = { { t = "text", s = "Let " }, { t = "math", s = "x" } },
+      local im1 = {
+        kind = "inline_math",
+        tex = "x",
         scale = 1.0,
-        code_fg = "#e49b5d",
+        fg = "#ece1d7",
       }
-      local mp2 = {
-        kind = "math_prose",
-        runs = { { t = "text", s = "Let " }, { t = "math", s = "y" } },
+      local im2 = {
+        kind = "inline_math",
+        tex = "y",
         scale = 1.0,
-        code_fg = "#e49b5d",
+        fg = "#ece1d7",
       }
-      local mk1 = driver.make_key(mp1, 10, 20)
-      h.assert_eq(mk1, driver.make_key(mp1, 10, 20))
-      h.assert_neq(mk1, driver.make_key(mp2, 10, 20))
-      h.assert_neq(mk1, driver.make_key(vim.tbl_extend("force", mp1, { scale = 1.5 }), 10, 20))
-      h.assert_neq(mk1, driver.make_key(vim.tbl_extend("force", mp1, { code_fg = "#111111" }), 10, 20))
+      local mk1 = driver.make_key(im1, 10, 20)
+      h.assert_eq(mk1, driver.make_key(im1, 10, 20))
+      h.assert_neq(mk1, driver.make_key(im2, 10, 20))
+      h.assert_neq(mk1, driver.make_key(vim.tbl_extend("force", im1, { scale = 1.5 }), 10, 20))
+      h.assert_neq(mk1, driver.make_key(vim.tbl_extend("force", im1, { fg = "#111111" }), 10, 20))
     end)
 
     it("handles request_blocks, prewarm, list_fonts, status, and stop with mocked daemon", function()

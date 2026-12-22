@@ -48,6 +48,10 @@ class DriverPureUnitTests(unittest.TestCase):
         self.assertNotIn("\\tag", stripped)
         self.assertIn("x", stripped)
 
+        self.assertEqual(drv._normalize_tex(r"\frac{a}{}"), r"\frac{a}{\ }")
+        self.assertEqual(drv._normalize_tex(r"\frac{}{b}"), r"\frac{\ }{b}")
+        self.assertEqual(drv._normalize_tex(r"\frac{}{\frac{c}{}}"), r"\frac{\ }{\frac{c}{\ }}")
+
     def test_parse_hex_rgb_clamp_cell_and_pick_best_style(self) -> None:
         self.assertEqual(drv._parse_hex_rgb("#112233", (0, 0, 0)), (17, 34, 51))
         self.assertEqual(drv._parse_hex_rgb("not-hex", (9, 8, 7)), (9, 8, 7))
@@ -140,6 +144,14 @@ class DriverRenderTests(unittest.TestCase):
             r"\label{eq:foo} a = b \tag{1}",
             r"\boxed{\boxed{\boxed{\boxed{x}}}}",
             r"A \xrightarrow[sub] B",
+            (
+                r"= \int\limits_{-\infty}^\infty "
+                r"\frac{1}{\sqrt{2\pi}\sqrt{\sigma_p^2 + \sigma_z^2}} "
+                r"\exp\left[ -\frac{(x - (\mu_p + \mu_z)))^2}{2(\sigma_z^2+\sigma_p^2)}\right] "
+                r"\frac{1}{\sqrt{2\pi}\frac{\sigma_p\sigma_z}{\sqrt{\sigma_p^2 + \sigma_z^2}}} "
+                r"\exp\left[ -\frac{(x - \frac{\sigma_p^2(x-\mu_z) + \sigma_z^2\mu_p}{}))^2}{2\left(\frac{\sigma_p\sigma_x}{\sqrt{\sigma_z^2+\sigma_p^2}}\right)^2}\right] \, dx"
+            ),
+            r"\begin{gathered}\mu_x = \mu_p + \mu_z \\" + "\n" + r"\sigma_x^2 = \sigma_z^2+\sigma_p^2\, \square\end{gathered}",
         ]
         blocks = [H.math_block(f"m-{i}", tex) for i, tex in enumerate(tex_cases)]
         blocks.append(H.math_block("m-stix", r"\alpha + \beta", fontset="stix"))
@@ -199,81 +211,6 @@ class DriverRenderTests(unittest.TestCase):
         im_rc = Image.open(io.BytesIO(H.assert_png_ok(self, rc_res["results"][0])))
         self.assertEqual(im_rc.getpixel((0, 0))[3], 0)
 
-    def test_math_prose_continuous_scaling_baseline_and_styles(self) -> None:
-        self._require_imaging()
-        from PIL import Image
-
-        scales = [0.6, 1.0, 1.5, 2.2]
-        blocks = [
-            {
-                "key": f"mp-scale-{s}",
-                "kind": "math_prose",
-                "runs": [
-                    {"t": "text", "s": "Value "},
-                    {"t": "math", "s": r"\frac{1}{4} + \hat{D}(\alpha)"},
-                    {"t": "text", "s": " in prose."},
-                ],
-                "max_cols": 64,
-                "scale": s,
-                "base_factor": 1.32,
-                "fg": "#ece1d7",
-                "accent": "#7f91b2",
-                "code_fg": "#e49b5d",
-            }
-            for s in scales
-        ]
-        res = drv._handle_render_blocks({"id": 92, "cell_w": 10.0, "cell_h": 22.0, "blocks": blocks})
-        by_k = {r["key"]: r for r in res["results"]}
-        heights = {}
-        for s in scales:
-            item = by_k[f"mp-scale-{s}"]
-            png = H.assert_png_ok(self, item)
-            im = Image.open(io.BytesIO(png))
-            self.assertEqual(im.mode, "RGBA")
-            self.assertEqual(im.getpixel((0, 0))[3], 0)
-            bb = im.getbbox()
-            assert bb is not None
-            heights[s] = bb[3] - bb[1]
-        self.assertLess(heights[0.6], heights[1.0])
-        self.assertLess(heights[1.0], heights[1.5])
-        self.assertLess(heights[1.5], heights[2.2])
-        self.assertGreater(by_k["mp-scale-2.2"]["rows"], 1)
-
-        styled_res = drv._handle_render_blocks({
-            "id": 93,
-            "cell_w": 10.0,
-            "cell_h": 22.0,
-            "blocks": [
-                {
-                    "key": "mp-styled-wrap",
-                    "kind": "math_prose",
-                    "max_cols": 24,
-                    "fg": "#ece1d7",
-                    "accent": "#7f91b2",
-                    "code_fg": "#e49b5d",
-                    "runs": [
-                        {"t": "text", "s": "Bold ", "style": "bold"},
-                        {"t": "text", "s": "italic ", "style": "italic"},
-                        {"t": "text", "s": "code", "style": "code"},
-                        {"t": "text", "s": " "},
-                        {"t": "text", "s": "link", "style": "link"},
-                        {"t": "text", "s": " "},
-                        {"t": "text", "s": "old", "style": "strike"},
-                        {"t": "text", "s": " and math "},
-                        {"t": "math", "s": r"\alpha_k"},
-                        {"t": "text", "s": " plus bad "},
-                        {"t": "math", "s": r"\frac{1}{"},
-                        {"t": "text", "s": " fallback."},
-                    ],
-                },
-                {"key": "mp-empty", "kind": "math_prose", "runs": []},
-            ],
-        })
-        sby_k = {r["key"]: r for r in styled_res["results"]}
-        H.assert_png_ok(self, sby_k["mp-styled-wrap"])
-        self.assertGreater(sby_k["mp-styled-wrap"]["rows"], 1)
-        self.assertFalse(sby_k["mp-empty"]["ok"])
-
     def test_images_formats_modes_downscale_b64_and_negative_cache_skip(self) -> None:
         if not drv._HAS_PIL:
             self.skipTest("Pillow not installed")
@@ -303,7 +240,21 @@ class DriverRenderTests(unittest.TestCase):
                     "cell_h": 20.0,
                     "blocks": [{"key": f"img-b64-{ext}", "kind": "image", "data_b64": raw_b64, "max_cols": 60, "max_rows": 20}],
                 })
-                H.assert_png_ok(self, res_b64["results"][0])
+                item_big = res_b64["results"][0]
+                H.assert_png_ok(self, item_big)
+                self.assertEqual((item_big["cols"], item_big["rows"]), (20, 8))
+                self.assertGreater(item_big["cols"], item["cols"])
+                self.assertGreater(item_big["rows"], item["rows"])
+
+                res_hidpi = drv._handle_render_blocks({
+                    "id": 310,
+                    "cell_w": 20.0,
+                    "cell_h": 40.0,
+                    "blocks": [{"key": f"img-hidpi-{ext}", "kind": "image", "data_b64": raw_b64, "max_cols": 60, "max_rows": 20}],
+                })
+                item_hidpi = res_hidpi["results"][0]
+                H.assert_png_ok(self, item_hidpi)
+                self.assertEqual((item_hidpi["cols"], item_hidpi["rows"]), (item_big["cols"], item_big["rows"]))
 
             # Transient missing image must NOT stay negatively cached
             late_p = os.path.join(tmp, "late.jpg")

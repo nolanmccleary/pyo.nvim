@@ -160,7 +160,7 @@ return function(T)
       end
     end)
 
-    it("queues math_prose runs for inline $...$, renders cached rows with links/anchors, and skips currency/plain prose", function()
+    it("keeps markdown prose native, queues inline_math, preserves links/anchors, and computes responsive max_image_rows", function()
       local driver = require("pyo.driver")
       local mp_pending = {}
       markdown.render({
@@ -183,19 +183,19 @@ return function(T)
       }))
 
       h.assert_eq(#mp_pending, 3)
-      h.assert_eq(mp_pending[1].kind, "math_prose")
+      h.assert_eq(mp_pending[1].kind, "inline_math")
       h.assert_eq(mp_pending[1].scale, 1.5)
-      h.assert_eq(mp_pending[1].code_fg, "#e49b5d")
-      h.assert_eq(mp_pending[1].runs[1].s, "See ")
-      h.assert_eq(mp_pending[1].runs[2].t, "math")
-      h.assert_eq(mp_pending[1].runs[2].s, "x")
-      h.assert_eq(mp_pending[2].kind, "math_prose")
-      h.assert_eq(mp_pending[2].max_cols, 78) -- bullet prefix "• " deducts 2 cols
+      h.assert_eq(mp_pending[1].tex, "x")
+      h.assert_eq(mp_pending[1].fg, "#ece1d7")
+      h.assert_eq(mp_pending[2].kind, "inline_math")
+      h.assert_eq(mp_pending[2].tex, "\\alpha_k")
+      h.assert_eq(mp_pending[3].kind, "inline_math")
+      h.assert_eq(mp_pending[3].tex, "\\beta")
       h.assert_eq(mp_pending[3].fg, "#85b695") -- blockquote uses quote_fg
 
       h.with_kitty_transport(function()
         h.patch(driver, "get_cached", function(_k)
-          return { ok = true, png_b64 = h.DUMMY_PNG_1X1_B64, cols = 20, rows = 2, px_w = 200, px_h = 44 }
+          return { ok = true, png_b64 = h.DUMMY_PNG_1X1_B64, cols = 4, rows = 1, px_w = 40, px_h = 22 }
         end)
         local cctx = h.md_ctx({
           bufnr = vim.api.nvim_get_current_buf(),
@@ -208,11 +208,47 @@ return function(T)
         })
         markdown.render({ '> Quoted $x$ with [Link](./a.md) <a id="q-anc"></a>' }, cctx)
         h.assert_eq(#cctx.pending_driver_blocks, 0)
-        h.assert_eq(#cctx.lines, 2)
-        h.assert_eq(cctx.link_lines[1], "./a.md")
-        h.assert_eq(cctx.link_lines[2], "./a.md")
+        h.assert_eq(#cctx.lines, 1)
+        h.assert_contains(cctx.lines[1], "Quoted ")
+        h.assert_contains(cctx.lines[1], "with Link")
+        h.assert_eq(cctx.link_spans[1][1].url, "./a.md")
         h.assert_eq(cctx.anchors["q-anc"], 1)
       end)
+    end)
+
+    it("parses multi-line single-dollar display math blocks without mistaking currency or wrapped prose, and strips limits", function()
+      local uni = markdown.tex_to_unicode("\\int\\limits_{-\\infty}^\\infty f(x)\\,dx + \\sum\\nolimits_{i=1}^n i")
+      h.assert_false(uni:find("limits", 1, true) ~= nil)
+      h.assert_contains(uni, "∫")
+      h.assert_contains(uni, "∑")
+
+      local lines = {
+        "$= \\int\\limits_{-\\infty}^\\infty",
+        "\\frac{1}{\\sqrt{2\\pi}\\sigma_z}\\exp\\left[-\\frac{(x - z - \\mu_z)^2}{2\\sigma^2_z}\\right]",
+        "\\frac{1}{\\sqrt{2\\pi}\\sigma_p}\\exp\\left[-\\frac{(x - \\mu_p)^2}{2\\sigma^2_p}\\right] \\, dx$",
+        "",
+        "$50 was spent",
+        "and $30 on coffee.",
+        "",
+        "$x +",
+        "y$ is the sum",
+      }
+      h.assert_eq(markdown.count_math_blocks(lines), 1)
+      local cctx = h.md_ctx({
+        width = 80,
+        use_driver_math = true,
+        use_driver_inline_math = true,
+        pending_driver_blocks = {},
+      })
+      markdown.render(lines, cctx)
+      h.assert_eq(#cctx.pending_driver_blocks, 2)
+      h.assert_eq(cctx.pending_driver_blocks[1].kind, "math")
+      h.assert_contains(cctx.pending_driver_blocks[1].tex, "\\int\\limits_{-\\infty}^\\infty")
+      h.assert_eq(cctx.pending_driver_blocks[2].kind, "inline_math")
+      h.assert_eq(cctx.pending_driver_blocks[2].tex, "x + y")
+      local j = h.lines_join(cctx.lines)
+      h.assert_contains(j, "$50 was spent")
+      h.assert_contains(j, "is the sum")
     end)
   end)
 end
