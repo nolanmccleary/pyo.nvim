@@ -13,6 +13,7 @@ local M = {}
 
 local NS_STUBS = vim.api.nvim_create_namespace("pyo_plaintext_stubs")
 local NS_RENDER = vim.api.nvim_create_namespace("pyo_rendered")
+local NS_LINKS = vim.api.nvim_create_namespace("pyo_links")
 local NS_PLAINTEXT_HL = vim.api.nvim_create_namespace("pyo_plaintext_hl")
 
 local md_cell_cache = util.new_fifo_cache(256)
@@ -38,9 +39,9 @@ local HL_LINKS = {
   PyoWrapMarker = "NonText",
   PyoMdH1 = "Title",
   PyoMdH1Rule = "Title",
-  PyoMdH2 = "Statement",
+  PyoMdH2 = "@markup.heading.2",
   PyoMdH2Rule = "Comment",
-  PyoMdH3 = "Type",
+  PyoMdH3 = "@markup.heading.3",
   PyoMdH4 = "Identifier",
   PyoMdCode = "String",
   PyoMdMath = "Special",
@@ -847,6 +848,23 @@ local function finalize_render(bufnr, state, lines, hl_ops, link_lines, link_spa
   state.line_spans = line_spans or {}
   state.link_lines = link_lines
   state.link_spans = link_spans
+
+  -- Expose link spans as extmark URLs (OSC 8 hyperlinks): terminals with
+  -- hyperlink support get working right-click/cmd-click on rendered labels,
+  -- and nvim's native URL detection (gx, popup menu) finds them too.
+  vim.api.nvim_buf_clear_namespace(bufnr, NS_LINKS, 0, -1)
+  local lcount = vim.api.nvim_buf_line_count(bufnr)
+  for ln, spans in pairs(link_spans or {}) do
+    if type(ln) == "number" and ln >= 1 and ln <= lcount then
+      for _, sp in ipairs(spans) do
+        pcall(vim.api.nvim_buf_set_extmark, bufnr, NS_LINKS, ln - 1, sp.col, {
+          end_col = sp.end_col,
+          url = sp.url,
+          strict = false,
+        })
+      end
+    end
+  end
   state.anchors = anchors
   state.math_count = math_count
   state.rendered_width = width
